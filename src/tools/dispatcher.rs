@@ -1,0 +1,1117 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::core::types::{ContentBlock, ToolDefinition};
+use crate::memory::MemoryStore;
+use crate::oracle::{OracleBrief, OracleClient, OracleTaskKind};
+use crate::tools::exec::{ExecOptions, run};
+use crate::tools::fs::{FsTools, resolve_workspace_path};
+use crate::tools::hashline::EditOp;
+use crate::tools::snapshots::SnapshotStore;
+
+const SNAPSHOTS_DISABLED: u32 = u32::MAX;
+
+#[derive(Debug, Clone)]
+pub struct FileDiffInfo {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolOutcome {
+    pub tool_call_id: String,
+    pub name: String,
+    pub content: String,
+    pub is_error: bool,
+    pub file_diff: Option<FileDiffInfo>,
+}
+
+pub(crate) fn emit_outcome_extras(
+    sink: &dyn crate::core::events::EventSink,
+    outcome: &ToolOutcome,
+) {
+    if let Some(diff) = &outcome.file_diff {
+        sink.emit(crate::core::events::AgentEvent::FileChanged {
+            path: diff.path.clone(),
+            added: diff.added,
+            removed: diff.removed,
+            patch: diff.patch.clone(),
+        });
+    }
+    if outcome.name == "todo"
+        && !outcome.is_error
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&outcome.content)
+        && let Some(items) = value.get("todos")
+        && let Ok(list) = serde_json::from_value::<Vec<crate::core::types::TodoItem>>(items.clone())
+    {
+        sink.emit(crate::core::events::AgentEvent::TodosUpdated { items: list });
+    }
+}
+
+impl ToolOutcome {
+    pub fn to_block(&self) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_call_id: self.tool_call_id.clone(),
+            name: self.name.clone(),
+            content: self.content.clone(),
+            is_error: self.is_error,
+        }
+    }
+}
+
+fn err_content(msg: impl Into<String>) -> String {
+    json!({ "error": msg.into() }).to_string()
+}
+
+fn edit_example(legacy: bool) -> &'static str {
+    if legacy {
+        "{\"path\":\"src/main.rs\",\"ops\":[{\"op\":\"replace\",\"start\":\"2#NY\",\"end\":\"2#NY\",\"content\":\"new line\"}]}"
+    } else {
+        "{\"path\":\"src/main.rs\",\"ops\":[{\"op\":\"replace\",\"start\":\"2\",\"content\":\"new line\"}]}"
+    }
+}
+
+fn ok_content(v: Value) -> String {
+    v.to_string()
+}
+
+fn edit_definition(legacy: bool) -> ToolDefinition {
+    let (description, ops_description, example) = if legacy {
+        (
+            "Apply hashline edits (replace / insert_after / insert_before / delete). \
+             Example ops: [{\"op\":\"replace\",\"start\":\"2#NY\",\"end\":\"2#NY\",\"content\":\"new line\"}] \
+             (anchors must be strings like \"2#NY\" from read, never bare integers).",
+            "Example ops: [{\"op\":\"replace\",\"start\":\"2#NY\",\"end\":\"2#NY\",\"content\":\"new line\"}] (anchors must be strings like \"2#NY\" from read, never bare integers). `end` may be omitted for single-line replace/delete.",
+            json!([[
+                {"op": "replace", "start": "2#NY", "end": "2#NY", "content": "new line"}
+            ]]),
+        )
+    } else {
+        (
+            "Apply line edits (replace / insert_after / insert_before / delete). \
+             Address a line by its line number from read, e.g. \"12\", or by an anchor \"12#NY\". \
+             Every operation takes the line field `start` (`target` and `line` work too). \
+             A replace inherits the original indentation when content is flush-left. \
+             Example ops: [{\"op\":\"replace\",\"start\":\"12\",\"content\":\"new line\"}].",
+            "Example ops: [{\"op\":\"replace\",\"start\":\"12\",\"content\":\"new line\"}, \
+             {\"op\":\"insert_after\",\"start\":\"12\",\"content\":\"extra line\"}, \
+             {\"op\":\"delete\",\"start\":\"14\"}]. `end` is optional for replace/delete.",
+            json!([[
+                {"op": "replace", "start": "12", "content": "new line"},
+                {"op": "insert_after", "start": "12", "content": "extra line"}
+            ]]),
+        )
+    };
+    ToolDefinition {
+        name: "edit".into(),
+        description: description.into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "ops": {
+                    "type": "array",
+                    "description": ops_description,
+                    "items": {"type": "object"},
+                    "examples": example
+                }
+            },
+            "required": ["path", "ops"]
+        }),
+    }
+}
+
+const ANCHOR_FIELDS: [&str; 5] = ["start", "end", "target", "line", "end_line"];
+
+fn stringify_anchor_fields(ops: Value) -> Value {
+    let Value::Array(items) = ops else {
+        return ops;
+    };
+    Value::Array(
+        items
+            .into_iter()
+            .map(|item| {
+                let Value::Object(mut object) = item else {
+                    return item;
+                };
+                for field in ANCHOR_FIELDS {
+                    if let Some(value) = object.get_mut(field)
+                        && !value.is_string()
+                        && let Some(n) = value.as_u64()
+                    {
+                        *value = Value::String(n.to_string());
+                    }
+                }
+                Value::Object(object)
+            })
+            .collect(),
+    )
+}
+
+fn normalize_ops(value: Value) -> Result<Value, serde_json::Error> {
+    let value = match value {
+        Value::String(raw) => serde_json::from_str::<Value>(&raw)?,
+        other => other,
+    };
+    match value {
+        Value::Object(object) => Ok(Value::Array(vec![Value::Object(object)])),
+        other => Ok(other),
+    }
+}
+
+pub struct ToolRegistry {
+    workspace_root: PathBuf,
+    approvals: std::sync::atomic::AtomicBool,
+    plan_mode: std::sync::atomic::AtomicBool,
+    fs: Arc<Mutex<FsTools>>,
+    exec_opts: ExecOptions,
+    defs: HashMap<String, ToolDefinition>,
+    snapshots: Mutex<SnapshotStore>,
+    snapshot_step: AtomicU32,
+    goal: Mutex<String>,
+    session: Mutex<String>,
+    oracle: Option<Arc<OracleClient>>,
+    hashline_legacy: bool,
+}
+
+impl ToolRegistry {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let defs = Self::build_definitions();
+        let mut by_name = HashMap::new();
+        for d in defs {
+            by_name.insert(d.name.clone(), d);
+        }
+        Self {
+            approvals: std::sync::atomic::AtomicBool::new(false),
+            plan_mode: std::sync::atomic::AtomicBool::new(false),
+            fs: Arc::new(Mutex::new(FsTools::new(workspace_root.clone()))),
+            exec_opts: ExecOptions {
+                artifact_dir: workspace_root.join(".trine/artifacts"),
+                ..ExecOptions::default()
+            },
+            workspace_root,
+            defs: by_name,
+            snapshots: Mutex::new(SnapshotStore::new()),
+            snapshot_step: AtomicU32::new(SNAPSHOTS_DISABLED),
+            goal: Mutex::new(String::new()),
+            session: Mutex::new(String::new()),
+            oracle: None,
+            hashline_legacy: false,
+        }
+    }
+
+    pub fn set_hashline_legacy(&mut self, enable: bool) {
+        self.hashline_legacy = enable;
+        if let Ok(mut fs) = self.fs.lock() {
+            fs.set_hashline_legacy(enable);
+        }
+        self.defs
+            .insert("edit".to_string(), edit_definition(enable));
+    }
+
+    pub fn hashline_legacy(&self) -> bool {
+        self.hashline_legacy
+    }
+
+    pub fn set_approvals(&self, enabled: bool) {
+        self.approvals
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn approvals_enabled(&self) -> bool {
+        self.approvals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn with_oracle(mut self, client: Arc<OracleClient>) -> Self {
+        self.oracle = Some(client);
+        self
+    }
+
+    pub fn set_oracle(&mut self, client: Arc<OracleClient>) {
+        self.oracle = Some(client);
+        if let Some(def) = oracle_definition()
+            && !self.defs.contains_key("ask_oracle")
+        {
+            self.defs.insert(def.name.clone(), def);
+        }
+    }
+
+    pub fn oracle(&self) -> Option<&Arc<OracleClient>> {
+        self.oracle.as_ref()
+    }
+
+    pub fn workspace_root(&self) -> &PathBuf {
+        &self.workspace_root
+    }
+
+    pub fn set_step(&self, step_id: u32) {
+        self.snapshot_step.store(step_id, Ordering::Relaxed);
+    }
+
+    pub fn set_plan_mode(&self, on: bool) {
+        self.plan_mode.store(on, Ordering::Relaxed);
+    }
+
+    pub fn plan_enabled(&self) -> bool {
+        self.plan_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_goal(&self, goal: &str) {
+        if let Ok(mut slot) = self.goal.lock() {
+            *slot = goal.to_string();
+        }
+    }
+
+    pub fn goal(&self) -> String {
+        self.goal
+            .lock()
+            .map(|goal| goal.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_session(&self, session: &str) {
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = session.to_string();
+        }
+    }
+
+    fn session_key(&self) -> String {
+        self.session
+            .lock()
+            .map(|session| session.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_step(&self) -> Option<u32> {
+        match self.snapshot_step.load(Ordering::Relaxed) {
+            SNAPSHOTS_DISABLED => None,
+            step => Some(step),
+        }
+    }
+
+    pub fn rollback_step(&self, step_id: u32) -> Result<Vec<String>, String> {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        snapshots
+            .rollback_step(step_id, &self.workspace_root)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn undo_last_step(&self) -> Result<Option<u32>, String> {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        snapshots
+            .undo_last_step(&self.workspace_root)
+            .map_err(|e| e.to_string())
+    }
+
+    fn capture_snapshot(&self, user_path: &str) -> Result<(), String> {
+        let Some(step_id) = self.current_step() else {
+            return Ok(());
+        };
+        let abs_path =
+            resolve_workspace_path(&self.workspace_root, user_path).map_err(|e| e.to_string())?;
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?;
+        snapshots
+            .capture_before_write(step_id, user_path, &abs_path)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut v: Vec<ToolDefinition> = self.defs.values().cloned().collect();
+        if self.oracle.is_some()
+            && let Some(def) = oracle_definition()
+            && !v.iter().any(|existing| existing.name == def.name)
+        {
+            v.push(def);
+        }
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    fn build_definitions() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                name: "read".into(),
+                description: "Read file lines in LINE#HASH:content form. Long files (>250 lines) \
+                              start with an outline (signatures + line numbers) and their first 30 \
+                              lines; then call read(path, start_line, limit) for exact lines or \
+                              raw=true to skip the outline."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "limit": {"type": "integer", "default": 300},
+                        "raw": {"type": "boolean", "default": false}
+                    },
+                    "required": ["path"]
+                }),
+            },
+            ToolDefinition {
+                name: "write".into(),
+                description: "Create a file; existing non-empty files need overwrite: true.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "overwrite": {"type": "boolean", "default": false}
+                    },
+                    "required": ["path", "content"]
+                }),
+            },
+            edit_definition(false),
+            ToolDefinition {
+                name: "todo".into(),
+                description: "Maintain the plan for the current task: replace the whole list                      with items {content, status: pending|in_progress|completed|cancelled}.                      The list persists in the workspace: while items are pending/in_progress it is                      injected into your context every turn, so keep it current. Mark an item                      in_progress before starting it and completed right after finishing.                      Call with an empty list to clear the plan."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "todos": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "content": {"type": "string"},
+                                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]}
+                                },
+                                "required": ["content", "status"]
+                            }
+                        }
+                    },
+                    "required": ["todos"]
+                }),
+            },
+            ToolDefinition {
+                name: "bash".into(),
+                description: "Run a shell command in an isolated process group with timeouts."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]
+                }),
+            },
+            ToolDefinition {
+                name: "glob".into(),
+                description: "Find files by glob pattern, respecting .gitignore.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"pattern": {"type": "string"}},
+                    "required": ["pattern"]
+                }),
+            },
+            ToolDefinition {
+                name: "grep".into(),
+                description: "Regex search across the workspace with a result cap.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+        ]
+    }
+
+    fn run_sync(&self, name: &str, args: &Value) -> Result<String, String> {
+        let mut fs = self
+            .fs
+            .lock()
+            .map_err(|_| "workspace lock poisoned".to_string())?;
+        match name {
+            "read" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `path`")?;
+                let start = args
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+                let outline = if start.is_none() && !raw {
+                    std::fs::read_to_string(
+                        resolve_workspace_path(&self.workspace_root, path)
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .ok()
+                    .filter(|text| text.lines().count() > crate::tools::fs::OUTLINE_MIN_LINES)
+                    .and_then(|_| {
+                        let rel = path.trim_start_matches("./");
+                        MemoryStore::open(&self.workspace_root)
+                            .ok()
+                            .and_then(|mut store| {
+                                let _ = store.sync_workspace();
+                                store.ast_outline(rel)
+                            })
+                    })
+                } else {
+                    None
+                };
+                let goal = self.goal();
+                let out = fs
+                    .read_with_outline(path, start, limit, outline.as_ref(), &goal)
+                    .map_err(|e| e.to_string())?;
+                Ok(out.body)
+            }
+            "write" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `path`")?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `content`")?;
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.capture_snapshot(path)?;
+                fs.write(path, content, overwrite)
+                    .map_err(|e| e.to_string())
+            }
+            "edit" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `path`")?;
+                let example = edit_example(self.hashline_legacy);
+                let ops_val = args
+                    .get("ops")
+                    .ok_or_else(|| format!("missing `ops`. Example: {example}"))?;
+                let mut ops_val = normalize_ops(ops_val.clone())
+                    .map_err(|e| format!("invalid `ops`: {e}. Example: {example}"))?;
+                if !self.hashline_legacy {
+                    ops_val = stringify_anchor_fields(ops_val);
+                }
+                let ops: Vec<EditOp> = serde_json::from_value(ops_val)
+                    .map_err(|e| format!("invalid `ops`: {e}. Example: {example}"))?;
+                self.capture_snapshot(path)?;
+                let outcome = fs.edit(path, &ops).map_err(|e| e.to_string())?;
+                Ok(ok_content(outcome.to_json()))
+            }
+            "glob" => {
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `pattern`")?;
+                let hits = fs.glob(pattern).map_err(|e| e.to_string())?;
+                Ok(ok_content(json!({ "count": hits.len(), "files": hits })))
+            }
+            "grep" => {
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .ok_or("missing `pattern`")?;
+                let path = args.get("path").and_then(Value::as_str);
+                let hits = fs.grep(pattern, path).map_err(|e| e.to_string())?;
+                Ok(ok_content(json!({ "count": hits.len(), "hits": hits })))
+            }
+            other => Err(format!("unknown sync tool: {other}")),
+        }
+    }
+
+    pub async fn call(&self, tool_call_id: &str, name: &str, args: &Value) -> ToolOutcome {
+        if self.plan_enabled() && matches!(name, "edit" | "write") {
+            return ToolOutcome {
+                tool_call_id: tool_call_id.to_string(),
+                name: name.to_string(),
+                content: err_content(
+                    "plan mode: file edits are blocked — finish presenting your plan; the user switches back to build mode to apply it",
+                ),
+                is_error: true,
+                file_diff: None,
+            };
+        }
+        let result = match name {
+            "bash" => match args.get("command").and_then(Value::as_str) {
+                None => Err("missing `command`".to_string()),
+                Some(cmd) => match run(cmd, &self.exec_opts).await {
+                    Ok(out) => Ok(ok_content(out.to_json())),
+                    Err(e) => Err(e.to_string()),
+                },
+            },
+            "read" | "write" | "edit" | "glob" | "grep" => self.run_sync(name, args),
+            "todo" => {
+                crate::tools::todo::set_todos(&self.workspace_root, &self.session_key(), args)
+            }
+            "ask_oracle" => match self.oracle.as_deref() {
+                Some(client) => ask_oracle(client, args).await,
+                None => Err("ask_oracle is not configured (run with --oracle bridge|relay)".into()),
+            },
+            other => Err(format!("unknown tool: {other}")),
+        };
+        match result {
+            Ok(content) => {
+                let file_diff = if matches!(name, "write" | "edit") {
+                    self.file_diff_for(name, args).ok().flatten()
+                } else {
+                    None
+                };
+                ToolOutcome {
+                    tool_call_id: tool_call_id.to_string(),
+                    name: name.to_string(),
+                    content,
+                    is_error: false,
+                    file_diff,
+                }
+            }
+            Err(msg) => ToolOutcome {
+                tool_call_id: tool_call_id.to_string(),
+                name: name.to_string(),
+                content: err_content(msg),
+                is_error: true,
+                file_diff: None,
+            },
+        }
+    }
+
+    fn file_diff_for(&self, _name: &str, args: &Value) -> Result<Option<FileDiffInfo>, String> {
+        let Some(path) = args.get("path").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let abs = resolve_workspace_path(&self.workspace_root, path).map_err(|e| e.to_string())?;
+        let Ok(post) = std::fs::read_to_string(&abs) else {
+            return Ok(None);
+        };
+        let step = self.current_step().unwrap_or(SNAPSHOTS_DISABLED);
+        let pre = self
+            .snapshots
+            .lock()
+            .map_err(|_| "snapshot lock poisoned".to_string())?
+            .pre_image(step, path)
+            .unwrap_or_default();
+        let stats = crate::tools::diff::unified(&pre, &post, path);
+        Ok(Some(FileDiffInfo {
+            path: path.to_string(),
+            added: stats.added,
+            removed: stats.removed,
+            patch: stats.patch,
+        }))
+    }
+}
+
+fn oracle_definition() -> Option<ToolDefinition> {
+    Some(ToolDefinition {
+        name: "ask_oracle".into(),
+        description: "Escalate to the external Oracle when stuck: send a compact brief (goal,                       exact error, already tried) and get the single next action back."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["plan", "debug", "diff_review"], "default": "debug"},
+                "goal": {"type": "string"},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "relevant_code": {"type": "string"},
+                "exact_error": {"type": "string"},
+                "already_tried": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["goal"]
+        }),
+    })
+}
+
+async fn ask_oracle(client: &OracleClient, args: &Value) -> Result<String, String> {
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .filter(|goal| !goal.trim().is_empty())
+        .ok_or("missing `goal`")?;
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(OracleTaskKind::parse)
+        .unwrap_or(OracleTaskKind::Debug);
+    let strings = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut brief = OracleBrief::new(mode, goal)
+        .with_constraints(strings("constraints"))
+        .with_tried(strings("already_tried"))
+        .with_code(
+            args.get("relevant_code")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+    if let Some(error) = args.get("exact_error").and_then(Value::as_str) {
+        brief = brief.with_error(error);
+    }
+    let answer = client
+        .ask_blocking(&brief)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ok_content(json!({
+        "oracle_mode": client.mode_str(),
+        "answer": answer
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_records_file_diff_and_plan_gate_blocks_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "one\n").unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        reg.set_step(1);
+        let out = reg
+            .call(
+                "c1",
+                "write",
+                &json!({"path": "f.txt", "content": "two\nthree\n", "overwrite": true}),
+            )
+            .await;
+        assert!(!out.is_error);
+        let diff = out.file_diff.expect("write records a diff");
+        assert_eq!(diff.path, "f.txt");
+        assert_eq!(diff.added, 2);
+        assert_eq!(diff.removed, 1);
+        assert!(diff.patch.contains("-one"));
+        assert!(diff.patch.contains("+two"));
+
+        reg.set_plan_mode(true);
+        let blocked = reg
+            .call("c2", "edit", &json!({"path": "f.txt", "ops": []}))
+            .await;
+        assert!(blocked.is_error);
+        assert!(blocked.content.contains("plan mode"));
+        let todo = reg
+            .call(
+                "c3",
+                "todo",
+                &json!({"todos": [{"content": "plan a fix", "status": "in_progress"}]}),
+            )
+            .await;
+        assert!(!todo.is_error);
+        assert!(todo.content.contains("todos"));
+        let saved = std::fs::read_to_string(dir.path().join(".trine/todos.json")).unwrap();
+        assert!(saved.contains("plan a fix"));
+
+        reg.set_plan_mode(false);
+        let fresh = reg
+            .call("c4", "write", &json!({"path": "g.txt", "content": "hi\n"}))
+            .await;
+        let fresh_diff = fresh.file_diff.expect("diff for a new file");
+        assert_eq!(fresh_diff.added, 1);
+        assert_eq!(fresh_diff.removed, 0);
+    }
+
+    #[tokio::test]
+    async fn hashline_lite_accepts_line_numbers_and_field_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        assert!(!reg.hashline_legacy());
+        assert!(
+            reg.definitions()
+                .iter()
+                .find(|d| d.name == "edit")
+                .unwrap()
+                .description
+                .contains("line number")
+        );
+
+        let w = reg
+            .call(
+                "c1",
+                "write",
+                &json!({"path": "a.txt", "content": "alpha\nbeta\n"}),
+            )
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+        assert!(
+            !reg.call("c2", "read", &json!({"path": "a.txt"}))
+                .await
+                .is_error
+        );
+
+        let e = reg
+            .call(
+                "c3",
+                "edit",
+                &json!({"path": "a.txt", "ops": [{"op": "replace", "line": "2", "content": "gamma"}]}),
+            )
+            .await;
+        assert!(!e.is_error, "{}", e.content);
+        let after = reg.call("c4", "read", &json!({"path": "a.txt"})).await;
+        assert!(after.content.contains("gamma"));
+    }
+
+    #[tokio::test]
+    async fn hashline_lite_accepts_numeric_anchor_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        assert!(
+            !reg.call(
+                "c1",
+                "write",
+                &json!({"path": "a.txt", "content": "alpha\nbeta\n"}),
+            )
+            .await
+            .is_error
+        );
+        assert!(
+            !reg.call("c2", "read", &json!({"path": "a.txt"}))
+                .await
+                .is_error
+        );
+
+        let e = reg
+            .call(
+                "c3",
+                "edit",
+                &json!({"path": "a.txt", "ops": [{"op": "replace", "start": 2, "content": "gamma"}]}),
+            )
+            .await;
+        assert!(!e.is_error, "{}", e.content);
+        let after = reg.call("c4", "read", &json!({"path": "a.txt"})).await;
+        assert!(after.content.contains("gamma"));
+    }
+
+    #[tokio::test]
+    async fn legacy_mode_keeps_hash_example_in_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new(dir.path());
+        assert!(
+            !reg.call(
+                "c1",
+                "write",
+                &json!({"path": "a.txt", "content": "alpha\n"}),
+            )
+            .await
+            .is_error
+        );
+
+        let lite = reg
+            .call("c2", "edit", &json!({"path": "a.txt", "ops": "nope"}))
+            .await;
+        assert!(lite.is_error);
+        assert!(!lite.content.contains("2#NY"), "{}", lite.content);
+        assert!(
+            lite.content.contains("\\\"start\\\":\\\"2\\\""),
+            "{}",
+            lite.content
+        );
+
+        reg.set_hashline_legacy(true);
+        let legacy = reg
+            .call("c3", "edit", &json!({"path": "a.txt", "ops": "nope"}))
+            .await;
+        assert!(legacy.is_error);
+        assert!(legacy.content.contains("2#NY"), "{}", legacy.content);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_routes_read_write_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        assert_eq!(reg.definitions().len(), 7);
+
+        let w = reg
+            .call(
+                "c1",
+                "write",
+                &json!({"path": "a.txt", "content": "alpha\nbeta\n"}),
+            )
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+
+        let r = reg.call("c2", "read", &json!({"path": "a.txt"})).await;
+        assert!(r.content.contains("1#"));
+
+        let target = r
+            .content
+            .lines()
+            .find(|l| l.ends_with("beta"))
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string();
+        let e = reg
+            .call(
+                "c3",
+                "edit",
+                &json!({"path": "a.txt", "ops": [{"op": "replace", "start": target, "end": target, "content": "gamma"}]}),
+            )
+            .await;
+        assert!(!e.is_error, "{}", e.content);
+        assert!(
+            std::fs::read_to_string(dir.path().join("a.txt"))
+                .unwrap()
+                .contains("gamma")
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_edit_parse_error_has_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new(dir.path());
+        reg.set_hashline_legacy(true);
+        let out = reg
+            .call(
+                "c1",
+                "edit",
+                &json!({"path": "a.txt", "ops": [{"op": "replace", "start": 2, "content": "x"}]}),
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("invalid `ops`"), "{}", out.content);
+        assert!(out.content.contains("Example:"), "{}", out.content);
+        assert!(out.content.contains("2#NY"), "{}", out.content);
+        assert!(!out.content.contains("missing field"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_edit_accepts_single_object_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        let anchor = reg
+            .call("c1", "read", &json!({"path": "a.txt"}))
+            .await
+            .content
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let out = reg
+            .call(
+                "c2",
+                "edit",
+                &json!({
+                    "path": "a.txt",
+                    "ops": {"op": "replace", "start": anchor, "content": "beta"}
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "beta\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_edit_accepts_ops_as_json_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        let anchor = reg
+            .call("c1", "read", &json!({"path": "a.txt"}))
+            .await
+            .content
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let op = json!({"op": "replace", "start": anchor, "content": "beta"}).to_string();
+        let out = reg
+            .call("c2", "edit", &json!({"path": "a.txt", "ops": op}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "beta\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshots_are_captured_only_after_set_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        std::fs::write(dir.path().join("a.txt"), "original\n").unwrap();
+
+        let w = reg
+            .call(
+                "c1",
+                "write",
+                &json!({"path": "a.txt", "content": "mutated\n", "overwrite": true}),
+            )
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+        assert_eq!(reg.undo_last_step().unwrap(), None);
+
+        reg.set_step(4);
+        let w = reg
+            .call(
+                "c2",
+                "write",
+                &json!({"path": "a.txt", "content": "mutated twice\n", "overwrite": true}),
+            )
+            .await;
+        assert!(!w.is_error, "{}", w.content);
+        assert_eq!(reg.undo_last_step().unwrap(), Some(4));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "mutated\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatcher_rejects_path_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let out = reg
+            .call("c1", "read", &json!({"path": "../../etc/passwd"}))
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("escapes workspace root"));
+    }
+
+    #[tokio::test]
+    async fn large_file_read_is_outline_first_but_raw_reads_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let body: String = (1..=400)
+            .map(|line| format!("let v{line} = {line};\n"))
+            .collect();
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+
+        let plain = reg.call("c1", "read", &json!({"path": "big.rs"})).await;
+        assert!(!plain.is_error, "{}", plain.content);
+        #[cfg(not(feature = "memory"))]
+        assert!(plain.content.contains("300#"), "{}", plain.content);
+
+        let raw = reg
+            .call(
+                "c2",
+                "read",
+                &json!({"path": "big.rs", "raw": true, "start_line": 1, "limit": 5}),
+            )
+            .await;
+        assert!(raw.content.contains("v1 = 1"), "{}", raw.content);
+        assert!(!raw.content.contains("[Outline mode"), "{}", raw.content);
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn outline_first_kicks_in_for_long_files_with_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let body: String = (0..400)
+            .map(|line| {
+                if line % 50 == 0 {
+                    format!("pub fn f{line}() {{}}\n")
+                } else {
+                    format!("// filler {line}\n")
+                }
+            })
+            .collect();
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+
+        let plain = reg.call("c1", "read", &json!({"path": "big.rs"})).await;
+        assert!(!plain.is_error, "{}", plain.content);
+        assert!(
+            plain.content.contains("[Outline mode: 400 total lines"),
+            "{}",
+            plain.content
+        );
+        assert!(plain.content.contains("pub fn f0"), "{}", plain.content);
+        assert!(!plain.content.contains("// filler 31"), "{}", plain.content);
+
+        let exact = reg
+            .call(
+                "c2",
+                "read",
+                &json!({"path": "big.rs", "start_line": 31, "limit": 2}),
+            )
+            .await;
+        assert!(
+            !exact.content.contains("[Outline mode"),
+            "{}",
+            exact.content
+        );
+        assert!(exact.content.contains("// filler 30"), "{}", exact.content);
+    }
+
+    #[tokio::test]
+    async fn ask_oracle_is_registered_only_when_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        assert!(!reg.definitions().iter().any(|def| def.name == "ask_oracle"));
+        let out = reg.call("c1", "ask_oracle", &json!({"goal": "x"})).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("not configured"));
+
+        let client = Arc::new(OracleClient::new(crate::oracle::OracleBackend::Relay(
+            crate::oracle::RelayConfig {
+                dir: dir.path().join(".trine/oracle"),
+                max_wait_sec: 1,
+                poll_interval_ms: 20,
+                enable_system_hooks: false,
+            },
+        )));
+        let reg = ToolRegistry::new(dir.path()).with_oracle(client);
+        let names: Vec<String> = reg.definitions().into_iter().map(|def| def.name).collect();
+        assert!(names.contains(&"ask_oracle".to_string()), "{names:?}");
+        let out = reg
+            .call(
+                "c2",
+                "ask_oracle",
+                &json!({"goal": "fix it", "mode": "plan"}),
+            )
+            .await;
+        assert!(out.is_error, "relay without a reply must time out");
+        assert!(out.content.contains("timed out"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_bash_returns_json_with_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let out = reg
+            .call("c1", "bash", &json!({"command": "echo hi; seq 1 300"}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let v: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(v["exit_code"], json!(0));
+        assert_eq!(v["timed_out"], json!(false));
+        assert!(v["stdout"].as_str().unwrap().contains("hi"));
+        let artifact = v["artifact_path"].as_str().unwrap();
+        assert!(std::path::Path::new(artifact).exists());
+    }
+}

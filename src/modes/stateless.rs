@@ -1,0 +1,2150 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde_json::Value;
+
+use crate::core::context::{BudgetProfile, ContextAssembler, ContextSlice};
+use crate::core::events::{AgentEvent, EventSink};
+use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
+use crate::core::transcript::JsonlTranscript;
+use crate::core::types::{Message, ProviderError, ProviderErrorKind, ToolCall, Usage};
+use crate::memory::MemoryStore;
+use crate::modes::loop_basic::{default_system_prompt, prepare_arguments, summarize};
+use crate::modes::outcome::RunOutcome;
+use crate::oracle::{OracleBrief, OracleClient, OracleTaskKind};
+use crate::providers::openai::collect_tool_calls;
+use crate::providers::text_protocol::{TextActionParser, TextParseError};
+use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
+use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
+use crate::tools::exec::{self, ExecOptions};
+
+pub const DEFAULT_MAX_STEPS: usize = 25;
+pub const DEFAULT_MAX_STEP_RETRIES: usize = 3;
+pub const DEFAULT_MAX_VERIFY_REPAIRS: usize = 3;
+
+const MAX_OBSERVATIONS: usize = 8;
+const OBSERVATION_TAIL_CHARS: usize = 2_000;
+const MIN_PLAN_ITEMS: usize = 2;
+const MAX_PLAN_ITEMS: usize = 5;
+const PREFETCH_LIMIT: usize = 4;
+const PREFETCH_MAX_STEP: usize = 2;
+const MAX_RECENT_READS: usize = 3;
+const RECENT_READS_TOKEN_CAP: usize = 1_400;
+const GIT_DIFF_LINES: usize = 40;
+const ORACLE_ESCALATE_AFTER: usize = 2;
+const ORACLE_NOTE_CHARS: usize = 1_200;
+const MAX_RECENT_PROMPTS: usize = 3;
+const RECENT_PROMPT_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatelessProfile {
+    Free,
+    Guided,
+    Text,
+}
+
+impl StatelessProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Guided => "guided",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn label(self) -> String {
+        format!("auto: {}", self.as_str())
+    }
+
+    pub fn structured(self) -> bool {
+        matches!(self, Self::Guided)
+    }
+
+    pub fn schemaless(self) -> bool {
+        matches!(self, Self::Text)
+    }
+}
+
+pub fn auto_stateless_policy(
+    provider: &str,
+    model: &str,
+    supports_native_tools: bool,
+) -> StatelessProfile {
+    if !supports_native_tools {
+        return StatelessProfile::Text;
+    }
+    if is_local_model(provider, model) {
+        return StatelessProfile::Guided;
+    }
+    if is_small_model(model) {
+        return StatelessProfile::Guided;
+    }
+    StatelessProfile::Free
+}
+
+fn is_local_model(provider: &str, model: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    let model = model.trim().to_ascii_lowercase();
+    provider == "ollama"
+        || provider.contains("ollama")
+        || provider.contains("local")
+        || model.starts_with("ollama/")
+}
+
+fn is_small_model(model: &str) -> bool {
+    for token in model.split(|c: char| c.is_whitespace() || c == '/' || c == ':' || c == '@') {
+        let token = token.trim().to_ascii_lowercase();
+        if token.len() < 2 || !token.ends_with('b') {
+            continue;
+        }
+        let digits: String = token
+            .trim_end_matches('b')
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let size: u32 = digits
+            .chars()
+            .rev()
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        if (1..=14).contains(&size) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Default)]
+pub struct StatelessMemory {
+    pub ledger: Option<StateLedger>,
+    pub recent_reads: Vec<ContextSlice>,
+    pub recent_prompts: Vec<String>,
+}
+
+impl StatelessMemory {
+    pub fn clear(&mut self) {
+        self.ledger = None;
+        self.recent_reads.clear();
+        self.recent_prompts.clear();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatelessConfig {
+    pub model: String,
+    pub workspace_root: PathBuf,
+    pub max_steps: usize,
+    pub budget: BudgetProfile,
+    pub schemaless: bool,
+    pub max_step_retries: usize,
+    pub system_prompt: Option<String>,
+    pub budget_locked: bool,
+    pub structured: bool,
+    pub verify_cmd: Option<String>,
+    pub max_verify_repairs: usize,
+    pub oracle: Option<Arc<OracleClient>>,
+    pub temperature: Option<f32>,
+    pub num_ctx: Option<u32>,
+}
+
+impl StatelessConfig {
+    pub fn new(model: impl Into<String>, workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            model: model.into(),
+            workspace_root: workspace_root.into(),
+            max_steps: DEFAULT_MAX_STEPS,
+            budget: BudgetProfile::Balanced,
+            schemaless: false,
+            max_step_retries: DEFAULT_MAX_STEP_RETRIES,
+            system_prompt: None,
+            budget_locked: false,
+            structured: false,
+            verify_cmd: None,
+            max_verify_repairs: DEFAULT_MAX_VERIFY_REPAIRS,
+            oracle: None,
+            temperature: None,
+            num_ctx: None,
+        }
+    }
+}
+
+pub fn stateless_header_from(base: String, schemaless: bool) -> String {
+    stateless_header_from_with(base, schemaless, false)
+}
+
+pub fn stateless_header_from_with(
+    mut base: String,
+    schemaless: bool,
+    hashline_legacy: bool,
+) -> String {
+    base.push_str(
+        "\n\nSTATELESS MODE: every step is a fresh chat. You receive a single user message with \
+         the compact LEDGER (goal, phase, plan, confirmed facts, touched files, FAILED ATTEMPTS) \
+         plus the freshest observations. Trust the ledger and the observations; never assume a \
+         result that is not written there. Never repeat an entry from FAILED ATTEMPTS.",
+    );
+    if schemaless {
+        let anchor = if hashline_legacy { "42#BX" } else { "42" };
+        let block = "\n\nThis endpoint has NO native tool schemas. Reply with XML-ish blocks only:\n\
+             <trine_action tool=\"read\">{\"path\":\"src/main.rs\"}</trine_action>\n\
+             <trine_action tool=\"edit\" path=\"src/main.rs\">[{\"op\":\"replace\",\"start\":\"__ANCHOR__\",\"content\":\"...\"}]</trine_action>\n\
+             <trine_action tool=\"bash\">{\"command\":\"cargo test\"}</trine_action>\n\
+             Finish with <trine_done>short report</trine_done>. If you still need a tool, send the \
+             action alone: an action in the same reply as <trine_done> wins and the done block is ignored.";
+        base.push_str(&block.replace("__ANCHOR__", anchor));
+    }
+    base.push_str(
+        "\n\nEnd every reply with <summary>one short sentence about what you did</summary>.",
+    );
+    base
+}
+
+pub fn default_stateless_header(workspace_root: &Path, schemaless: bool) -> String {
+    stateless_header_from(default_system_prompt(workspace_root), schemaless)
+}
+
+pub async fn run_stateless_loop(
+    provider: &dyn LlmProvider,
+    registry: &ToolRegistry,
+    sink: &dyn EventSink,
+    transcript: &mut JsonlTranscript,
+    config: &StatelessConfig,
+    prompt: &str,
+) -> Result<RunOutcome, ProviderError> {
+    run_stateless_loop_with_memory(provider, registry, sink, transcript, config, prompt, None).await
+}
+
+pub async fn run_stateless_loop_with_memory(
+    provider: &dyn LlmProvider,
+    registry: &ToolRegistry,
+    sink: &dyn EventSink,
+    transcript: &mut JsonlTranscript,
+    config: &StatelessConfig,
+    prompt: &str,
+    session: Option<&Arc<std::sync::Mutex<StatelessMemory>>>,
+) -> Result<RunOutcome, ProviderError> {
+    let session_id = format!("sess-stateless-{}-{}", now_millis(), std::process::id());
+    sink.emit(AgentEvent::SessionStarted {
+        session_id: session_id.clone(),
+        mode: "stateless".to_string(),
+        model: config.model.clone(),
+    });
+    let _ = transcript.log("user", prompt, None);
+
+    let header = config
+        .system_prompt
+        .clone()
+        .unwrap_or_else(|| default_stateless_header(&config.workspace_root, config.schemaless));
+    let tools = registry.definitions();
+    let parser = TextActionParser::new();
+    registry.set_goal(prompt);
+    let carried = session.and_then(|slot| {
+        slot.lock().ok().map(|guard| {
+            (
+                guard.ledger.clone(),
+                guard.recent_reads.clone(),
+                guard.recent_prompts.clone(),
+            )
+        })
+    });
+    let (carried_ledger, carried_reads, mut recent_prompts) = carried.unwrap_or_default();
+    let mut ledger =
+        carried_ledger.unwrap_or_else(|| StateLedger::new(session_id, prompt.to_string()));
+    if ledger.goal.trim().is_empty() {
+        ledger.goal = prompt.to_string();
+    }
+    recent_prompts.push(prompt.to_string());
+    while recent_prompts.len() > MAX_RECENT_PROMPTS {
+        recent_prompts.remove(0);
+    }
+    let mut memory = StepMemory {
+        recent_reads: carried_reads,
+        ..StepMemory::default()
+    };
+    if config.structured {
+        let budget = if config.budget_locked {
+            config.budget
+        } else {
+            provider.budget_hint().unwrap_or(config.budget)
+        };
+        memory.prefetch = prefetch_memory(&config.workspace_root, prompt, budget);
+    }
+    let mut total = Usage::default();
+    let mut verify_repairs = 0usize;
+    let mut carry_hint: Option<String> = None;
+    let mut unverified_nudged = false;
+    let mut oracle_asked = 0usize;
+    let mut oracle_note: Option<ContextSlice> = None;
+    let mut mutated_this_turn = false;
+
+    let outcome: Result<RunOutcome, ProviderError> = 'run: {
+        for step in 1..=config.max_steps.max(1) {
+            let step_id = step as u32;
+            registry.set_step(step_id);
+            let mut attempt = 0usize;
+            let mut hint = carry_hint.take();
+
+            let injected_note = oracle_note.take();
+            let decision = loop {
+                let directive = build_directive(step, config, hint.as_deref(), &ledger);
+                let budget = if config.budget_locked {
+                    config.budget
+                } else {
+                    provider.budget_hint().unwrap_or(config.budget)
+                };
+                let mut slices = memory.slices_for(step);
+                if let Some(diff) = current_git_diff(&config.workspace_root, &ledger) {
+                    slices.push(diff);
+                }
+                if let Some(note) = &injected_note {
+                    slices.push(note.clone());
+                }
+                if recent_prompts.len() > 1 {
+                    slices.push(recent_prompts_note(&recent_prompts));
+                }
+                let packet =
+                    ContextAssembler::new(budget).assemble(&header, &ledger, slices, &directive);
+                let mut request = packet.into_provider_request(
+                    config.model.clone(),
+                    tools.clone(),
+                    config.schemaless,
+                );
+                request.temperature = config.temperature;
+                request.num_ctx = config.num_ctx;
+
+                match stream_step(provider, sink, request).await {
+                    Ok(reply) => {
+                        accumulate(&mut total, &reply.usage);
+                        sink.emit(AgentEvent::StepCompleted);
+                        if reply.usage != Usage::default() {
+                            sink.emit(AgentEvent::UsageUpdated {
+                                uncached_in: reply
+                                    .usage
+                                    .input_tokens
+                                    .saturating_sub(reply.usage.cached_input_tokens),
+                                cached_in: reply.usage.cached_input_tokens,
+                                output: reply.usage.output_tokens,
+                            });
+                        }
+                        let usage = if reply.usage == Usage::default() {
+                            None
+                        } else {
+                            Some(reply.usage.clone())
+                        };
+                        let _ = transcript.log("assistant", &reply.text, usage);
+                        if let Some(summary) =
+                            crate::modes::instructions::extract_summary(&reply.text)
+                        {
+                            ledger.record_chronology(&summary);
+                        }
+
+                        match classify(&reply, config.schemaless, &parser) {
+                            Reply::Calls(calls) => {
+                                break StepDecision::Calls {
+                                    calls,
+                                    text: reply.text.clone(),
+                                };
+                            }
+                            Reply::Finished(text) => break StepDecision::Finished(text),
+                            Reply::Malformed => {
+                                let _ = registry.rollback_step(step_id);
+                                if attempt < config.max_step_retries {
+                                    attempt += 1;
+                                    hint = Some(
+                                    "Your previous reply had no valid <trine_action ...> block and \
+                                     no <trine_done> block (or invalid JSON inside a tag). Reply \
+                                     again in the required format."
+                                        .to_string(),
+                                );
+                                    sink.emit(AgentEvent::StepError {
+                                        message: "malformed model output; retrying the step"
+                                            .to_string(),
+                                    });
+                                    continue;
+                                }
+                                sink.emit(AgentEvent::StepError {
+                                    message: "malformed model output; abandoning the step"
+                                        .to_string(),
+                                });
+                                break StepDecision::Abort;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        sink.emit(AgentEvent::StepError {
+                            message: error.to_string(),
+                        });
+                        let _ = transcript.log("error", &error.to_string(), None);
+                        let _ = registry.rollback_step(step_id);
+                        if attempt < config.max_step_retries {
+                            attempt += 1;
+                            hint = Some(format!(
+                                "The provider failed: {error}. Re-send the tool call for this step."
+                            ));
+                            continue;
+                        }
+                        sink.emit(AgentEvent::TurnFinished);
+                        break 'run Err(error);
+                    }
+                }
+            };
+
+            match decision {
+                StepDecision::Finished(text) => {
+                    if config.structured && ledger.plan.is_empty() {
+                        let items = parse_plan(&text);
+                        if !items.is_empty() {
+                            set_plan(&mut ledger, items);
+                            ledger.set_phase("plan");
+                            sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+                            continue;
+                        }
+                    }
+
+                    if config.structured
+                        && let Some(command) = config.verify_cmd.as_deref()
+                    {
+                        let call_id = format!("verify-{step_id}");
+                        sink.emit(AgentEvent::ToolStarted {
+                            call_id: call_id.clone(),
+                            name: "verify".to_string(),
+                            summary: command.to_string(),
+                        });
+                        let (exit_code, tail) = run_verify_gate(
+                            config,
+                            &mut ledger,
+                            &mut memory.ephemeral,
+                            step_id,
+                            command,
+                        )
+                        .await;
+                        sink.emit(AgentEvent::ToolFinished {
+                            call_id,
+                            name: "verify".to_string(),
+                            is_error: exit_code != 0,
+                            preview: format!("`{command}` exited {exit_code}"),
+                        });
+
+                        if exit_code == 0 {
+                            close_plan(&mut ledger);
+                            if !text.trim().is_empty() {
+                                let _ = transcript.log("final", &text, None);
+                            }
+                            sink.emit(AgentEvent::TurnFinished);
+                            break 'run Ok(RunOutcome::Completed);
+                        }
+
+                        if let Some(client) = config.oracle.as_deref()
+                            && let Some(note) = maybe_ask_oracle(
+                                client,
+                                &ledger,
+                                &memory.ephemeral,
+                                &config.workspace_root,
+                                verify_repairs + 1,
+                                &mut oracle_asked,
+                            )
+                            .await
+                        {
+                            sink.emit(AgentEvent::StepError {
+                                message: "escalating to the Oracle with a compact brief"
+                                    .to_string(),
+                            });
+                            oracle_note = Some(note);
+                        }
+
+                        if verify_repairs < config.max_verify_repairs {
+                            verify_repairs += 1;
+                            carry_hint = Some(format!(
+                                "the harness ran `{command}` and it failed with exit code {exit_code}. \
+                             Error tail:\n{tail}\nFix the cause, then finish again."
+                            ));
+                            ledger.set_phase("repair");
+                            sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+                            sink.emit(AgentEvent::StepError {
+                                message: format!(
+                                    "verify gate `{command}` failed (exit {exit_code}); repairing \
+                                 ({verify_repairs}/{})",
+                                    config.max_verify_repairs
+                                ),
+                            });
+                            continue;
+                        }
+
+                        sink.emit(AgentEvent::StepError {
+                            message: format!(
+                                "verify gate `{command}` failed (exit {exit_code}) after {} repair \
+                             attempt(s); giving up",
+                                config.max_verify_repairs
+                            ),
+                        });
+                        if !text.trim().is_empty() {
+                            let _ = transcript.log("final", &text, None);
+                        }
+                        sink.emit(AgentEvent::TurnFinished);
+                        break 'run Ok(RunOutcome::VerifyFailed {
+                            command: command.to_string(),
+                            exit_code,
+                            attempts: verify_repairs,
+                        });
+                    }
+
+                    if !config.structured
+                        && !unverified_nudged
+                        && mutated_this_turn
+                        && !ledger.touched_files.is_empty()
+                        && ledger.verification_status != VerifyStatus::Passed
+                        && step < config.max_steps.max(1)
+                    {
+                        unverified_nudged = true;
+                        carry_hint = Some(
+                        "Files were modified and not yet verified. Run the tests/check via bash \
+                         before finishing; if you are certain the work is already correct, reply \
+                         once more without tools to finish."
+                            .to_string(),
+                    );
+                        ledger.set_phase("verify");
+                        sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+                        sink.emit(AgentEvent::StepError {
+                            message:
+                                "finishing with unverified edits; asking once to run the checks"
+                                    .to_string(),
+                        });
+                        continue;
+                    }
+
+                    if !text.trim().is_empty() {
+                        let _ = transcript.log("final", &text, None);
+                    }
+                    sink.emit(AgentEvent::TurnFinished);
+                    break 'run Ok(RunOutcome::Completed);
+                }
+                StepDecision::Abort => {
+                    sink.emit(AgentEvent::TurnFinished);
+                    break 'run Ok(RunOutcome::Aborted {
+                        reason: "malformed model output; the step was abandoned".to_string(),
+                    });
+                }
+                StepDecision::Calls { calls, text } => {
+                    if config.structured && ledger.plan.is_empty() {
+                        let items = parse_plan(&text);
+                        if !items.is_empty() {
+                            set_plan(&mut ledger, items);
+                        }
+                    }
+                    memory.ephemeral.clear();
+                    let mut mutated = false;
+                    for call in calls {
+                        let outcome = execute_tool(sink, transcript, registry, &call).await;
+                        if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
+                            mutated = true;
+                            mutated_this_turn = true;
+                        }
+                        update_state(&mut ledger, &mut memory, step_id, &call, &outcome);
+                    }
+                    if config.structured && mutated {
+                        advance_plan(&mut ledger);
+                    }
+                    ledger.set_phase(format!("step_{}", step + 1));
+                    sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+                }
+            }
+        }
+
+        sink.emit(AgentEvent::TurnFinished);
+        break 'run Ok(RunOutcome::Aborted {
+            reason: format!(
+                "step budget {} exhausted before the task was finished",
+                config.max_steps
+            ),
+        });
+    };
+
+    if let Some(slot) = session
+        && let Ok(mut guard) = slot.lock()
+    {
+        guard.ledger = Some(ledger.clone());
+        guard.recent_reads = memory.recent_reads.clone();
+        guard.recent_prompts = recent_prompts;
+    }
+    outcome
+}
+
+#[derive(Debug, Default)]
+struct StepMemory {
+    ephemeral: Vec<ContextSlice>,
+    recent_reads: Vec<ContextSlice>,
+    prefetch: Vec<ContextSlice>,
+}
+
+impl StepMemory {
+    fn slices_for(&self, step: usize) -> Vec<ContextSlice> {
+        let mut slices = self.ephemeral.clone();
+        if step <= PREFETCH_MAX_STEP && self.recent_reads.is_empty() {
+            for slice in &self.prefetch {
+                if !slices.contains(slice) {
+                    slices.push(slice.clone());
+                }
+            }
+        }
+        slices.extend(self.recent_reads.iter().cloned());
+        slices
+    }
+
+    fn remember_read(&mut self, slice: ContextSlice) {
+        let ContextSlice::FileLines {
+            path,
+            start_line,
+            end_line,
+            ..
+        } = &slice
+        else {
+            return;
+        };
+        let path = path.clone();
+        let range = (*start_line, *end_line);
+        self.recent_reads.retain(|existing| {
+            let ContextSlice::FileLines {
+                path: existing_path,
+                start_line,
+                end_line,
+                ..
+            } = existing
+            else {
+                return false;
+            };
+            !(existing_path == &path && ranges_overlap((*start_line, *end_line), range))
+        });
+        self.recent_reads.push(slice);
+        while self.recent_reads.len() > MAX_RECENT_READS {
+            self.recent_reads.remove(0);
+        }
+        while self.recent_reads.len() > 1
+            && recent_reads_tokens(&self.recent_reads) > RECENT_READS_TOKEN_CAP
+        {
+            self.recent_reads.remove(0);
+        }
+        if recent_reads_tokens(&self.recent_reads) > RECENT_READS_TOKEN_CAP
+            && let Some(last) = self.recent_reads.last_mut()
+        {
+            *last = last.with_body_truncated(RECENT_READS_TOKEN_CAP * 4);
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &str) {
+        self.recent_reads.retain(
+            |slice| !matches!(slice, ContextSlice::FileLines { path: known, .. } if known == path),
+        );
+    }
+}
+
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    if a.0 == 0 && a.1 == 0 || b.0 == 0 && b.1 == 0 {
+        return true;
+    }
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn recent_reads_tokens(slices: &[ContextSlice]) -> usize {
+    slices
+        .iter()
+        .map(|slice| crate::core::context::estimate_tokens(&slice.render()))
+        .sum()
+}
+
+enum StepDecision {
+    Calls { calls: Vec<ToolCall>, text: String },
+    Finished(String),
+    Abort,
+}
+
+enum Reply {
+    Calls(Vec<ToolCall>),
+    Finished(String),
+    Malformed,
+}
+
+struct StepReply {
+    message: Message,
+    text: String,
+    usage: Usage,
+}
+
+fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> Reply {
+    if schemaless {
+        match parser.parse(&reply.text) {
+            Ok(parsed) => {
+                let calls = parsed.tool_calls();
+                if calls.is_empty() {
+                    Reply::Finished(parsed.done.unwrap_or_default())
+                } else {
+                    Reply::Calls(calls)
+                }
+            }
+            Err(TextParseError::MalformedOutput) => Reply::Malformed,
+        }
+    } else {
+        let calls = collect_tool_calls(&reply.message);
+        if calls.is_empty() {
+            Reply::Finished(reply.text.clone())
+        } else {
+            Reply::Calls(calls)
+        }
+    }
+}
+
+async fn stream_step(
+    provider: &dyn LlmProvider,
+    sink: &dyn EventSink,
+    request: ProviderRequest,
+) -> Result<StepReply, ProviderError> {
+    let mut stream = provider.stream(request).await?;
+    let mut usage = Usage::default();
+    let mut text = String::new();
+    let mut terminal: Option<Message> = None;
+
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::TextDelta(delta) => {
+                text.push_str(&delta);
+                sink.emit(AgentEvent::TextDelta(delta));
+            }
+            StreamEvent::ThinkingDelta(delta) => sink.emit(AgentEvent::ThinkingDelta(delta)),
+            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::Usage(step_usage) => usage = step_usage,
+            StreamEvent::Done { message, .. } => {
+                terminal = Some(message);
+                break;
+            }
+            StreamEvent::Error(error) => return Err(error),
+        }
+    }
+
+    let Some(message) = terminal else {
+        return Err(ProviderError::new(
+            ProviderErrorKind::TransportBroken,
+            "stateless provider stream ended without a terminal event",
+        ));
+    };
+    let final_text = if text.trim().is_empty() {
+        message_text(&message)
+    } else {
+        text
+    };
+    Ok(StepReply {
+        message,
+        text: final_text,
+        usage,
+    })
+}
+
+async fn execute_tool(
+    sink: &dyn EventSink,
+    transcript: &mut JsonlTranscript,
+    registry: &ToolRegistry,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let args = match prepare_arguments(call) {
+        Ok(args) => args,
+        Err(message) => {
+            let outcome = ToolOutcome {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: serde_json::json!({ "error": message }).to_string(),
+                is_error: true,
+                file_diff: None,
+            };
+            finish_tool(sink, transcript, &outcome);
+            return outcome;
+        }
+    };
+    sink.emit(AgentEvent::ToolStarted {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        summary: summarize(&call.name, &args),
+    });
+    if registry.approvals_enabled() && matches!(call.name.as_str(), "bash" | "write" | "edit") {
+        let allowed = crate::modes::request_tool_approval(sink, &call.name, &args).await;
+        if !allowed {
+            let denied = ToolOutcome {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: serde_json::json!({ "error": "denied by user" }).to_string(),
+                is_error: true,
+                file_diff: None,
+            };
+            finish_tool(sink, transcript, &denied);
+            return denied;
+        }
+    }
+    let outcome = registry.call(&call.id, &call.name, &args).await;
+    finish_tool(sink, transcript, &outcome);
+    outcome
+}
+
+fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: &ToolOutcome) {
+    let _ = transcript.log("tool_result", &outcome.content, None);
+    sink.emit(AgentEvent::ToolFinished {
+        call_id: outcome.tool_call_id.clone(),
+        name: outcome.name.clone(),
+        is_error: outcome.is_error,
+        preview: crate::modes::loop_basic::tool_preview(&outcome.name, &outcome.content),
+    });
+    crate::tools::dispatcher::emit_outcome_extras(sink, outcome);
+}
+
+fn update_state(
+    ledger: &mut StateLedger,
+    memory: &mut StepMemory,
+    step: u32,
+    call: &ToolCall,
+    outcome: &ToolOutcome,
+) {
+    if call.name == "todo"
+        && !outcome.is_error
+        && let Ok(value) = serde_json::from_str::<Value>(&outcome.content)
+        && let Some(items) = value.get("todos")
+        && let Ok(list) = serde_json::from_value::<Vec<crate::core::types::TodoItem>>(items.clone())
+    {
+        ledger.set_plan_from_todos(&list);
+    }
+    let args = &call.arguments;
+    let path = args.get("path").and_then(Value::as_str);
+
+    if outcome.is_error {
+        ledger.record_failed_attempt(
+            step,
+            summarize(&call.name, args),
+            compact_tail(&outcome.content),
+        );
+        remember(
+            &mut memory.ephemeral,
+            ContextSlice::CommandTail {
+                command: match path {
+                    Some(path) => format!("{} {path}", call.name),
+                    None => call.name.clone(),
+                },
+                exit_code: 1,
+                tail: compact_tail(&outcome.content),
+                artifact_path: None,
+            },
+        );
+        return;
+    }
+
+    match call.name.as_str() {
+        "read" => {
+            if let Some(path) = path {
+                memory.remember_read(file_lines_slice(path, &outcome.content));
+                ledger.record_confirmed_fact(format!("{path}: read"));
+            }
+        }
+        "write" | "edit" => {
+            if let Some(path) = path {
+                memory.invalidate_path(path);
+                ledger.record_touched_file(path, format!("{} applied", call.name));
+                ledger.record_confirmed_fact(format!("{path}: {} applied", call.name));
+                if ledger.verification_status == VerifyStatus::Passed {
+                    ledger.set_verification_status(VerifyStatus::NotRun);
+                }
+            }
+        }
+        "bash" => {
+            let value: Value = serde_json::from_str(&outcome.content).unwrap_or(Value::Null);
+            let exit_code = value.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let stdout = value.get("stdout").and_then(Value::as_str).unwrap_or("");
+            let stderr = value.get("stderr").and_then(Value::as_str).unwrap_or("");
+            let command = value
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("bash")
+                .to_string();
+            let tail = if stderr.trim().is_empty() {
+                compact_tail(stdout)
+            } else {
+                compact_tail(&format!("{stdout}\n[stderr]\n{stderr}"))
+            };
+            if exit_code != 0 {
+                ledger.record_failed_attempt(step, format!("`{command}` failed"), tail.clone());
+                ledger.set_verification(VerifyStatus::Failed, &command);
+            } else {
+                ledger.set_verification(VerifyStatus::Passed, &command);
+                ledger.record_confirmed_fact(format!("`{command}` exited 0"));
+            }
+            remember(
+                &mut memory.ephemeral,
+                ContextSlice::CommandTail {
+                    command,
+                    exit_code,
+                    tail,
+                    artifact_path: value
+                        .get("artifact_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                },
+            );
+        }
+        "glob" | "grep" => {
+            let needle = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .unwrap_or(&call.name);
+            remember(
+                &mut memory.ephemeral,
+                ContextSlice::RagNote {
+                    source: format!("{}:{needle}", call.name),
+                    relevance: 0.4,
+                    text: compact_tail(&outcome.content),
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+fn remember(observations: &mut Vec<ContextSlice>, slice: ContextSlice) {
+    observations.push(slice);
+    while observations.len() > MAX_OBSERVATIONS {
+        let index = observations
+            .iter()
+            .position(|slice| {
+                !matches!(slice, ContextSlice::CommandTail { exit_code, .. } if *exit_code != 0)
+            })
+            .unwrap_or(0);
+        observations.remove(index);
+    }
+}
+
+fn file_lines_slice(path: &str, body: &str) -> ContextSlice {
+    let mut start_line = 0usize;
+    let mut end_line = 0usize;
+    let numbered: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            let Some((anchor, _)) = line.split_once(':') else {
+                return false;
+            };
+            let Some((line_no, _)) = anchor.split_once('#') else {
+                return false;
+            };
+            !line_no.is_empty() && line_no.bytes().all(|b| b.is_ascii_digit())
+        })
+        .collect();
+    if let Some(first) = numbered.first().and_then(|line| line.split_once('#'))
+        && let Some(last) = numbered.last().and_then(|line| line.split_once('#'))
+    {
+        start_line = first.0.trim().parse().unwrap_or(0);
+        end_line = last.0.trim().parse().unwrap_or(0);
+    }
+    ContextSlice::FileLines {
+        path: path.to_string(),
+        start_line,
+        end_line,
+        hashlined_body: body.trim_end().to_string(),
+    }
+}
+
+fn recent_prompts_note(prompts: &[String]) -> ContextSlice {
+    let body = prompts
+        .iter()
+        .map(|prompt| {
+            let flat: String = prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(RECENT_PROMPT_CHARS)
+                .collect();
+            format!("- {flat}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ContextSlice::RagNote {
+        source: "recent user turns".to_string(),
+        relevance: 0.6,
+        text: body,
+    }
+}
+
+fn build_directive(
+    step: usize,
+    config: &StatelessConfig,
+    hint: Option<&str>,
+    ledger: &StateLedger,
+) -> String {
+    let remaining = if config.structured {
+        remaining_plan_lines(ledger)
+    } else {
+        Vec::new()
+    };
+    let mut directive = if config.structured {
+        if !remaining.is_empty() {
+            format!(
+                "REMAINING PLAN (optional guide, step {step}) — close several items at once or \
+                 skip items whose changes are already made; this list is not a step-by-step lock:\n{}",
+                remaining.join("\n")
+            )
+        } else if ledger.plan.is_empty() {
+            format!(
+                "OPTIONAL PLAN (step {step}): if a short plan helps, put {MIN_PLAN_ITEMS}-\
+                 {MAX_PLAN_ITEMS} lines inside <trine_plan>...</trine_plan> in the same reply as \
+                 your first tool call — it costs no extra step. Otherwise start now: gather only \
+                 the facts you need, then make the smallest change."
+            )
+        } else {
+            "All plan items are already closed. Keep the remaining work to the smallest fix and \
+             finish as soon as the task is verified."
+                .to_string()
+        }
+    } else if step == 1 {
+        "Start now: gather only the facts you need (read/glob/grep), then make the smallest change."
+            .to_string()
+    } else {
+        "Continue with the single next step. Use the ledger and the observations above; do not \
+         repeat failed attempts."
+            .to_string()
+    };
+    if config.structured && !remaining.is_empty() {
+        directive.push_str(
+            "\nFinish as soon as the task is verified; do not spend extra steps just to close the \
+             list.",
+        );
+    }
+    if config.schemaless {
+        directive.push_str(
+            " Reply with <trine_action ...> blocks only, or <trine_done>...</trine_done> when the \
+             task is verified.",
+        );
+    } else {
+        directive
+            .push_str(" Call at most one tool, or answer without tools when the task is done.");
+    }
+    if !ledger.touched_files.is_empty() && ledger.verification_status != VerifyStatus::Passed {
+        directive.push_str(
+            "\nFiles were modified and not yet verified; run tests/check via bash before finishing.",
+        );
+    }
+    if config.structured
+        && let Some(command) = config.verify_cmd.as_deref()
+    {
+        directive.push_str(&format!(
+            "\nThe harness runs `{command}` itself when you finish; do not run it manually."
+        ));
+    }
+    if let Some(hint) = hint {
+        directive.push_str("\nPREVIOUS ATTEMPT FAILED: ");
+        directive.push_str(hint);
+    }
+    directive
+}
+
+fn prefetch_memory(root: &Path, goal: &str, budget: BudgetProfile) -> Vec<ContextSlice> {
+    let Ok(mut store) = MemoryStore::open(root) else {
+        return Vec::new();
+    };
+    let _ = store.sync_workspace();
+    ContextAssembler::new(budget).pack_prefetch(store.prefetch(goal, PREFETCH_LIMIT))
+}
+
+fn remaining_plan_lines(ledger: &StateLedger) -> Vec<String> {
+    ledger
+        .plan
+        .iter()
+        .filter(|item| item.status != PlanStatus::Done)
+        .map(|item| format!("{}. {}", item.step, item.description.trim()))
+        .collect()
+}
+
+fn set_plan(ledger: &mut StateLedger, items: Vec<String>) {
+    ledger.plan = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, description)| PlanItem {
+            step: index as u32 + 1,
+            description,
+            status: if index == 0 {
+                PlanStatus::Active
+            } else {
+                PlanStatus::Pending
+            },
+        })
+        .collect();
+}
+
+fn advance_plan(ledger: &mut StateLedger) {
+    if let Some(active) = ledger
+        .plan
+        .iter_mut()
+        .find(|item| item.status == PlanStatus::Active)
+    {
+        active.status = PlanStatus::Done;
+    }
+    if let Some(next) = ledger
+        .plan
+        .iter_mut()
+        .find(|item| item.status == PlanStatus::Pending)
+    {
+        next.status = PlanStatus::Active;
+    }
+}
+
+fn close_plan(ledger: &mut StateLedger) {
+    for item in &mut ledger.plan {
+        item.status = PlanStatus::Done;
+    }
+}
+
+fn parse_plan(text: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(start) = text.find("<trine_plan>") {
+        let rest = &text[start + "<trine_plan>".len()..];
+        let body = rest.split("</trine_plan>").next().unwrap_or(rest);
+        for line in body.lines() {
+            if let Some(item) = plan_line(line) {
+                items.push(item);
+            }
+        }
+    }
+    if items.is_empty() {
+        for line in text.lines() {
+            if let Some(item) = numbered_plan_line(line.trim()) {
+                items.push(item);
+            }
+        }
+    }
+    items.truncate(MAX_PLAN_ITEMS);
+    if items.len() < MIN_PLAN_ITEMS {
+        Vec::new()
+    } else {
+        items
+    }
+}
+
+fn plan_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    let item = numbered_plan_line(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let item = item.trim();
+    if item.is_empty() || item.starts_with("```") || item.starts_with('#') {
+        None
+    } else {
+        Some(item.to_string())
+    }
+}
+
+fn numbered_plan_line(line: &str) -> Option<String> {
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &line[digits..];
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+async fn run_verify_gate(
+    config: &StatelessConfig,
+    ledger: &mut StateLedger,
+    observations: &mut Vec<ContextSlice>,
+    step: u32,
+    command: &str,
+) -> (i32, String) {
+    let options = ExecOptions {
+        artifact_dir: config.workspace_root.join(".trine/artifacts"),
+        ..ExecOptions::default()
+    };
+    let wrapped = format!("cd -- {} && {command}", shell_quote(&config.workspace_root));
+    let (exit_code, tail, artifact_path) = match exec::run(&wrapped, &options).await {
+        Ok(output) => {
+            let exit_code = output.exit_code.unwrap_or(-1);
+            let tail = if output.stderr.trim().is_empty() {
+                compact_tail(&output.stdout)
+            } else {
+                compact_tail(&format!("{}\n[stderr]\n{}", output.stdout, output.stderr))
+            };
+            (exit_code, tail, output.artifact_path)
+        }
+        Err(error) => (-1, compact_tail(&error.to_string()), None),
+    };
+
+    if exit_code == 0 {
+        ledger.set_verification(VerifyStatus::Passed, command);
+        ledger.record_confirmed_fact(format!("verify gate: `{command}` exited 0"));
+    } else {
+        ledger.set_verification(VerifyStatus::Failed, command);
+        ledger.record_failed_attempt(
+            step,
+            format!("verify gate: `{command}` failed"),
+            tail.clone(),
+        );
+    }
+    observations.clear();
+    remember(
+        observations,
+        ContextSlice::CommandTail {
+            command: command.to_string(),
+            exit_code,
+            tail: tail.clone(),
+            artifact_path,
+        },
+    );
+    (exit_code, tail)
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn compact_tail(text: &str) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= OBSERVATION_TAIL_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(trimmed.chars().skip(count - OBSERVATION_TAIL_CHARS));
+    out
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn accumulate(total: &mut Usage, step: &Usage) {
+    total.input_tokens += step.input_tokens;
+    total.cached_input_tokens += step.cached_input_tokens;
+    total.output_tokens += step.output_tokens;
+    total.thinking_tokens += step.thinking_tokens;
+}
+
+pub fn current_git_diff(root: &Path, ledger: &StateLedger) -> Option<ContextSlice> {
+    use std::process::{Command, Stdio};
+
+    let mut stat_cmd = Command::new("git");
+    stat_cmd
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--stat"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let stat = stat_cmd.output().ok()?;
+    if !stat.status.success() {
+        return None;
+    }
+    let stat = String::from_utf8_lossy(&stat.stdout).trim_end().to_string();
+
+    let patch = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "-U2"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !patch.status.success() {
+        return None;
+    }
+    let patch = String::from_utf8_lossy(&patch.stdout);
+    if stat.is_empty() && patch.trim().is_empty() {
+        return None;
+    }
+    if stat.is_empty() && ledger.touched_files.is_empty() {
+        return None;
+    }
+    let mut kept = String::new();
+    for line in patch.lines().take(GIT_DIFF_LINES) {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if patch.lines().count() > GIT_DIFF_LINES {
+        kept.push_str("… [diff truncated]\n");
+    }
+    Some(ContextSlice::GitDiff { stat, patch: kept })
+}
+
+async fn maybe_ask_oracle(
+    client: &OracleClient,
+    ledger: &StateLedger,
+    observations: &[ContextSlice],
+    workspace_root: &Path,
+    failures: usize,
+    asked: &mut usize,
+) -> Option<ContextSlice> {
+    let repeated = has_repeated_failure(ledger);
+    if failures < ORACLE_ESCALATE_AFTER && !repeated {
+        return None;
+    }
+    *asked += 1;
+
+    let mut brief = OracleBrief::new(
+        OracleTaskKind::Debug,
+        format!(
+            "The harness is stuck repairing a failing check for this task: {}\nPhase: {}",
+            ledger.goal.trim(),
+            ledger.current_phase.trim()
+        ),
+    )
+    .with_constraints(ledger.constraints.clone());
+    if let Some(tail) = last_error_tail(observations) {
+        brief = brief.with_error(tail);
+    }
+    if let Some(ContextSlice::GitDiff { stat, patch }) = current_git_diff(workspace_root, ledger) {
+        brief.relevant_code = format!("{stat}\n{patch}");
+    }
+    brief.already_tried = ledger
+        .failed_attempts
+        .iter()
+        .map(|attempt| {
+            format!(
+                "step {}: {} | {}",
+                attempt.step,
+                attempt.summary.trim(),
+                attempt.error_tail.trim()
+            )
+        })
+        .collect();
+
+    let answer = client.ask_blocking(&brief).await.ok()?;
+    let trimmed: String = answer.chars().take(ORACLE_NOTE_CHARS).collect();
+    Some(ContextSlice::RagNote {
+        source: "oracle".to_string(),
+        relevance: 1.0,
+        text: format!(
+            "External Oracle ({} mode) on the current dead end:\n{}",
+            client.mode_str(),
+            trimmed.trim()
+        ),
+    })
+}
+
+fn has_repeated_failure(ledger: &StateLedger) -> bool {
+    let attempts = &ledger.failed_attempts;
+    attempts.iter().enumerate().any(|(index, attempt)| {
+        attempts[index + 1..]
+            .iter()
+            .any(|other| other.summary.trim() == attempt.summary.trim())
+    })
+}
+
+fn last_error_tail(observations: &[ContextSlice]) -> Option<String> {
+    observations.iter().rev().find_map(|slice| match slice {
+        ContextSlice::CommandTail {
+            exit_code,
+            tail,
+            command,
+            ..
+        } if *exit_code != 0 => Some(format!("`{command}` exited {exit_code}:\n{tail}")),
+        _ => None,
+    })
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_observation_keeps_hashlines_and_range() {
+        let body = "--- foo.txt (lines 1-2 of 2) ---\n1#AB:helo world\n2#CD:bye";
+        let slice = file_lines_slice("foo.txt", body);
+        match slice {
+            ContextSlice::FileLines {
+                start_line,
+                end_line,
+                ref hashlined_body,
+                ..
+            } => {
+                assert_eq!((start_line, end_line), (1, 2));
+                assert!(hashlined_body.contains("1#AB:helo world"));
+            }
+            other => panic!("unexpected slice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outline_observation_keeps_path_and_line_range() {
+        let body = "--- big.rs (outline, 400 total lines) ---\nL1-300 pub fn alpha()\n\n--- big.rs (head) ---\n1#AB:pub fn f0() {}\n2#CD:// filler\n[Outline mode: 400 total lines. Call read(path, start_line, limit) for exact lines or raw=true]";
+        match file_lines_slice("big.rs", body) {
+            ContextSlice::FileLines {
+                path,
+                start_line,
+                end_line,
+                hashlined_body,
+            } => {
+                assert_eq!(path, "big.rs");
+                assert_eq!((start_line, end_line), (1, 2));
+                assert!(hashlined_body.contains("[Outline mode:"));
+                assert!(hashlined_body.contains("L1-300 pub fn alpha()"));
+            }
+            other => panic!("unexpected slice: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn observations_drop_non_errors_first() {
+        let mut observations = Vec::new();
+        remember(
+            &mut observations,
+            ContextSlice::CommandTail {
+                command: "cargo test".to_string(),
+                exit_code: 1,
+                tail: "error".to_string(),
+                artifact_path: None,
+            },
+        );
+        for index in 0..MAX_OBSERVATIONS {
+            remember(
+                &mut observations,
+                ContextSlice::RagNote {
+                    source: format!("note-{index}"),
+                    relevance: 0.1,
+                    text: "x".to_string(),
+                },
+            );
+        }
+        assert_eq!(observations.len(), MAX_OBSERVATIONS);
+        assert!(matches!(
+            observations.first(),
+            Some(ContextSlice::CommandTail { exit_code: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn directive_mentions_text_protocol_when_schemaless() {
+        let mut config = StatelessConfig::new("m", "/tmp");
+        config.schemaless = true;
+        let ledger = StateLedger::new("t", "g");
+        let directive = build_directive(1, &config, Some("bad output"), &ledger);
+        assert!(directive.contains("<trine_done>"));
+        assert!(directive.contains("PREVIOUS ATTEMPT FAILED: bad output"));
+    }
+
+    #[test]
+    fn plan_is_parsed_from_tag_and_numbered_list() {
+        let tagged = "<trine_plan>\n1. read foo.txt\n2. fix the value\n3. verify\n</trine_plan>";
+        assert_eq!(
+            parse_plan(tagged),
+            vec!["read foo.txt", "fix the value", "verify"]
+        );
+        let numbered = "Plan:\n1) read foo.txt\n2) fix the value";
+        assert_eq!(parse_plan(numbered), vec!["read foo.txt", "fix the value"]);
+        assert!(parse_plan("1. only one thing").is_empty());
+        assert!(parse_plan("I will fix the file now.").is_empty());
+    }
+
+    #[test]
+    fn plan_advances_only_through_active_item() {
+        let mut ledger = StateLedger::new("t", "g");
+        set_plan(
+            &mut ledger,
+            vec!["read foo.txt".to_string(), "fix the value".to_string()],
+        );
+        assert_eq!(ledger.plan[0].status, PlanStatus::Active);
+        assert_eq!(ledger.plan[1].status, PlanStatus::Pending);
+        advance_plan(&mut ledger);
+        assert_eq!(ledger.plan[0].status, PlanStatus::Done);
+        assert_eq!(ledger.plan[1].status, PlanStatus::Active);
+        assert!(ledger.render_compact().contains("PLAN:"));
+    }
+
+    #[test]
+    fn successful_bash_records_verification_command() {
+        let mut ledger = StateLedger::new("t", "fix foo");
+        let mut memory = StepMemory::default();
+        let call = ToolCall {
+            id: "call_bash".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({"command": "cargo test"}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let outcome = ToolOutcome {
+            tool_call_id: "call_bash".to_string(),
+            name: "bash".to_string(),
+            content: serde_json::json!({
+                "exit_code": 0,
+                "stdout": "all tests passed",
+                "stderr": "",
+                "command": "cargo test"
+            })
+            .to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_state(&mut ledger, &mut memory, 1, &call, &outcome);
+        assert_eq!(ledger.verification_status, VerifyStatus::Passed);
+        assert_eq!(ledger.verification_command.as_deref(), Some("cargo test"));
+        let rendered = ledger.render_compact();
+        assert!(rendered.contains("VERIFY: passed (`cargo test`)"));
+    }
+
+    fn read_call(id: &str, path: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": path}),
+            raw_arguments: None,
+            thought_signature: None,
+        }
+    }
+
+    fn read_outcome(path: &str, body: &str) -> ToolOutcome {
+        ToolOutcome {
+            tool_call_id: format!("call_{path}"),
+            name: "read".to_string(),
+            content: format!("--- {path} (lines 1-2 of 2) ---\n{body}"),
+            is_error: false,
+            file_diff: None,
+        }
+    }
+
+    #[test]
+    fn stateless_retains_two_recent_reads_across_files() {
+        let mut ledger = StateLedger::new("t", "fix both files");
+        let mut memory = StepMemory::default();
+
+        update_state(
+            &mut ledger,
+            &mut memory,
+            1,
+            &read_call("c1", "file_a.rs"),
+            &read_outcome("file_a.rs", "1#AA:left 5\n2#AB:right 1"),
+        );
+        let bash_call = ToolCall {
+            id: "c2".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::json!({"command": "git status"}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let bash_outcome = ToolOutcome {
+            tool_call_id: "c2".to_string(),
+            name: "bash".to_string(),
+            content: serde_json::json!({
+                "exit_code": 0,
+                "stdout": "ephemeral noise from step one",
+                "stderr": "",
+                "command": "git status"
+            })
+            .to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_state(&mut ledger, &mut memory, 1, &bash_call, &bash_outcome);
+        assert!(
+            memory
+                .slices_for(2)
+                .iter()
+                .any(|slice| matches!(slice, ContextSlice::CommandTail { .. })),
+            "step 1 ephemeral log must reach step 2"
+        );
+
+        memory.ephemeral.clear();
+        update_state(
+            &mut ledger,
+            &mut memory,
+            2,
+            &read_call("c3", "file_b.rs"),
+            &read_outcome("file_b.rs", "1#CD:noisy_b helper\n2#CE:return 7"),
+        );
+
+        let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble(
+            "HEADER",
+            &ledger,
+            memory.slices_for(3),
+            "fix both files",
+        );
+        let rendered = packet.render_user_message();
+        assert!(rendered.contains("## FileLines: file_a.rs"), "{rendered}");
+        assert!(rendered.contains("## FileLines: file_b.rs"), "{rendered}");
+        assert!(
+            !rendered.contains("ephemeral noise from step one"),
+            "step 1 bash log must not leak into step 3: {rendered}"
+        );
+    }
+
+    #[test]
+    fn edits_invalidate_cached_reads_of_the_same_path() {
+        let mut ledger = StateLedger::new("t", "fix foo");
+        let mut memory = StepMemory::default();
+        update_state(
+            &mut ledger,
+            &mut memory,
+            1,
+            &read_call("c1", "foo.rs"),
+            &read_outcome("foo.rs", "1#AA:let x = 1;\n2#AB:let y = 2;"),
+        );
+        assert!(!memory.recent_reads.is_empty());
+
+        let edit = ToolCall {
+            id: "c2".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "foo.rs", "ops": []}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let edit_outcome = ToolOutcome {
+            tool_call_id: "c2".to_string(),
+            name: "edit".to_string(),
+            content: serde_json::json!({"path": "foo.rs"}).to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_state(&mut ledger, &mut memory, 2, &edit, &edit_outcome);
+        assert!(
+            memory.recent_reads.is_empty(),
+            "stale LINE#HASH must never survive an edit: {:?}",
+            memory.recent_reads
+        );
+    }
+
+    struct NoopSink;
+
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: AgentEvent) {}
+    }
+
+    struct ScriptedProvider {
+        requests: std::sync::Mutex<Vec<ProviderRequest>>,
+        replies: std::sync::Mutex<Vec<Message>>,
+        caps: crate::providers::ProviderCapabilities,
+    }
+
+    impl ScriptedProvider {
+        fn new(replies: Vec<Message>) -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+                replies: std::sync::Mutex::new(replies),
+                caps: crate::providers::ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedProvider {
+        fn id(&self) -> &str {
+            "scripted"
+        }
+
+        fn capabilities(&self) -> &crate::providers::ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+        ) -> Result<crate::providers::ProviderStream, ProviderError> {
+            self.requests.lock().unwrap().push(request);
+            let message = {
+                let mut replies = self.replies.lock().unwrap();
+                if replies.is_empty() {
+                    Message {
+                        role: crate::core::types::Role::Assistant,
+                        content: vec![crate::core::types::ContentBlock::Text {
+                            text: "done".to_string(),
+                        }],
+                        tool_calls: None,
+                    }
+                } else {
+                    replies.remove(0)
+                }
+            };
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                StreamEvent::Done {
+                    stop_reason: crate::core::types::StopReason::EndTurn,
+                    message,
+                },
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_plan_step_executes_tool_call_in_same_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "left 5\nright 1\n").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "<trine_plan>\n1. read a.txt\n2. report the values\n</trine_plan>"
+                        .to_string(),
+                }],
+                tool_calls: Some(vec![read_call("call_plan_read", "a.txt")]),
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "values reported".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("plan-tool", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.structured = true;
+        config.max_steps = 2;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "read a.txt and report the values",
+        )
+        .await
+        .expect("loop must finish");
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "plan and first tool call must share one step, not burn two"
+        );
+        let second = requests[1].messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            second.contains("## FileLines: a.txt"),
+            "the tool call from the plan turn must have executed: {second}"
+        );
+    }
+
+    fn write_call(id: &str, path: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: "write".to_string(),
+            arguments: serde_json::json!({"path": path, "content": "hello\n"}),
+            raw_arguments: None,
+            thought_signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn soft_nudge_once_when_finishing_right_after_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![],
+                tool_calls: Some(vec![write_call("call_write", "a.txt")]),
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "done".to_string(),
+                }],
+                tool_calls: None,
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "really done".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("nudge", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 6;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "create a.txt",
+        )
+        .await
+        .expect("loop completes after the second confirmation");
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the first EndTurn after an unverified edit must get exactly one extra step"
+        );
+        let last = requests[2].messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            last.contains("not yet verified"),
+            "the nudge must ask for verification: {last}"
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_nudge_does_not_loop_on_repeated_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![],
+                tool_calls: Some(vec![write_call("call_write", "a.txt")]),
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "done".to_string(),
+                }],
+                tool_calls: None,
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "still done".to_string(),
+                }],
+                tool_calls: None,
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "unreachable".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("nudge-once", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 8;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "create a.txt",
+        )
+        .await
+        .expect("loop completes");
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            3,
+            "only one soft nudge per task"
+        );
+    }
+
+    #[tokio::test]
+    async fn structured_green_verify_gate_finishes_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let provider = ScriptedProvider::new(vec![Message {
+            role: crate::core::types::Role::Assistant,
+            content: vec![crate::core::types::ContentBlock::Text {
+                text: "done".to_string(),
+            }],
+            tool_calls: None,
+        }]);
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("verify-ok", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.structured = true;
+        config.max_steps = 3;
+        config.verify_cmd = Some("grep -q hello a.txt".to_string());
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "finish",
+        )
+        .await
+        .expect("loop completes");
+        assert!(
+            matches!(outcome, RunOutcome::Completed),
+            "a green VerifyGate must not block completion: {outcome:?}"
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn structured_directive_is_an_optional_guide_not_a_lock() {
+        let mut config = StatelessConfig::new("m", "/tmp");
+        config.structured = true;
+        let mut ledger = StateLedger::new("t", "g");
+        set_plan(
+            &mut ledger,
+            vec!["read a.txt".to_string(), "fix the value".to_string()],
+        );
+        let directive = build_directive(2, &config, None, &ledger);
+        assert!(directive.contains("REMAINING PLAN"));
+        assert!(directive.contains("2. fix the value"));
+        assert!(!directive.contains("STRUCTURED PLAN ITEM"));
+        assert!(
+            directive.contains("close several items at once"),
+            "{directive}"
+        );
+
+        close_plan(&mut ledger);
+        assert!(remaining_plan_lines(&ledger).is_empty());
+        assert!(
+            ledger
+                .plan
+                .iter()
+                .all(|item| item.status == PlanStatus::Done)
+        );
+    }
+
+    #[test]
+    fn packet_size_plateaus_across_ten_steps() {
+        let mut ledger = StateLedger::new("t", "fix foo");
+        let mut memory = StepMemory::default();
+        let body = format!(
+            "--- foo.txt (lines 1-40 of 40) ---\n{}",
+            "1#AB:hello world, this is a single source line\n".repeat(40)
+        );
+        let call = ToolCall {
+            id: "call_read".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "foo.txt"}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let outcome = ToolOutcome {
+            tool_call_id: "call_read".to_string(),
+            name: "read".to_string(),
+            content: body,
+            is_error: false,
+            file_diff: None,
+        };
+
+        let mut sizes = Vec::new();
+        for step in 1..=10usize {
+            memory.ephemeral.clear();
+            update_state(&mut ledger, &mut memory, step as u32, &call, &outcome);
+            let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble(
+                "HEADER",
+                &ledger,
+                memory.slices_for(step),
+                "Continue with the single next step.",
+            );
+            sizes.push(crate::core::context::estimate_tokens(
+                &packet.render_user_message(),
+            ));
+        }
+
+        assert_eq!(
+            sizes[1], sizes[9],
+            "packet must hit a plateau, not grow linearly: {sizes:?}"
+        );
+        assert!(
+            sizes[9] <= sizes[0] + 20,
+            "ten steps must not inflate the packet: {sizes:?}"
+        );
+    }
+
+    #[test]
+    fn auto_policy_picks_free_guided_text() {
+        use StatelessProfile::*;
+        assert_eq!(
+            auto_stateless_policy("deepseek", "deepseek-v4.1-flash", true),
+            Free
+        );
+        assert_eq!(
+            auto_stateless_policy("anthropic", "claude-sonnet-4", true),
+            Free
+        );
+        assert_eq!(auto_stateless_policy("openai", "gpt-4o-mini", true), Free);
+        assert_eq!(auto_stateless_policy("google", "gemini-3-pro", true), Free);
+        assert_eq!(
+            auto_stateless_policy("ollama", "nemotron-3.5-bolt:e4b", true),
+            Guided
+        );
+        assert_eq!(
+            auto_stateless_policy("local", "qwen2.5-coder:7b", true),
+            Guided
+        );
+        assert_eq!(auto_stateless_policy("lmstudio", "llama-3b", true), Guided);
+        assert_eq!(
+            auto_stateless_policy("weird-proxy", "claude-sonnet-4", false),
+            Text
+        );
+        assert!(Guided.structured());
+        assert!(Text.schemaless());
+        assert!(!Free.structured());
+        assert_eq!(Free.label(), "auto: free");
+    }
+
+    #[tokio::test]
+    async fn stateless_remembers_previous_turn_in_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "left 5\nright 1\n").unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let sessions = dir.path().join(".trine/sessions");
+        let session = Arc::new(std::sync::Mutex::new(StatelessMemory::default()));
+
+        let first = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![],
+                tool_calls: Some(vec![read_call("call_read", "a.txt")]),
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "seen".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let mut transcript = JsonlTranscript::new("memory", &sessions).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 3;
+        run_stateless_loop_with_memory(
+            &first,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "посмотри a.txt",
+            Some(&session),
+        )
+        .await
+        .expect("turn 1 completes");
+        {
+            let guard = session.lock().unwrap();
+            assert_eq!(guard.recent_reads.len(), 1, "read must be carried");
+            assert_eq!(guard.recent_prompts, vec!["посмотри a.txt".to_string()]);
+        }
+
+        let second = ScriptedProvider::new(vec![Message {
+            role: crate::core::types::Role::Assistant,
+            content: vec![crate::core::types::ContentBlock::Text {
+                text: "fixed".to_string(),
+            }],
+            tool_calls: None,
+        }]);
+        let mut transcript = JsonlTranscript::new("memory", &sessions).unwrap();
+        run_stateless_loop_with_memory(
+            &second,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "поправь там таймаут",
+            Some(&session),
+        )
+        .await
+        .expect("turn 2 completes");
+
+        let requests = second.requests.lock().unwrap();
+        let packet = requests[0]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            packet.contains("посмотри a.txt"),
+            "previous user turn must be remembered: {packet}"
+        );
+        assert!(
+            packet.contains("## FileLines: a.txt"),
+            "recent read must survive into the next turn: {packet}"
+        );
+        assert!(packet.contains("TASK: посмотри a.txt"), "{packet}");
+    }
+
+    #[tokio::test]
+    async fn question_turn_does_not_nudge_after_prior_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let session = Arc::new(std::sync::Mutex::new(StatelessMemory::default()));
+        {
+            let mut guard = session.lock().unwrap();
+            let mut ledger = StateLedger::new("t", "earlier task");
+            ledger.record_touched_file("a.txt", "write applied");
+            guard.ledger = Some(ledger);
+        }
+        let provider = ScriptedProvider::new(vec![Message {
+            role: crate::core::types::Role::Assistant,
+            content: vec![crate::core::types::ContentBlock::Text {
+                text: "it waits on the socket".to_string(),
+            }],
+            tool_calls: None,
+        }]);
+        let mut transcript =
+            JsonlTranscript::new("question", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 4;
+        let outcome = run_stateless_loop_with_memory(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "how does the timeout work?",
+            Some(&session),
+        )
+        .await
+        .expect("question completes");
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            1,
+            "a question turn must not be nudged to run checks"
+        );
+    }
+}

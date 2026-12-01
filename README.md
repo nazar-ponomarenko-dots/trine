@@ -1,0 +1,206 @@
+# trine
+
+Compact Rust AI coding harness with a Bun/OpenTUI interactive frontend and deterministic context engineering for models from **2B to 1T+**.
+
+`trine` moves as much deterministic work as possible out of the LLM context and into native Rust (0 tokens): AST indexing, search, content-addressed editing, process-group execution, verification gates, and compact state tracking. The model only receives the minimum context it needs, which keeps small and mid-size models usable and makes unstable, rate-limited APIs survivable.
+
+> **Provenance.** `trine` is written entirely by a neural network (an AI coding agent). It is inspired by **opencode** and **oh-my-pi** (`omp`).
+
+---
+
+## Features
+
+### Execution modes (`src/modes/`)
+
+All modes share the same core, tools, and provider pool:
+
+- **`basic`** (`Baseline`) — append-only loop with a growing transcript. Used as a control baseline in benchmarks and for tool debugging.
+- **`stateless`** — every step is a clean single-user-message chat, backed by a compact `StateLedger` and a deterministic `ContextAssembler`. Includes step rollback and mid-stream provider failover.
+  - `--structured` — adds a deterministic `Prefetch → Plan → Guided steps → VerifyGate` pipeline. Rust runs `--verify-cmd` itself and drives a bounded repair loop.
+  - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models.
+- **`hybrid`** — 3-layer warm-epoch mode: an immutable cached prefix, an append-only epoch tape, and batch `Epoch Compaction` at `--epoch-percent` (or on provider failover). Old `thinking`/signature blocks and heavy tool output are dropped; a summary is persisted to memory.
+
+### Providers (`src/providers/`)
+
+- Native streaming adapters for **`openai_compat`**, **`gemini`**, and **`anthropic`**.
+- Incremental SSE parser (multi-line `data:`, `[DONE]`, split UTF-8).
+- **`FallbackPool`** with health/cooldown/exhaustion state, request replay, and mid-stream hot-swap.
+- Adaptive context budgets by provider profile: `tight-tpm` (2.5K), `balanced` (4.5K), `tight-rpm` (10K).
+
+### Tools (`src/tools/`)
+
+Minimal, strict, and universal:
+
+| Tool | Purpose |
+|---|---|
+| `read` | Line ranges as `LINE#HASH:content`; outline-first for long files. |
+| `edit` | Content-addressed hashline edits (`LINE#HASH`); lite anchors by default, strict with `--hashline-legacy`. |
+| `write` | Create files; refuses to overwrite non-empty files without intent. |
+| `glob` / `grep` | Fast searches honoring `.gitignore`. |
+| `bash` | Isolated Unix process groups (`setsid()`), timeout tree-kill, spill-to-disk logs. |
+| `todo` | Per-session task list. |
+| `ask_oracle` | Optional escalation to an external bridge/relay. |
+
+Plus per-step snapshots for atomic rollback (`/undo`).
+
+### Hybrid memory (`src/memory/`, `default = ["memory"]`)
+
+- **Structural index:** `tree-sitter-rust` plus a multi-language signature scanner, indexable via `sync_workspace` with incremental `mtime`/hash checks.
+- **Episodic memory:** SQLite FTS5 with BM25 over notes, symbols, artifacts, and benchmark runs.
+- Disabled via `--no-default-features` (a no-op stub with the same API).
+
+### Oracle (`src/oracle/`)
+
+Escalation for dead ends, via the `ask_oracle` tool and automatic escalation after repeated verification failures:
+
+- **`bridge`** — single tool-less HTTP request (`anthropic` or `openai` format).
+- **`relay`** — writes a Markdown brief to the data dir, best-effort clipboard/notification, and polls for a reply (`trine oracle reply <job_id>`).
+
+### Benchmark runner (`src/bench/`)
+
+Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the five core metrics (`pass_rate`, wall clock, split token usage, cost, loop efficiency). Supports chaos injection, deterministic temperature, and Markdown/JSON/CSV reports persisted to `bench_runs`.
+
+### UI (`tui/`, `src/drive.rs`)
+
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/mode`, `/structured`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`).
+- **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
+- **Optional cursive fallback** (`--features tui`).
+
+---
+
+## Project layout
+
+```text
+trine/
+├── src/
+│   ├── main.rs        # CLI entry point
+│   ├── lib.rs         # library API + module declarations
+│   ├── core/          # types, StateLedger, StepPacket, config, events, transcripts, git
+│   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, text protocol
+│   ├── tools/         # read, hashline edit, write, glob, grep, bash, todo, snapshots
+│   ├── memory/        # tree-sitter AST index + SQLite FTS5 memory (feature: memory)
+│   ├── modes/         # basic, stateless (+ structured/schemaless), hybrid
+│   ├── oracle/        # bridge / relay escalation
+│   ├── bench/         # benchmark runner, metrics, chaos, reports
+│   ├── drive.rs       # headless JSON bridge (core ⇄ UI)
+│   └── tui/           # legacy cursive UI (feature: tui)
+├── tui/               # Bun + @opentui/core frontend
+├── tests/             # integration tests (offline mock SSE server)
+└── scripts/           # install script
+```
+
+---
+
+## Requirements
+
+- Rust **1.95+** (edition 2024)
+- Optional: **Bun** for the OpenTUI frontend
+- Optional: a C toolchain (bundled SQLite via `rusqlite` in the default `memory` feature)
+
+---
+
+## Build
+
+```bash
+# Default build (includes `memory`: SQLite FTS5 + tree-sitter)
+cargo build --release
+
+# Lean build without C dependencies (no-op memory stub)
+cargo build --no-default-features
+
+# Install the OpenTUI frontend dependencies
+cd tui && bun install
+```
+
+Install system-wide (Arch-oriented helper script):
+
+```bash
+./scripts/install.sh
+```
+
+---
+
+## Usage
+
+```bash
+# One task with the structured Stateless pipeline and verification
+cargo run -- run --mode stateless --structured --verify-cmd "cargo test" "Fix the failing test"
+
+# Hybrid warm-epoch mode, reset epochs at 50% of the window
+cargo run -- run --mode hybrid --epoch-percent 50 "Refactor the parser"
+
+# Stateless with explicit failover and a text-protocol fallback
+cargo run -- run --mode stateless --schemaless --fallback google,zai "Add retries"
+
+# Oracle escalation
+cargo run -- run --mode stateless --oracle bridge --oracle-url http://127.0.0.1:8001/v1/messages "Debug the race"
+
+# Interactive TUI
+cargo run -- tui
+
+# Headless JSON bridge
+cargo run -- drive
+
+# Benchmark matrix
+cargo run -- bench run --tasks builtin --modes basic,stateless,hybrid@50 --models ollama/qwen2.5-coder
+cargo run -- bench report
+```
+
+`trine run` exit codes: `0` — task solved; `2` — `VerifyGate` exhausted its repair budget; `1` — other errors.
+
+---
+
+## Configuration
+
+Layered config is loaded from, in increasing priority:
+
+- the data dir `config.toml` (`~/.trine/config.toml`, override with `TRINE_DATA_DIR` or `TRINE_HOME`)
+- the workspace `.trine/config.toml`
+- `~/.config/trine/config.toml`
+- environment overrides (`TRINE_PROVIDER`, `TRINE_API_KEY`)
+
+```toml
+[providers.default]
+kind = "openai_compat"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+# Optional explicit model list (otherwise discovered).
+# models = ["gpt-4o-mini", "gpt-4o"]
+
+[[fallback]]
+name = "google"
+kind = "gemini"
+
+[modes.hybrid]
+epoch_compaction_percent = 50
+preserve_prefix = true
+max_ephemeral_turns = 2
+
+[modes.stateless]
+target_packet_tokens = 4500
+text_protocol_fallback = true
+max_step_retries = 4
+
+[modes.stateless.structured]
+max_verify_repairs = 3
+verify_cmd = "cargo test"
+
+[oracle]
+```
+
+---
+
+## Testing
+
+```bash
+cargo test                    # unit + integration tests (offline mock SSE)
+cargo test --all-features     # enable memory and tui
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

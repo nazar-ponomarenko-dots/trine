@@ -1,0 +1,25 @@
+# trine TUI — плоская тёмная тема (`ARCHITECTURE.md` §9.2), палитра по мотивам
+# pi (refs/pi, packages/coding-agent dark.json): рамок нет, цвет только в тексте.
+# Фон — угольный (#14161b / #1b1f27), НЕ дефолтный синий фон `cursive`.
+
+shadow = false
+borders = "none"
+
+[colors]
+background = ["#14161b", "black"]
+shadow = ["#14161b", "black"]
+view = ["#1b1f27", "black"]
+
+# Текст: почти белый, muted/dim — как `text`/`muted`/`dim` у pi.
+primary = ["#e3e5ec"]
+secondary = ["#9aa0b5"]
+tertiary = ["#8a90a5"]
+
+# Акцент — фиолетовый pi (`accent: violet`), заголовки без рамок почти не видны.
+title_primary = ["#bd93e8"]
+title_secondary = ["#9aa0b5"]
+
+# Подсветка выбора: приглушённый сине-фиолетовый фон (`selectedBg` у pi).
+highlight = ["#e3e5ec", "#2a3145"]
+highlight_inactive = ["#9aa0b5", "#1b1f27"]
+highlight_text = ["#e3e5ec"]

@@ -1,0 +1,245 @@
+pub mod anthropic;
+pub mod gemini;
+pub mod openai;
+pub mod pool;
+pub mod sse;
+pub mod text_protocol;
+
+pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use gemini::{GeminiConfig, GeminiProvider};
+pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use pool::{FallbackPool, ProviderState};
+pub use text_protocol::{TextActionParser, TextParseError, TextProtocolResponse};
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::Stream;
+use futures_util::stream::BoxStream;
+
+use crate::core::config::ProviderConfig;
+use crate::core::context::BudgetProfile;
+use crate::core::types::{
+    Message, ProviderError, ProviderErrorKind, StopReason, ToolDefinition, Usage,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningDialect {
+    #[default]
+    None,
+    OpenAiReasoningContent,
+    GeminiThoughtSig,
+    AnthropicSigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCapabilities {
+    pub max_context_tokens: usize,
+    pub rpm_limit: Option<u32>,
+    pub tpm_limit: Option<u32>,
+    pub supports_native_tools: bool,
+    pub supports_prompt_cache: bool,
+    pub reasoning_dialect: ReasoningDialect,
+    pub supports_stream_options: bool,
+}
+
+impl Default for ProviderCapabilities {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 128_000,
+            rpm_limit: None,
+            tpm_limit: None,
+            supports_native_tools: true,
+            supports_prompt_cache: true,
+            reasoning_dialect: ReasoningDialect::None,
+            supports_stream_options: true,
+        }
+    }
+}
+
+pub fn budget_profile_for(caps: &ProviderCapabilities) -> Option<BudgetProfile> {
+    if let Some(tpm) = caps.tpm_limit
+        && tpm <= 30_000
+    {
+        return Some(BudgetProfile::TightTpm);
+    }
+    if let Some(rpm) = caps.rpm_limit
+        && rpm <= 30
+    {
+        return Some(BudgetProfile::TightRpm);
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderRequest {
+    pub model: String,
+    pub system_prompt: String,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolDefinition>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub num_ctx: Option<u32>,
+    pub allow_failover_replay: bool,
+}
+
+impl ProviderRequest {
+    pub fn new(
+        model: impl Into<String>,
+        system_prompt: impl Into<String>,
+        messages: Vec<Message>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            system_prompt: system_prompt.into(),
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            num_ctx: None,
+            allow_failover_replay: true,
+        }
+    }
+
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolCallDelta {
+        index: u32,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_delta: String,
+    },
+    Usage(Usage),
+    Done {
+        stop_reason: StopReason,
+        message: Message,
+    },
+    Error(ProviderError),
+}
+
+pub type ProviderStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>>;
+
+#[async_trait::async_trait]
+pub trait LlmProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self) -> &ProviderCapabilities;
+    async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError>;
+
+    fn budget_hint(&self) -> Option<BudgetProfile> {
+        budget_profile_for(self.capabilities())
+    }
+
+    fn active_id(&self) -> String {
+        self.id().to_string()
+    }
+}
+
+pub fn build_provider(id: &str, cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>, String> {
+    build_provider_with_key(id, cfg, None)
+}
+
+pub fn build_provider_with_key(
+    id: &str,
+    cfg: &ProviderConfig,
+    api_key: Option<String>,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    let api_key = api_key.or_else(|| cfg.api_key());
+    let base_url = cfg
+        .base_url
+        .clone()
+        .unwrap_or_else(|| cfg.kind.default_base_url().to_string());
+    let idle_timeout = Duration::from_secs(cfg.timeout_idle_secs.max(1));
+    let provider: Arc<dyn LlmProvider> = match cfg.kind {
+        crate::core::types::ProviderKind::OpenAiCompat => Arc::new(
+            OpenAiProvider::with_config(OpenAiConfig {
+                base_url,
+                api_key,
+                idle_timeout,
+                rpm_limit: cfg.rpm_limit,
+                tpm_limit: cfg.tpm_limit,
+                ..OpenAiConfig::default()
+            })
+            .with_id(id),
+        ),
+        crate::core::types::ProviderKind::Gemini => Arc::new(
+            GeminiProvider::with_config(GeminiConfig {
+                base_url,
+                api_key,
+                idle_timeout,
+                rpm_limit: cfg.rpm_limit,
+                tpm_limit: cfg.tpm_limit,
+                ..GeminiConfig::default()
+            })
+            .with_id(id),
+        ),
+        crate::core::types::ProviderKind::Anthropic => Arc::new(
+            AnthropicProvider::with_config(AnthropicConfig {
+                base_url,
+                api_key,
+                beta: cfg.anthropic_beta.clone(),
+                idle_timeout,
+                rpm_limit: cfg.rpm_limit,
+                tpm_limit: cfg.tpm_limit,
+                ..AnthropicConfig::default()
+            })
+            .with_id(id),
+        ),
+    };
+    Ok(provider)
+}
+
+pub(crate) enum ChunkOutcome {
+    Data(bytes::Bytes),
+    Eof,
+    Timeout,
+    Error(String),
+}
+
+pub(crate) async fn next_chunk(
+    bytes: &mut BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
+    idle_timeout: Duration,
+) -> ChunkOutcome {
+    match tokio::time::timeout(idle_timeout, futures_util::StreamExt::next(bytes)).await {
+        Err(_) => ChunkOutcome::Timeout,
+        Ok(None) => ChunkOutcome::Eof,
+        Ok(Some(Ok(chunk))) => ChunkOutcome::Data(chunk),
+        Ok(Some(Err(e))) => ChunkOutcome::Error(e.to_string()),
+    }
+}
+
+pub fn classify_status(status: u16) -> ProviderErrorKind {
+    match status {
+        401 | 403 => ProviderErrorKind::AuthFailed,
+        400 | 404 | 405 | 409 | 415 | 422 => ProviderErrorKind::InvalidRequest,
+        429 => ProviderErrorKind::RateLimited,
+        500..=599 => ProviderErrorKind::Overloaded,
+        _ => ProviderErrorKind::TransportBroken,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_hint_follows_limits() {
+        let mut caps = ProviderCapabilities::default();
+        assert_eq!(budget_profile_for(&caps), None);
+        caps.tpm_limit = Some(8_000);
+        assert_eq!(budget_profile_for(&caps), Some(BudgetProfile::TightTpm));
+        caps.tpm_limit = None;
+        caps.rpm_limit = Some(20);
+        assert_eq!(budget_profile_for(&caps), Some(BudgetProfile::TightRpm));
+        caps.rpm_limit = Some(10_000);
+        assert_eq!(budget_profile_for(&caps), None);
+    }
+}
