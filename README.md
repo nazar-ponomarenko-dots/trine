@@ -16,8 +16,12 @@ All modes share the same core, tools, and provider pool:
 
 - **`basic`** (`Baseline`) — append-only loop with a growing transcript. Used as a control baseline in benchmarks and for tool debugging.
 - **`stateless`** — every step is a clean single-user-message chat, backed by a compact `StateLedger` and a deterministic `ContextAssembler`. Includes step rollback and mid-stream provider failover.
+  - **Adaptive budget** — the peak packet budget comes from the model profile (window − max output − tool schemas); after a context-overflow error it degrades stepwise (100 → 75 → 50 → 25%) until the model accepts the packet. Local runtimes (Ollama) get small windows automatically; every model can be tuned per name via `[models.profiles]`.
+  - **Tiered packing + dedup** — slices are packed into capped tiers (pinned / diagnostics / recent / retrieval / notes) with range-merge dedup, a working set of touched files, and automatic re-reads after edits. Dynamic limits (reads, observations, diff and error tails) scale with the budget.
+  - **Continuous retrieval** — every step refreshes retrieval notes from episodic memory using the current plan, the last error, and the touched files.
+  - **ContextStats** — each step emits a token breakdown by tier; `/context` shows the resolved model profile, last-packet budget/usage, and cost; the bench runner records ctx avg/peak and degraded steps.
   - `--structured` — adds a deterministic `Prefetch → Plan → Guided steps → VerifyGate` pipeline. Rust runs `--verify-cmd` itself and drives a bounded repair loop.
-  - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models.
+  - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models (also engaged automatically for models without tool support).
 - **`hybrid`** — 3-layer warm-epoch mode: an immutable cached prefix, an append-only epoch tape, and batch `Epoch Compaction` at `--epoch-percent` (or on provider failover). Old `thinking`/signature blocks and heavy tool output are dropped; a summary is persisted to memory.
 
 ### Providers (`src/providers/`)
