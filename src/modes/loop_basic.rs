@@ -253,6 +253,28 @@ pub async fn run_basic_loop(
                         name: call.name.clone(),
                         summary,
                     });
+                    if registry.approvals_enabled()
+                        && matches!(call.name.as_str(), "bash" | "write" | "edit")
+                    {
+                        let allowed =
+                            crate::modes::request_tool_approval(sink, &call.name, &args).await;
+                        if !allowed {
+                            record_tool_outcome(
+                                sink,
+                                transcript,
+                                &mut messages,
+                                ToolOutcome {
+                                    tool_call_id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    content: serde_json::json!({ "error": "denied by user" })
+                                        .to_string(),
+                                    is_error: true,
+                                    file_diff: None,
+                                },
+                            );
+                            continue;
+                        }
+                    }
                     let outcome = tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
                             cancelled = true;

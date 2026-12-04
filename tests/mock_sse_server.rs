@@ -779,6 +779,78 @@ async fn test_slice1_e2e_read_edit_loop() {
 }
 
 #[tokio::test]
+async fn test_basic_loop_asks_approval_for_write_and_denies_when_unanswered() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    struct ApprovalCapturingSink {
+        names: Mutex<Vec<String>>,
+    }
+    impl EventSink for ApprovalCapturingSink {
+        fn emit(&self, event: AgentEvent) {
+            let name = match &event {
+                AgentEvent::ApprovalRequired { .. } => "ApprovalRequired",
+                AgentEvent::ToolStarted { .. } => "ToolStarted",
+                AgentEvent::ToolFinished { .. } => "ToolFinished",
+                AgentEvent::TurnFinished => "TurnFinished",
+                _ => return,
+            };
+            self.names.lock().unwrap().push(name.to_string());
+            // Nobody answers the approval request: dropping the reply sender
+            // must be treated as a denial.
+            if let AgentEvent::ApprovalRequired { reply, .. } = event {
+                drop(reply);
+            }
+        }
+    }
+
+    let (addr, requests) = spawn_server(move |turn, _request| match turn {
+        1 => MockResponse::sse(tool_call_body(
+            "call_write",
+            "write",
+            &json!({"path": "approved.txt", "content": "nope"}),
+        )),
+        2 => MockResponse::sse(text_body("Done.")),
+        other => panic!("unexpected model turn {other}"),
+    })
+    .await;
+
+    let provider = OpenAiProvider::new(format!("http://{addr}/v1"), Some("test-key".into()));
+    let registry = ToolRegistry::new(&workspace);
+    registry.set_approvals(true);
+    let sink = ApprovalCapturingSink {
+        names: Mutex::new(Vec::new()),
+    };
+    let sessions = workspace.join(".trine/sessions");
+    let mut transcript = JsonlTranscript::new("approval-session", &sessions).unwrap();
+    let config = BasicLoopConfig::new("mock-model", &workspace).with_max_steps(5);
+
+    run_basic_loop(
+        &provider,
+        &registry,
+        &sink,
+        &mut transcript,
+        &config,
+        "Write the file",
+    )
+    .await
+    .expect("loop completes");
+
+    assert!(
+        !workspace.join("approved.txt").exists(),
+        "write must not run without an approval"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let names = sink.names.lock().unwrap().clone();
+    assert!(
+        names.contains(&"ApprovalRequired".to_string()),
+        "basic mode must request approval for write: {names:?}"
+    );
+    assert!(names.contains(&"TurnFinished".to_string()));
+}
+
+#[tokio::test]
 async fn test_stateless_e2e_single_user_message_per_step() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
