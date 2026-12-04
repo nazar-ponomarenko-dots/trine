@@ -179,7 +179,8 @@ trine web --workspace /path/to/ws --rows 40 --cols 160
 
 - The URL must carry the token (`/?token=...`); requests without it get `401`. `/health` is open for probes.
 - Sessions survive disconnects: locking a phone or losing Wi-Fi keeps the PTY running for up to 15 minutes; reconnecting replays recent output, and the browser auto-reconnects. A newly attached client takes over from the previous one (last client wins).
-- The terminal fits the client screen (phones included): the browser reports its size, the PTY is resized live, and the layout re-fits when the on-screen keyboard opens.
+- The terminal fits the client screen (phones included): the browser reports its size, the PTY is resized live, and the layout re-fits when the on-screen keyboard opens. On phones a key bar adds Esc, Tab, arrows, Home/End, PgUp/PgDn, `^C` and a sticky Ctrl modifier.
+- After every reconnect or resize the TUI is forced into a full repaint (SIGWINCH wiggle), so the screen cannot drift out of sync with the agent's view.
 - Monospace font stack (ui-monospace → JetBrains Mono → Fira Code → system monospace) with WebGL rendering when available.
 - xterm.js and its addons are loaded from a CDN, so the client browser needs internet access.
 - Security: anyone with the token can run agent commands on the host. `127.0.0.1` (default) is local-only; `--bind lan`/`public`/`0.0.0.0` expose the port to the network — keep the token secret and put a TLS reverse proxy in front for anything beyond the LAN.

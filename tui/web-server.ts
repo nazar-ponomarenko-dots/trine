@@ -145,14 +145,20 @@ function flushPending(session: Session): void {
 }
 
 // Wrapper run inside the PTY: sets the initial size, then a background
-// watcher applies later resizes from the control file (stty on the shared
-// controlling terminal fires SIGWINCH, which opentui handles natively).
+// watcher applies later resizes from the control file. Each applied size is
+// wiggled (±1 col, then back) so the TUI always gets a final SIGWINCH-driven
+// full repaint at the exact target size — this is what keeps the screen
+// consistent after reconnects and resizes. The watcher shares the session's
+// controlling terminal; TTOU is ignored so a background stty still works.
 function sessionCommand(session: Session): string {
   const sizeFile = shellQuote(`${session.ctrlDir}/size`)
   const watcher =
     `(trap '' TTOU; while :; do ` +
     `if [ -s ${sizeFile} ]; then ` +
-    `RC=$(cat ${sizeFile}); stty rows "\${RC%,*}" cols "\${RC#*,}" 2>/dev/null; rm -f ${sizeFile}; ` +
+    `RC=$(cat ${sizeFile}); rm -f ${sizeFile}; ` +
+    `R=\${RC%,*}; C=\${RC#*,}; ` +
+    `if [ "$C" -gt 41 ]; then C1=$((C-1)); else C1=$((C+1)); fi; ` +
+    `stty rows "$R" cols "$C1" 2>/dev/null; sleep 0.05; stty rows "$R" cols "$C" 2>/dev/null; ` +
     `fi; sleep 0.2; done) &`
   return (
     `stty rows ${session.rows} cols ${session.cols}; ` +
@@ -263,12 +269,13 @@ function parseSizeRequest(raw: string): { rows: number; cols: number } | null {
   return null
 }
 
-function applyResize(session: Session, rows: number, cols: number): void {
-  if (rows === session.rows && cols === session.cols) return
-  session.rows = rows
-  session.cols = cols
+function requestSize(session: Session, rows: number, cols: number, force = false): void {
+  const size = clampSize(rows, cols)
+  if (!force && size.rows === session.rows && size.cols === session.cols) return
+  session.rows = size.rows
+  session.cols = size.cols
   try {
-    writeFileSync(`${session.ctrlDir}/size`, `${rows},${cols}`)
+    writeFileSync(`${session.ctrlDir}/size`, `${size.rows},${size.cols}`)
   } catch {}
 }
 
@@ -283,12 +290,18 @@ function page(): Response {
 <style>
   html, body { margin: 0; height: 100%; background: #0d1117; overflow: hidden; touch-action: manipulation; }
   #term { position: absolute; inset: 0; padding: 2px; box-sizing: border-box; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: none; background: #161b22;
+         padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+  #bar button { flex: 1; margin: 0 2px; border: none; border-radius: 6px; background: #21262d;
+                color: #e6edf3; font: 14px ui-monospace, monospace; min-height: 38px; padding: 0; }
+  #bar button.armed { background: #1f6feb; color: #fff; }
   #status { position: absolute; top: 4px; right: 8px; color: #8b949e; font: 12px ui-monospace, monospace; display: none; z-index: 10; }
   #fallback { color: #8b949e; font: 14px ui-monospace, monospace; padding: 24px; display: none; }
 </style>
 </head>
 <body>
 <div id="term"></div>
+<div id="bar"></div>
 <div id="status"></div>
 <div id="fallback">trine web needs internet access to load xterm.js from CDN, or serve it locally.</div>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
@@ -303,6 +316,11 @@ function page(): Response {
     return;
   }
   var isPhone = Math.min(screen.width || 9999, window.innerWidth) < 640;
+  var bar = document.getElementById("bar");
+  if (isPhone) {
+    bar.style.display = "flex";
+    document.getElementById("term").style.bottom = "calc(56px + env(safe-area-inset-bottom))";
+  }
   var term = new Terminal({
     rows: 24, cols: 80,
     fontSize: isPhone ? 12 : 14,
@@ -323,6 +341,36 @@ function page(): Response {
   var wanted = { rows: 0, cols: 0 };
   var retries = 0;
   var reconnectTimer = null;
+
+  function sendRaw(data) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(data);
+  }
+
+  // Mobile key bar: touch keyboards have no arrows, Esc, Tab or Ctrl.
+  // pointerdown + preventDefault keeps the soft keyboard open.
+  var ctrlArmed = false;
+  var ctrlBtn = null;
+  [
+    ["esc", "\\x1b"], ["tab", "\\t"],
+    ["\\u2191", "\\x1b[A"], ["\\u2193", "\\x1b[B"], ["\\u2190", "\\x1b[D"], ["\\u2192", "\\x1b[C"]],
+    ["home", "\\x1b[H"], ["end", "\\x1b[F"],
+    ["pgup", "\\x1b[5~"], ["pgdn", "\\x1b[6~"],
+    ["^C", "\\x03"], ["ctrl", null],
+  ].forEach(function (b) {
+    var el = document.createElement("button");
+    el.textContent = b[0];
+    el.addEventListener("pointerdown", function (e) {
+      e.preventDefault();
+      if (b[1] === null) {
+        ctrlArmed = !ctrlArmed;
+        el.classList.toggle("armed", ctrlArmed);
+        return;
+      }
+      sendRaw(b[1]);
+    });
+    bar.appendChild(el);
+    if (b[0] === "ctrl") ctrlBtn = el;
+  });
 
   function fitNow() {
     try { fit.fit(); } catch (e) { return; }
@@ -352,6 +400,9 @@ function page(): Response {
     socket.onopen = function () {
       retries = 0;
       showStatus("");
+      // Rebuild terminal state, then the server replays recent output and
+      // wiggles the PTY size so the TUI repaints the full screen.
+      term.reset();
       fitNow();
       term.focus();
     };
@@ -375,7 +426,16 @@ function page(): Response {
   document.getElementById("term").addEventListener("touchend", function () { term.focus(); });
 
   term.onData(function (data) {
-    if (socket && socket.readyState === WebSocket.OPEN) socket.send(data);
+    if (ctrlArmed && data.length === 1) {
+      var code = data.toUpperCase().charCodeAt(0);
+      if (code >= 64 && code <= 95) {
+        sendRaw(String.fromCharCode(code & 31));
+        ctrlArmed = false;
+        if (ctrlBtn) ctrlBtn.classList.remove("armed");
+        return;
+      }
+    }
+    sendRaw(data);
   });
 
   fitNow();
@@ -433,6 +493,16 @@ const server = Bun.serve({
       }
       if (active) {
         attachClient(active, ws, data.id)
+        // Force a SIGWINCH wiggle so the TUI fully repaints over the replay.
+        const url = new URL(data.url)
+        const qRows = url.searchParams.get("rows")
+        const qCols = url.searchParams.get("cols")
+        if (qRows !== null && qCols !== null) {
+          const size = clampSize(qRows, qCols)
+          requestSize(active, size.rows, size.cols, true)
+        } else {
+          requestSize(active, active.rows, active.cols, true)
+        }
         console.log("[trine web] client attached — session resumed")
         return
       }
@@ -450,7 +520,7 @@ const server = Bun.serve({
       if (typeof message === "string") {
         const size = parseSizeRequest(message)
         if (size) {
-          applyResize(active, size.rows, size.cols)
+          requestSize(active, size.rows, size.cols)
           return
         }
         const payload = new TextEncoder().encode(message)
