@@ -28,6 +28,14 @@ pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
 const MIN_EPOCH_TOKENS: usize = 2_000;
 /// Clean steps on a degraded threshold before one ladder step is won back.
 const EPOCH_RECOVER_AFTER_STEPS: usize = 3;
+/// Once the epoch tape reaches this share of the threshold, older tool
+/// results get trimmed to their tails instead of waiting for the cliff of
+/// a full compaction.
+const TRIM_START_PERCENT: usize = 70;
+const TRIM_KEEP_HEAD_LINES: usize = 2;
+const TRIM_KEEP_TAIL_LINES: usize = 10;
+/// The newest tool results always stay intact.
+const TRIM_KEEP_RECENT_RESULTS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridConfig {
@@ -448,6 +456,7 @@ pub async fn run_hybrid_loop(
             content: results,
             tool_calls: None,
         });
+        trim_epoch_tape(&mut epoch, epoch_threshold(overflow_level));
         ledger.set_phase(format!("step_{}", step + 1));
         sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
     }
@@ -523,6 +532,69 @@ fn estimate_tools_tokens(tools: &[crate::core::types::ToolDefinition]) -> usize 
             Err(_) => estimate_tokens(&tool.name) + estimate_tokens(&tool.description),
         })
         .sum()
+}
+
+/// Incremental tape hygiene: while the epoch approaches its compaction
+/// threshold, older successful tool results are truncated to a head/tail
+/// skeleton so a single huge output degrades gradually instead of forcing
+/// a cliff-edge full compaction. Recent results and error tails stay
+/// untouched, and the message structure (tool_use ⇄ tool_result) remains
+/// valid for thinking-signature replay.
+fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
+    let trim_start = threshold_tokens.saturating_mul(TRIM_START_PERCENT) / 100;
+    if trim_start == 0 || epoch_tokens(&epoch.messages) < trim_start {
+        return;
+    }
+    let total_tool_messages = epoch
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .count();
+    let mut seen_tool_messages = 0usize;
+    for index in 0..epoch.messages.len() {
+        if epoch_tokens(&epoch.messages) < trim_start {
+            return;
+        }
+        let message = &mut epoch.messages[index];
+        if message.role != Role::Tool {
+            continue;
+        }
+        let is_recent =
+            seen_tool_messages + TRIM_KEEP_RECENT_RESULTS >= total_tool_messages;
+        seen_tool_messages += 1;
+        if is_recent {
+            continue;
+        }
+        for block in &mut message.content {
+            let ContentBlock::ToolResult {
+                content,
+                is_error,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            if *is_error || content.len() < 400 {
+                continue;
+            }
+            let trimmed = trim_tool_content(content);
+            if trimmed.len() < content.len() {
+                *content = trimmed;
+            }
+        }
+    }
+}
+
+fn trim_tool_content(content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let keep = TRIM_KEEP_HEAD_LINES + TRIM_KEEP_TAIL_LINES;
+    if lines.len() <= keep {
+        return content.to_string();
+    }
+    let head = lines[..TRIM_KEEP_HEAD_LINES].join("\n");
+    let tail = lines[lines.len() - TRIM_KEEP_TAIL_LINES..].join("\n");
+    let dropped = lines.len() - keep;
+    format!("{head}\n… [{dropped} lines trimmed to fit the epoch]…\n{tail}")
 }
 
 fn compact_epoch(
@@ -1117,6 +1189,58 @@ mod tests {
         let local = HybridConfig::new("qwen2.5-coder:7b", "/tmp");
         let small = crate::core::model_profiles::builtin_profile("qwen2.5-coder:7b", true).unwrap();
         assert_eq!(local.effective_window(&small), small.context_window);
+    }
+
+    #[test]
+    fn epoch_tape_trims_old_tool_results_but_keeps_recent_and_errors() {
+        let mut epoch = Epoch::new(1, user("goal"));
+        let heavy = (0..20).map(|_| format!("x{}", ".".repeat(100))).collect::<Vec<_>>().join("\n");
+        // Three old heavy tool results…
+        for id in 1..=3 {
+            epoch.push(assistant_with_thinking("run", &format!("sig-{id}")));
+            epoch.push(tool_message(&format!("line one of {id}\n{heavy}\nlast line")));
+        }
+        // …plus one error and two fresh results that must survive.
+        epoch.push(assistant_with_thinking("fail", "sig-err"));
+        epoch.push(Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "bash-err".into(),
+                name: "bash".into(),
+                content: (0..20).map(|_| "x".repeat(80)).collect::<Vec<_>>().join("\n"),
+                is_error: true,
+            }],
+            tool_calls: None,
+        });
+        epoch.push(assistant_with_thinking("read", "sig-read"));
+        epoch.push(tool_message(&"1#AB:fresh content\n".repeat(80)));
+
+        let before = epoch_tokens(&epoch.messages);
+        // Threshold high enough to trigger trimming, low enough to bite.
+        trim_epoch_tape(&mut epoch, before);
+        let after = epoch_tokens(&epoch.messages);
+        assert!(after < before, "tape must shrink: {before} -> {after}");
+
+        let tool_bodies: Vec<&str> = epoch
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let error_body = tool_bodies.iter().find(|body| body.len() > 1_000);
+        assert!(error_body.is_some(), "error result must stay intact");
+        let fresh = tool_bodies.last().unwrap();
+        assert!(fresh.contains("fresh content"), "recent results stay intact");
+        assert!(
+            tool_bodies
+                .iter()
+                .any(|body| body.contains("trimmed to fit the epoch")),
+            "old heavy results carry a trim marker"
+        );
     }
 
     #[test]
