@@ -332,7 +332,16 @@ function page(): Response {
   var fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(document.getElementById("term"));
-  try { term.loadAddon(new WebglAddon.WebglAddon()); } catch (e) {}
+  try {
+    var webgl = new WebglAddon.WebglAddon();
+    // Phones lose the WebGL context on tab switch; without this the screen
+    // freezes garbled until a manual reload. Disposing makes xterm fall
+    // back to the canvas renderer and keep painting.
+    webgl.onContextLoss(function () {
+      try { webgl.dispose(); } catch (e) {}
+    });
+    term.loadAddon(webgl);
+  } catch (e) {}
 
   var status = document.getElementById("status");
   function showStatus(text) { status.textContent = text; status.style.display = text ? "block" : "none"; }
@@ -352,7 +361,7 @@ function page(): Response {
   var ctrlBtn = null;
   [
     ["esc", "\\x1b"], ["tab", "\\t"],
-    ["\\u2191", "\\x1b[A"], ["\\u2193", "\\x1b[B"], ["\\u2190", "\\x1b[D"], ["\\u2192", "\\x1b[C"]],
+    ["\\u2191", "\\x1b[A"], ["\\u2193", "\\x1b[B"], ["\\u2190", "\\x1b[D"], ["\\u2192", "\\x1b[C"],
     ["home", "\\x1b[H"], ["end", "\\x1b[F"],
     ["pgup", "\\x1b[5~"], ["pgdn", "\\x1b[6~"],
     ["^C", "\\x03"], ["ctrl", null],
