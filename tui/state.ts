@@ -903,12 +903,9 @@ export function renderHeader(): void {
     const safety = !status.handshaken
       ? ""
       : status.turbo ? "⚡ turbo" : "safe"
-    const safetyPart = safety
-      ? `${fg(C.dim)(" · ")}${fg(status.turbo ? C.yellow : C.green)(safety)}`
-      : ""
     const rate = status.rate > 0 ? ` · ${status.rate} tok/s` : ""
     meta.content =
-      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${safetyPart}${rate ? fg(C.dim)(rate) : ""} `
+      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${safety ? fg(C.dim)(" · ") : ""}${safety ? fg(status.turbo ? C.yellow : C.green)(safety) : ""}${rate ? fg(C.dim)(rate) : ""} `
   }
   const stats = views.statsText
   if (stats) {
