@@ -895,7 +895,7 @@ async fn execute_tool(
         summary: summarize(&call.name, &args),
     });
     if registry.approvals_enabled() && matches!(call.name.as_str(), "bash" | "write" | "edit") {
-        let allowed = crate::modes::request_tool_approval(sink, &call.name, &args).await;
+        let allowed = crate::modes::request_tool_approval(sink, registry, &call.name, &args).await;
         if !allowed {
             let denied = ToolOutcome {
                 tool_call_id: call.id.clone(),

@@ -47,6 +47,9 @@ pub enum AgentEvent {
     ApprovalRequired {
         id: String,
         command: String,
+        /// Optional preview of what will change (e.g. a unified diff for
+        /// write/edit), shown in the approval dialog before deciding.
+        detail: Option<String>,
         reply: oneshot::Sender<bool>,
     },
     StepError {
@@ -225,11 +228,21 @@ impl EventSink for CliEventSink {
                 cached_in,
                 output,
             } => self.report_usage(uncached_in, cached_in, output),
-            AgentEvent::ApprovalRequired { id, command, reply } => {
+            AgentEvent::ApprovalRequired {
+                id,
+                command,
+                detail,
+                reply,
+            } => {
                 println!(
                     "[approval {id}] {command} -> auto_approve={}",
                     self.auto_approve
                 );
+                if let Some(preview) = detail {
+                    for line in preview.lines().take(20) {
+                        println!("  {line}");
+                    }
+                }
                 let _ = reply.send(self.auto_approve);
             }
             AgentEvent::StepError { message } => eprintln!("[step error] {message}"),
@@ -258,6 +271,7 @@ mod tests {
         sink.emit(AgentEvent::ApprovalRequired {
             id: "call_1".to_string(),
             command: "rm -rf target".to_string(),
+            detail: None,
             reply: tx,
         });
         (rx.blocking_recv().expect("reply channel is open"), sink)

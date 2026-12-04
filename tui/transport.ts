@@ -202,7 +202,7 @@ const handlers: Record<string, Handler> = {
     setLedgerText(String(event.text ?? ""))
   },
   approval(event) {
-    onApproval(String(event.id ?? ""), String(event.command ?? ""))
+    onApproval(String(event.id ?? ""), String(event.command ?? ""), String(event.detail ?? ""))
   },
   step_error(event) {
     addLine(t`${fg(C.red)(`[step error] ${event.message}`)}`)

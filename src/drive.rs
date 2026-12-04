@@ -206,7 +206,7 @@ impl EventSink for DriveSink {
                 json!({"type": "file_changed", "path": path, "added": added, "removed": removed, "patch": patch})
             }
             AgentEvent::TodosUpdated { items } => json!({"type": "todos", "items": items}),
-            AgentEvent::ApprovalRequired { id, command, reply } => {
+            AgentEvent::ApprovalRequired { id, command, detail, reply } => {
                 let tool = command.split(' ').next().unwrap_or("").to_string();
                 let auto = self
                     .allowed
@@ -227,7 +227,7 @@ impl EventSink for DriveSink {
                 if let Ok(mut approvals) = self.approvals.lock() {
                     approvals.insert(id.clone(), reply);
                 }
-                json!({"type": "approval", "id": id, "command": command})
+                json!({"type": "approval", "id": id, "command": command, "detail": detail})
             }
             AgentEvent::StepError { message } => json!({"type": "step_error", "message": message}),
             AgentEvent::LedgerUpdated(ledger) => {
@@ -2141,6 +2141,7 @@ mod tests {
                 sink.emit(AgentEvent::ApprovalRequired {
                     id: format!("app_{step}"),
                     command: "echo ok".to_string(),
+                    detail: None,
                     reply: tx,
                 });
                 let allowed = rx.await.unwrap_or(false);

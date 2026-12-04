@@ -989,14 +989,17 @@ interface Approval {
   id: string
   highlight: number
   commandLine: TextRenderable
+  detailLine: TextRenderable
   buttonsLine: TextRenderable
   command: string
+  detail: string
   innerWidth: number
 }
 
 let approval: Approval | null = null
 
 const APPROVAL_CHROME_ROWS = 5
+const APPROVAL_DETAIL_ROWS = 8
 
 export function approvalOpen(): boolean {
   return approval !== null
@@ -1004,11 +1007,12 @@ export function approvalOpen(): boolean {
 
 function applyApprovalLayout(target: Approval): void {
   const { width, height } = termSize()
+  const detailRows = target.detailLine.visible ? APPROVAL_DETAIL_ROWS : 0
   const size = clampOverlaySize({
     termWidth: width,
     termHeight: height,
     desiredWidth: 78,
-    desiredHeight: 9,
+    desiredHeight: 9 + detailRows,
     chromeRows: APPROVAL_CHROME_ROWS,
   })
   target.root.width = size.boxWidth
@@ -1021,9 +1025,32 @@ function applyApprovalLayout(target: Approval): void {
 function renderApprovalCommand(target: Approval): void {
   const body = commandPreview(target.command, target.innerWidth, 2)
   target.commandLine.content = t`${fg(C.text)(body.join("\n"))}`
+  // Diff/op preview arrives with the approval event; color +/- lines.
+  const detail = (target.detail ?? "").trim()
+  if (detail) {
+    const lines = detail.split("\n").slice(0, APPROVAL_DETAIL_ROWS)
+    if (detail.split("\n").length > APPROVAL_DETAIL_ROWS) {
+      lines.push(`… (+${detail.split("\n").length - APPROVAL_DETAIL_ROWS} more lines)`)
+    }
+    const colored = lines
+      .map((line: string) => {
+        if (line.startsWith("+") && !line.startsWith("+++")) return fg(C.green)(line)
+        if (line.startsWith("-") && !line.startsWith("---")) return fg(C.red)(line)
+        if (line.startsWith("@@") || line.startsWith("…")) return fg(C.dim)(line)
+        return fg(C.muted)(line)
+      })
+      .join("\n")
+    target.detailLine.content = colored
+    target.detailLine.height = APPROVAL_DETAIL_ROWS
+    target.detailLine.visible = true
+  } else {
+    target.detailLine.content = ""
+    target.detailLine.height = 0
+    target.detailLine.visible = false
+  }
 }
 
-export function onApproval(id: string, command: string): void {
+export function onApproval(id: string, command: string, detail = ""): void {
   if (approval) closeApproval()
   const renderer = views.renderer!
   const root = new BoxRenderable(renderer, {
@@ -1055,6 +1082,14 @@ export function onApproval(id: string, command: string): void {
     truncate: true,
   })
   root.add(commandLine)
+  const detailLine = new TextRenderable(renderer, {
+    content: "",
+    height: 0,
+    visible: false,
+    wrapMode: "none",
+    truncate: true,
+  })
+  root.add(detailLine)
   const buttonsLine = new TextRenderable(renderer, {
     id: "approval-buttons",
     content: "",
@@ -1072,7 +1107,7 @@ export function onApproval(id: string, command: string): void {
     }),
   )
   renderer.root.add(root)
-  approval = { root, id, highlight: 0, commandLine, buttonsLine, command, innerWidth: 70 }
+  approval = { root, id, highlight: 0, commandLine, detailLine, buttonsLine, command, detail, innerWidth: 70 }
   views.input?.blur()
   applyApprovalLayout(approval)
   renderApprovalCommand(approval)

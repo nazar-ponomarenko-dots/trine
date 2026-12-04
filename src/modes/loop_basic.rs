@@ -257,7 +257,8 @@ pub async fn run_basic_loop(
                         && matches!(call.name.as_str(), "bash" | "write" | "edit")
                     {
                         let allowed =
-                            crate::modes::request_tool_approval(sink, &call.name, &args).await;
+                            crate::modes::request_tool_approval(sink, registry, &call.name, &args)
+                                .await;
                         if !allowed {
                             record_tool_outcome(
                                 sink,
