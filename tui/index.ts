@@ -7,6 +7,7 @@ import {
   createCliRenderer,
   type CliRenderer,
   type KeyEvent,
+  type MouseEvent as OpentuiMouseEvent,
   CliRenderEvents,
 } from "@opentui/core"
 import {
@@ -91,11 +92,12 @@ export function buildUi(renderer: CliRenderer): void {
     wrapMode: "none",
     truncate: true,
   })
-  const headerSpacer = new BoxRenderable(renderer, {
+  const headerSpacer = new TextRenderable(renderer, {
     flexGrow: 1,
     flexShrink: 1,
     height: 1,
-    backgroundColor: C.bg,
+    content: t``,
+    wrapMode: "none",
   })
   const metaText = new TextRenderable(renderer, {
     height: 1,
@@ -219,6 +221,7 @@ export function buildUi(renderer: CliRenderer): void {
   const cardText = new TextRenderable(renderer, {
     content: "",
     width: "100%",
+    height: "100%",
     wrapMode: "none",
     truncate: true,
   })
@@ -334,6 +337,15 @@ export function buildUi(renderer: CliRenderer): void {
   views.ledgerBox = cardBox
   views.accentBar = accentBar
   views.input = input
+  // Selection + copy on every persistent surface, not just chat messages.
+  wireCopyOnMouseUp(brandText)
+  wireCopyOnMouseUp(headerSpacer)
+  wireCopyOnMouseUp(metaText)
+  wireCopyOnMouseUp(statsText)
+  wireCopyOnMouseUp(cardBox)
+  wireCopyOnMouseUp(noticeText)
+  wireCopyOnMouseUp(composerStatus)
+  wireCopyOnMouseUp(hint)
   let lastShownSec = -1
   let lastSize = { w: renderer.width, h: renderer.height }
   renderer.onAnimationTick(15, () => {
@@ -454,6 +466,17 @@ function autoCopySelection(): void {
     return
   }
   send({ type: "copy_text", text })
+}
+
+// Mouse-up over any surface copies whatever was drag-selected there, so
+// selection is not limited to chat messages. Events go to the hit target
+// only (no bubbling), hence this is wired onto each persistent surface.
+function wireCopyOnMouseUp(target: { onMouse?: (event: OpentuiMouseEvent) => void }): void {
+  target.onMouse = (event) => {
+    if (event.type === "up") {
+      setTimeout(() => autoCopySelection(), 0)
+    }
+  }
 }
 
 function brief(text: string, max = 48): string {

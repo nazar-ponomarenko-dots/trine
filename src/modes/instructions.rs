@@ -1,7 +1,20 @@
 use std::path::Path;
 
 const MAX_INSTRUCTIONS_BYTES: u64 = 256 * 1024;
+const MAX_TOTAL_INSTRUCTIONS_BYTES: usize = 256 * 1024;
 const MAX_PARENTS: usize = 4;
+
+/// Instruction file names in precedence order (highest first). Within a single
+/// directory the first matching file wins, so `AGENTS.md` overrides `CLAUDE.md`.
+const INSTRUCTION_FILES: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".github/copilot-instructions.md",
+];
 
 pub const PLAN_SUFFIX: &str = "\n\nPLAN MODE is ACTIVE: read-only. The `edit` and `write` tools are \
      blocked; use read/grep/glob (and read-only bash) to explore. Present a concrete step-by-step \
@@ -9,25 +22,60 @@ pub const PLAN_SUFFIX: &str = "\n\nPLAN MODE is ACTIVE: read-only. The `edit` an
      turns and stays in your context until completed. The user will switch out of plan mode to \
      execute it.";
 
+/// Collect project instructions from the workspace and its ancestors.
+///
+/// At most one file per directory is used (first match in [`INSTRUCTION_FILES`]),
+/// so `AGENTS.md` takes precedence over `CLAUDE.md`. Files from closer
+/// directories are listed before those from parents, and the combined output is
+/// capped at [`MAX_TOTAL_INSTRUCTIONS_BYTES`].
 pub fn load_project_instructions(workspace: &Path) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut total = 0usize;
     let mut dir = workspace.to_path_buf();
     for _ in 0..=MAX_PARENTS {
-        for name in ["AGENTS.md", "CLAUDE.md"] {
-            let file = dir.join(name);
-            let Ok(meta) = std::fs::metadata(&file) else {
-                continue;
-            };
-            if !meta.is_file() || meta.len() > MAX_INSTRUCTIONS_BYTES {
-                continue;
+        if let Some((name, text)) = read_dir_instructions(&dir) {
+            let remaining = MAX_TOTAL_INSTRUCTIONS_BYTES.saturating_sub(total);
+            if remaining == 0 {
+                break;
             }
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                let text = text.trim_end();
-                if !text.is_empty() {
-                    return Some(format!("\n\nPROJECT INSTRUCTIONS ({name}):\n{text}"));
+            let mut text = text;
+            if text.len() > remaining {
+                let mut cut = remaining;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
                 }
+                text.truncate(cut);
+            }
+            total += text.len();
+            blocks.push(format!("\n\nPROJECT INSTRUCTIONS ({name}):\n{text}"));
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join(""))
+    }
+}
+
+fn read_dir_instructions(dir: &Path) -> Option<(&'static str, String)> {
+    for name in INSTRUCTION_FILES {
+        let file = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_INSTRUCTIONS_BYTES {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&file) {
+            let text = raw.trim_end();
+            if !text.is_empty() {
+                return Some((name, text.to_string()));
             }
         }
-        dir = dir.parent()?.to_path_buf();
     }
     None
 }
@@ -141,6 +189,60 @@ mod tests {
         assert!(text.contains("parent rules"));
     }
 
+
+    #[test]
+    fn gemini_and_cursor_rules_are_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("GEMINI.md"), "gemini rules").unwrap();
+        assert!(load_project_instructions(dir.path())
+            .unwrap()
+            .contains("gemini rules"));
+
+        std::fs::remove_file(dir.path().join("GEMINI.md")).unwrap();
+        std::fs::write(dir.path().join(".cursorrules"), "cursor rules").unwrap();
+        assert!(load_project_instructions(dir.path())
+            .unwrap()
+            .contains("cursor rules"));
+    }
+
+    #[test]
+    fn claude_local_md_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("CLAUDE.local.md"), "local rules").unwrap();
+        assert!(load_project_instructions(dir.path())
+            .unwrap()
+            .contains("local rules"));
+    }
+
+    #[test]
+    fn copilot_instructions_are_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".github")).unwrap();
+        std::fs::write(
+            dir.path().join(".github/copilot-instructions.md"),
+            "copilot rules",
+        )
+        .unwrap();
+        assert!(load_project_instructions(dir.path())
+            .unwrap()
+            .contains("copilot rules"));
+    }
+
+    #[test]
+    fn closer_instructions_are_listed_before_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::write(parent.path().join("AGENTS.md"), "parent rules").unwrap();
+        let child = parent.path().join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("CLAUDE.md"), "child rules").unwrap();
+
+        let text = load_project_instructions(&child).unwrap();
+        let child_pos = text.find("child rules").unwrap();
+        let parent_pos = text.find("parent rules").unwrap();
+        assert!(child_pos < parent_pos);
+        assert!(text.contains("PROJECT INSTRUCTIONS (CLAUDE.md)"));
+        assert!(text.contains("PROJECT INSTRUCTIONS (AGENTS.md)"));
+    }
     #[test]
     fn turn_prompt_injects_open_plan_and_drops_finished_one() {
         let dir = tempfile::tempdir().unwrap();
