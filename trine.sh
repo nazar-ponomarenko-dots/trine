@@ -49,6 +49,33 @@ exec "$LIB_DIR/trine" "\$@"
 WRAPPER
 chmod 0755 "$BIN_DIR/trine"
 
+# Detect stale trine copies in directories that come BEFORE $BIN_DIR in PATH:
+# the shell would run those instead of the freshly installed binary.
+shadow=""
+IFS=':' read -ra _path_dirs <<< "$PATH"
+for _dir in "${_path_dirs[@]}"; do
+  [ -z "$_dir" ] && continue
+  [ "$_dir" = "$BIN_DIR" ] && break
+  if [ -e "$_dir/trine" ]; then
+    if [ -e "$BIN_DIR/trine" ] && [ "$_dir/trine" -ef "$BIN_DIR/trine" ]; then
+      break
+    fi
+    shadow="$shadow $_dir/trine"
+  fi
+done
+if [ -n "$shadow" ]; then
+  echo "[warn] other trine found in PATH before $BIN_DIR — your shell may run the OLD one:"
+  for _s in $shadow; do
+    echo "         $_s"
+    if [ -f "$_s" ] && head -2 "$_s" | grep -q "^#!/usr/bin/env bash"; then
+      _lib="$(sed -n 's|^exec "\(.*\)/trine".*|\1|p' "$_s" | head -1)"
+      [ -n "$_lib" ] && echo "         (points to $_lib)"
+    fi
+  done
+  echo "       remove them with sudo, then reopen the shell (or run 'hash -r' / 'rehash'):"
+  echo "         sudo rm$shadow && sudo rm -rf /usr/local/lib/trine"
+fi
+
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
