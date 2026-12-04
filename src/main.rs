@@ -82,7 +82,8 @@ struct WebArgs {
     #[arg(long)]
     workspace: Option<PathBuf>,
 
-    /// Interface to bind. Use 0.0.0.0 (or a LAN IP) to accept remote machines.
+    /// Interface to bind: 127.0.0.1, 0.0.0.0, a LAN IP, or aliases `lan`,
+    /// `public`, `all` (all mean 0.0.0.0; `trine web` prints shareable URLs).
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
 

@@ -5,8 +5,13 @@
 // talks to the actual terminal frontend, the web copy can never drift from
 // the TUI: same panes, same keybindings, same dialogs, same mouse support.
 
+import { networkInterfaces } from "node:os"
+
 const PORT = Number(process.env.TRINE_WEB_PORT ?? 8088)
-const BIND = process.env.TRINE_WEB_BIND ?? "127.0.0.1"
+// `lan`, `public` and `all` are aliases for 0.0.0.0 — convenient for sharing.
+const RAW_BIND = process.env.TRINE_WEB_BIND ?? "127.0.0.1"
+const BIND = ["lan", "public", "all"].includes(RAW_BIND) ? "0.0.0.0" : RAW_BIND
+const IS_PUBLIC_ALIAS = RAW_BIND === "public"
 const BIN = process.env.TRINE_WEB_BIN ?? "trine"
 const WORKSPACE = process.env.TRINE_WEB_WORKSPACE ?? process.cwd()
 const ROWS = Number(process.env.TRINE_WEB_ROWS ?? 34)
@@ -25,6 +30,19 @@ interface ActiveSession {
 }
 
 let active: ActiveSession | null = null
+
+function lanAddresses(): string[] {
+  const out: string[] = []
+  try {
+    for (const list of Object.values(networkInterfaces())) {
+      if (!list) continue
+      for (const addr of list) {
+        if (addr.family === "IPv4" && !addr.internal && !out.includes(addr.address)) out.push(addr.address)
+      }
+    }
+  } catch {}
+  return out
+}
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
@@ -81,7 +99,7 @@ function page(): Response {
 <style>
   html, body { margin: 0; height: 100%; background: #0d1117; }
   #term { height: 100%; padding: 4px; box-sizing: border-box; }
-  #fallback { color: #8b949e; font: 14px monospace; padding: 24px; display: none; }
+  #fallback { color: #8b949e; font: 14px ui-monospace, monospace; padding: 24px; display: none; }
 </style>
 </head>
 <body>
@@ -98,6 +116,7 @@ function page(): Response {
   const ROWS = ${ROWS}, COLS = ${COLS};
   const term = new Terminal({
     rows: ROWS, cols: COLS, fontSize: 14,
+    fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
     theme: { background: "#0d1117", foreground: "#e6edf3" },
     cursorBlink: true,
   });
@@ -183,10 +202,22 @@ const server = Bun.serve({
   },
 })
 
-console.log(
-  `[trine web] listening on http://${BIND}:${PORT}/?token=${TOKEN}\n` +
-    `[trine web] workspace: ${WORKSPACE} · terminal ${COLS}x${ROWS}\n` +
-    (BIND === "127.0.0.1"
-      ? `[trine web] bound to loopback only — pass --bind 0.0.0.0 to accept remote machines`
-      : `[trine web] exposed on ${BIND} — anyone with the token can run commands on this machine`),
-)
+const lanIps = lanAddresses()
+const lines = [
+  `[trine web] listening on http://${BIND === "0.0.0.0" ? "127.0.0.1" : BIND}:${PORT}/?token=${TOKEN}`,
+  `[trine web] workspace: ${WORKSPACE} · terminal ${COLS}x${ROWS}`,
+]
+if (BIND === "127.0.0.1") {
+  lines.push(`[trine web] bound to loopback only — pass --bind lan (whole network) or --bind 0.0.0.0 to accept remote machines`)
+} else {
+  lines.push(`[trine web] this machine — http://127.0.0.1:${PORT}/?token=${TOKEN}`)
+  for (const ip of lanIps) lines.push(`[trine web] LAN — http://${ip}:${PORT}/?token=${TOKEN}`)
+  if (lanIps.length === 0) lines.push(`[trine web] (no external IPv4 addresses detected)`)
+  if (IS_PUBLIC_ALIAS || BIND === "0.0.0.0") {
+    lines.push(
+      `[trine web] WARNING: exposed on 0.0.0.0 — anyone with the token can run agent commands on this machine.` +
+        ` For the public internet put it behind a TLS reverse proxy.`,
+    )
+  }
+}
+console.log(lines.join("\n"))

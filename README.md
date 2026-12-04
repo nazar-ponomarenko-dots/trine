@@ -151,7 +151,8 @@ cargo run -- run --mode stateless --oracle bridge --oracle-url http://127.0.0.1:
 cargo run -- tui
 
 # Web TUI: serve the same terminal UI over HTTP for remote machines
-cargo run -- web --bind 0.0.0.0 --port 8088
+cargo run -- web --bind lan --port 8088   # whole LAN: prints shareable URLs
+cargo run -- web --bind 0.0.0.0           # same, explicit
 
 # Headless JSON bridge
 cargo run -- drive
@@ -169,16 +170,19 @@ cargo run -- bench report
 
 ```bash
 trine web                            # 127.0.0.1:8088, random token in the printed URL
-trine web --bind 0.0.0.0 --port 9000 # accept remote machines
+trine web --bind lan                 # accept the whole network; prints http://<ip>:port/?token=... for every interface
+trine web --bind public              # same as lan, with an extra warning banner
+trine web --bind 0.0.0.0 --port 9000 # explicit interface
 trine web --token mysecret           # fixed token instead of a random one
 trine web --workspace /path/to/ws --rows 40 --cols 160
 ```
 
 - The URL must carry the token (`/?token=...`); requests without it get `401`. `/health` is open for probes.
 - One active browser client: a newly connected client replaces the previous session (last client wins).
+- The terminal renders in a monospace font stack (ui-monospace → JetBrains Mono → Fira Code → system monospace).
 - The terminal size is fixed (`--rows`/`--cols`, default 120x34); resizing is not supported yet.
 - xterm.js is loaded from a CDN, so the client browser needs internet access.
-- Security: anyone with the token can run agent commands on the host. Keep `--bind 127.0.0.1` unless the port is behind SSH tunneling or a reverse proxy with TLS.
+- Security: anyone with the token can run agent commands on the host. `127.0.0.1` (default) is local-only; `--bind lan`/`public`/`0.0.0.0` expose the port to the network — keep the token secret and put a TLS reverse proxy in front for anything beyond the LAN.
 
 ---
 
