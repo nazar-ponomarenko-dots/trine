@@ -23,6 +23,9 @@ All modes share the same core, tools, and provider pool:
   - `--structured` — adds a deterministic `Prefetch → Plan → Guided steps → VerifyGate` pipeline. Rust runs `--verify-cmd` itself and drives a bounded repair loop.
   - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models (also engaged automatically for models without tool support).
 - **`hybrid`** — 3-layer warm-epoch mode: an immutable cached prefix, an append-only epoch tape, and batch `Epoch Compaction` at `--epoch-percent` (or on provider failover). Old `thinking`/signature blocks and heavy tool output are dropped; a summary is persisted to memory.
+  - **Profile-aware epochs** — the epoch threshold, `max_tokens`, and `num_ctx` follow the resolved model profile; a context overflow compacts immediately and steps the epoch threshold down a ladder (100 → 75 → 50 → …), recovering after a few successful steps.
+  - **Tape trimming** — stale tool results on the epoch tape are line-trimmed (head/tail kept, middle dropped) once the tape crosses ~70% of the epoch budget; recent results and error outputs always survive.
+  - **Window-scaled replay** — the replayed history budget from previous sessions scales with the active model window (~1/16, clamped to 2k–32k chars), so local small models don't start with an oversized handoff. The state ledger is always rendered as the stable prefix of the compaction message for provider prompt caching.
 
 ### Providers (`src/providers/`)
 
