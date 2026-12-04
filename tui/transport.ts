@@ -116,6 +116,7 @@ const handlers: Record<string, Handler> = {
   session(event) {
     status.mode = String(event.mode ?? status.mode)
     status.route = String(event.model ?? "")
+    status.handshaken = true
     renderStatus()
     renderComposerStatus()
   },

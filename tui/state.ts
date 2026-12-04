@@ -39,6 +39,7 @@ export const status = {
   mode: "basic",
   profile: "",
   turbo: false,
+  handshaken: false,
   epochs: 0,
   busy: false,
   plan: false,
@@ -892,17 +893,25 @@ export function renderHeader(): void {
   }
   if (meta) {
     const model = status.route
-    const engine = status.mode
-    const safety = status.turbo ? "⚡ turbo" : "safe"
+    // Before the engine's first `session` event the mode/turbo values are
+    // defaults, not facts — render placeholders instead of a wrong claim.
+    const engine = status.handshaken ? status.mode : "…"
+    const safety = !status.handshaken
+      ? ""
+      : status.turbo ? "⚡ turbo" : "safe"
+    const safetyPart = safety
+      ? `${fg(C.dim)(" · ")}${fg(status.turbo ? C.yellow : C.green)(safety)}`
+      : ""
     const rate = status.rate > 0 ? ` · ${status.rate} tok/s` : ""
     meta.content =
-      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${fg(C.dim)(" · ")}${fg(status.turbo ? C.yellow : C.green)(safety)}${rate ? fg(C.dim)(rate) : ""} `
+      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${safetyPart}${rate ? fg(C.dim)(rate) : ""} `
   }
   const stats = views.statsText
   if (stats) {
     stats.height = 1
-    const detail =
-      status.mode === "hybrid"
+    const detail = !status.handshaken
+      ? "…"
+      : status.mode === "hybrid"
         ? `epoch ${status.epochs} · ${epochPercentLabel()}`
         : status.mode === "stateless"
           ? statelessProfileLabel()
