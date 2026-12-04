@@ -1936,7 +1936,9 @@ fn parse_model_ids(value: &serde_json::Value) -> Vec<String> {
                     m.get("id")
                         .or_else(|| m.get("name"))
                         .and_then(|s| s.as_str())
-                        .map(str::to_string)
+                        // Gemini lists models as "models/<name>"; keep the
+                        // bare name everywhere (display, preferences, resolve).
+                        .map(|s| s.strip_prefix("models/").unwrap_or(s).to_string())
                 })
                 .collect()
         })
@@ -2033,6 +2035,22 @@ fn persist_provider(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_model_ids_strips_gemini_prefix() {
+        let value = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.0-flash"},
+                {"name": "models/gemini-2.5-pro"},
+                {"id": "deepseek-chat"}
+            ]
+        });
+        let models = parse_model_ids(&value);
+        assert_eq!(
+            models,
+            vec!["gemini-2.0-flash", "gemini-2.5-pro", "deepseek-chat"]
+        );
+    }
+
     #[test]
     fn last_choice_roundtrip_and_garbage() {
         let _env = crate::core::config::test_env_lock().blocking_lock();
