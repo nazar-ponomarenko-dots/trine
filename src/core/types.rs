@@ -104,6 +104,33 @@ pub enum ProviderErrorKind {
     InvalidRequest,
     #[error("auth failed")]
     AuthFailed,
+    #[error("context overflow")]
+    ContextOverflow,
+}
+
+/// Substrings providers use for "the request does not fit the context
+/// window". Shared by every adapter so classification does not depend on
+/// each adapter remembering the list.
+pub fn is_context_overflow_text(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "context window",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "reduce the length",
+        "exceeds the model",
+        "request too large",
+        "max_tokens",
+        "token limit",
+        "input length exceeds",
+        "exceeds context",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 impl ProviderKind {
@@ -125,6 +152,7 @@ impl ProviderErrorKind {
             ProviderErrorKind::TransportBroken => "transport_broken",
             ProviderErrorKind::InvalidRequest => "invalid_request",
             ProviderErrorKind::AuthFailed => "auth_failed",
+            ProviderErrorKind::ContextOverflow => "context_overflow",
         }
     }
 }

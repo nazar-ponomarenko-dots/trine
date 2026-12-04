@@ -7,7 +7,8 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use crate::core::types::{
-    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
+    StopReason, ToolCall, Usage,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
@@ -700,7 +701,14 @@ pub fn classify_http(status: u16, headers: &HeaderMap, body: &str) -> ProviderEr
 
     let kind = match status {
         401 | 403 => ProviderErrorKind::AuthFailed,
-        400 | 404 | 405 | 409 | 413 | 422 => ProviderErrorKind::InvalidRequest,
+        413 => ProviderErrorKind::ContextOverflow,
+        400 | 404 | 405 | 409 | 422 => {
+            if is_context_overflow_text(&message) {
+                ProviderErrorKind::ContextOverflow
+            } else {
+                ProviderErrorKind::InvalidRequest
+            }
+        }
         429 => {
             if should_retry == Some(false) {
                 ProviderErrorKind::QuotaExhausted

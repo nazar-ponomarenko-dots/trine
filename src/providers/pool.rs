@@ -136,7 +136,9 @@ impl PoolInner {
             ProviderErrorKind::TransportBroken => {
                 ProviderState::CooldownUntil(Instant::now() + Duration::from_secs(2))
             }
-            ProviderErrorKind::InvalidRequest => return,
+            // Overflow is the caller's job: the mode loop rebuilds a smaller
+            // packet instead of failing over with the same oversized one.
+            ProviderErrorKind::InvalidRequest | ProviderErrorKind::ContextOverflow => return,
         };
         let mut entries = self.entries.lock().expect("pool entries poisoned");
         entries[index].state = cooldown;

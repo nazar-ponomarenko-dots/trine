@@ -405,7 +405,9 @@ pub async fn run_stateless_loop_with_memory(
             let decision = loop {
                 let directive = build_directive(step, config, hint.as_deref(), &ledger);
                 let budget_tokens = if config.budget_locked {
-                    config.budget.token_budget()
+                    // A locked budget pins the *starting* size; it still
+                    // degrades after a real context overflow.
+                    degrade_budget(config.budget.token_budget(), budget_level)
                 } else {
                     degrade_budget(budget.peak_budget, budget_level)
                 };
@@ -541,7 +543,6 @@ pub async fn run_stateless_loop_with_memory(
                         let _ = transcript.log("error", &error.to_string(), None);
                         let _ = registry.rollback_step(step_id);
                         if is_context_overflow(&error)
-                            && !config.budget_locked
                             && budget_level + 1 < BUDGET_DEGRADE_PERCENT.len()
                         {
                             budget_level += 1;
@@ -1588,23 +1589,8 @@ fn shell_quote(path: &Path) -> String {
 }
 
 pub fn is_context_overflow(error: &ProviderError) -> bool {
-    let message = error.message.to_ascii_lowercase();
-    [
-        "context length",
-        "context_length_exceeded",
-        "context window",
-        "maximum context",
-        "too many tokens",
-        "prompt is too long",
-        "input is too long",
-        "reduce the length",
-        "exceeds the model",
-        "request too large",
-        "max_tokens",
-        "token limit",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+    matches!(error.kind, ProviderErrorKind::ContextOverflow)
+        || crate::core::types::is_context_overflow_text(&error.message)
 }
 
 fn compact_tail(text: &str) -> String {

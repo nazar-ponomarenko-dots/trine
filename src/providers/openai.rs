@@ -7,7 +7,8 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use crate::core::types::{
-    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
+    StopReason, ToolCall, Usage,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
@@ -663,7 +664,14 @@ fn classify_http(status: u16, headers: &HeaderMap, body: &str) -> ProviderError 
             }
         }
         401 | 403 => ProviderErrorKind::AuthFailed,
-        400 | 404 | 405 | 409 | 415 | 422 => ProviderErrorKind::InvalidRequest,
+        413 => ProviderErrorKind::ContextOverflow,
+        400 | 404 | 405 | 409 | 415 | 422 => {
+            if is_context_overflow_text(&detail) {
+                ProviderErrorKind::ContextOverflow
+            } else {
+                ProviderErrorKind::InvalidRequest
+            }
+        }
         500..=599 => ProviderErrorKind::Overloaded,
         _ => ProviderErrorKind::TransportBroken,
     };
@@ -740,6 +748,26 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn classifies_context_overflow_from_status_and_text() {
+        let overflow_413 = classify_http(413, &HeaderMap::new(), "{}");
+        assert_eq!(overflow_413.kind, ProviderErrorKind::ContextOverflow);
+
+        let overflow_400 = classify_http(
+            400,
+            &HeaderMap::new(),
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#,
+        );
+        assert_eq!(overflow_400.kind, ProviderErrorKind::ContextOverflow);
+
+        let plain_400 = classify_http(
+            400,
+            &HeaderMap::new(),
+            r#"{"error":{"message":"missing required field: path"}}"#,
+        );
+        assert_eq!(plain_400.kind, ProviderErrorKind::InvalidRequest);
     }
 
     #[test]

@@ -7,7 +7,8 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use crate::core::types::{
-    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
+    StopReason, ToolCall, Usage,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
@@ -665,7 +666,14 @@ fn classify_with_headers(
 
     let kind = match status {
         401 | 403 => ProviderErrorKind::AuthFailed,
-        400 | 404 => ProviderErrorKind::InvalidRequest,
+        413 => ProviderErrorKind::ContextOverflow,
+        400 | 404 => {
+            if is_context_overflow_text(&message) {
+                ProviderErrorKind::ContextOverflow
+            } else {
+                ProviderErrorKind::InvalidRequest
+            }
+        }
         500..=599 => ProviderErrorKind::Overloaded,
         _ if status_name == "UNAVAILABLE" => ProviderErrorKind::Overloaded,
         _ => ProviderErrorKind::TransportBroken,
