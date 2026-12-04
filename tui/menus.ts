@@ -1025,22 +1025,16 @@ function applyApprovalLayout(target: Approval): void {
 function renderApprovalCommand(target: Approval): void {
   const body = commandPreview(target.command, target.innerWidth, 2)
   target.commandLine.content = t`${fg(C.text)(body.join("\n"))}`
-  // Diff/op preview arrives with the approval event; color +/- lines.
+  // Diff/op preview arrives with the approval event; a single fg() wraps the
+  // whole block — per-line styled chunks would stringify to [object Object].
   const detail = (target.detail ?? "").trim()
   if (detail) {
-    const lines = detail.split("\n").slice(0, APPROVAL_DETAIL_ROWS)
-    if (detail.split("\n").length > APPROVAL_DETAIL_ROWS) {
-      lines.push(`… (+${detail.split("\n").length - APPROVAL_DETAIL_ROWS} more lines)`)
+    const allLines = detail.split("\n")
+    const shown = allLines.slice(0, APPROVAL_DETAIL_ROWS)
+    if (allLines.length > APPROVAL_DETAIL_ROWS) {
+      shown.push(`… (+${allLines.length - APPROVAL_DETAIL_ROWS} more lines)`)
     }
-    const colored = lines
-      .map((line: string) => {
-        if (line.startsWith("+") && !line.startsWith("+++")) return fg(C.green)(line)
-        if (line.startsWith("-") && !line.startsWith("---")) return fg(C.red)(line)
-        if (line.startsWith("@@") || line.startsWith("…")) return fg(C.dim)(line)
-        return fg(C.muted)(line)
-      })
-      .join("\n")
-    target.detailLine.content = colored
+    target.detailLine.content = t`${fg(C.muted)(shown.join("\n"))}`
     target.detailLine.height = APPROVAL_DETAIL_ROWS
     target.detailLine.visible = true
   } else {
