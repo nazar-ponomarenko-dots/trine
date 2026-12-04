@@ -748,6 +748,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 num_ctx: None,
                 max_packet_tokens: cfg.modes.stateless.max_packet_tokens,
                 reserve_output_tokens: cfg.modes.stateless.reserve_output_tokens,
+                model_profiles: cfg.model_profiles.clone(),
             };
             run_stateless_loop(
                 provider.as_ref(),

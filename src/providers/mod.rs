@@ -143,6 +143,12 @@ pub trait LlmProvider: Send + Sync {
     fn active_id(&self) -> String {
         self.id().to_string()
     }
+
+    /// True when the provider serves a local runtime (Ollama, LM Studio,
+    /// vLLM on localhost) with a small default context window.
+    fn is_local(&self) -> bool {
+        false
+    }
 }
 
 pub fn build_provider(id: &str, cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>, String> {

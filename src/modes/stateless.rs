@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use crate::core::context::{
 };
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
+use crate::core::model_profiles::{ModelProfile, resolve_model_profile};
 use crate::core::transcript::JsonlTranscript;
 use crate::core::types::{Message, ProviderError, ProviderErrorKind, ToolCall, Usage};
 use crate::memory::MemoryStore;
@@ -156,6 +158,7 @@ pub struct StatelessConfig {
     pub num_ctx: Option<u32>,
     pub max_packet_tokens: Option<usize>,
     pub reserve_output_tokens: usize,
+    pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
 }
 
 impl StatelessConfig {
@@ -177,6 +180,7 @@ impl StatelessConfig {
             num_ctx: None,
             max_packet_tokens: None,
             reserve_output_tokens: 4_096,
+            model_profiles: HashMap::new(),
         }
     }
 }
@@ -244,21 +248,35 @@ pub async fn run_stateless_loop_with_memory(
     });
     let _ = transcript.log("user", prompt, None);
 
+    let profile: ModelProfile = resolve_model_profile(
+        &config.model,
+        Some(provider.capabilities().max_context_tokens),
+        provider.is_local(),
+        &config.model_profiles,
+    );
+    // Models without native tool support get the text protocol automatically.
+    let schemaless = config.schemaless || !profile.supports_tools;
     let header = config
         .system_prompt
         .clone()
-        .unwrap_or_else(|| default_stateless_header(&config.workspace_root, config.schemaless));
+        .unwrap_or_else(|| default_stateless_header(&config.workspace_root, schemaless));
     let tools = registry.definitions();
-    let tools_json = serde_json::to_string(&tools).unwrap_or_default();
-    let tools_tokens = crate::core::context::estimate_tokens(&tools_json);
+    let tools_tokens = if schemaless {
+        0
+    } else {
+        crate::core::context::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default())
+    };
     let window_tokens = config
         .num_ctx
         .map(|tokens| tokens as usize)
-        .unwrap_or_else(|| provider.capabilities().max_context_tokens);
+        .unwrap_or(profile.context_window);
+    let reserve_output_tokens = config
+        .reserve_output_tokens
+        .max(profile.max_output_tokens.min(window_tokens));
     let peak_budget = packet_budget_from_window(
         window_tokens,
         tools_tokens,
-        config.reserve_output_tokens,
+        reserve_output_tokens,
         config.max_packet_tokens,
     );
     let mut budget_level = 0usize;
@@ -362,10 +380,17 @@ pub async fn run_stateless_loop_with_memory(
                 let mut request = packet.into_provider_request(
                     config.model.clone(),
                     tools.clone(),
-                    config.schemaless,
+                    schemaless,
                 );
                 request.temperature = config.temperature;
-                request.num_ctx = config.num_ctx;
+                // Only local runtimes accept the Ollama `options.num_ctx`
+                // field; there it pins the context window the profile chose.
+                request.num_ctx = config.num_ctx.or_else(|| {
+                    provider
+                        .is_local()
+                        .then(|| profile.context_window.min(u32::MAX as usize) as u32)
+                });
+                request.max_tokens = Some(profile.max_output_tokens.min(u32::MAX as usize) as u32);
 
                 match stream_step(provider, sink, request).await {
                     Ok(reply) => {
@@ -393,7 +418,7 @@ pub async fn run_stateless_loop_with_memory(
                             ledger.record_chronology(&summary);
                         }
 
-                        match classify(&reply, config.schemaless, &parser) {
+                        match classify(&reply, schemaless, &parser) {
                             Reply::Calls(calls) => {
                                 break StepDecision::Calls {
                                     calls,

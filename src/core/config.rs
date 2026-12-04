@@ -222,6 +222,7 @@ pub struct Config {
     pub modes: ModeSettings,
     pub oracle: OracleConfig,
     pub pricing: HashMap<String, PricingConfig>,
+    pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -349,6 +350,14 @@ struct TomlConfig {
     oracle: TomlOracle,
     #[serde(default)]
     pricing: HashMap<String, TomlPricing>,
+    #[serde(default)]
+    models: TomlModels,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TomlModels {
+    #[serde(default)]
+    profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
 }
 
 impl Config {
@@ -397,6 +406,9 @@ impl Config {
                             output: price.output,
                         },
                     );
+                }
+                for (name, profile) in toml.models.profiles {
+                    cfg.model_profiles.insert(name, profile);
                 }
                 for (name, p) in toml.providers {
                     cfg.providers.insert(

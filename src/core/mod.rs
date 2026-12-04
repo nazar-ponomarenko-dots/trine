@@ -5,6 +5,7 @@ pub mod git;
 #[cfg(test)]
 mod git_probe;
 pub mod ledger;
+pub mod model_profiles;
 pub mod preferences;
 pub mod transcript;
 pub mod types;

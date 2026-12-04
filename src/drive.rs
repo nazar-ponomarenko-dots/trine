@@ -1556,6 +1556,7 @@ async fn run_one_turn(
                 stateless_choice(provider_name, model, provider.capabilities(), knobs);
             let mut config =
                 crate::modes::stateless::StatelessConfig::new(model, &options.workspace);
+            config.model_profiles = Config::load().model_profiles;
             config.max_steps = options.max_steps.max(1);
             config.schemaless = schemaless;
             config.structured = structured;

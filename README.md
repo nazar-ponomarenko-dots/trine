@@ -185,6 +185,19 @@ auto_model_switch = true   # fail over between models listed in provider's `mode
 max_verify_repairs = 3
 verify_cmd = "cargo test"
 
+# Per-model profiles: window, max output, tool/cache support, pricing.
+# Matched by exact name or prefix against the model id.
+[models.profiles."qwen2.5-coder:14b"]
+context_window = 8192
+max_output_tokens = 4096
+supports_tools = true
+supports_prompt_cache = false
+
+[models.profiles."gpt-4o"]
+input_per_1m = 2.50
+cached_per_1m = 1.25
+output_per_1m = 10.0
+
 [oracle]
 ```
 

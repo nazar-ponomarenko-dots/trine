@@ -166,6 +166,10 @@ impl LlmProvider for OpenAiProvider {
         &self.id
     }
 
+    fn is_local(&self) -> bool {
+        crate::core::config::is_local_base_url(&self.config.base_url)
+    }
+
     fn capabilities(&self) -> &ProviderCapabilities {
         &self.capabilities
     }
