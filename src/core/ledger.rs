@@ -5,6 +5,28 @@ pub const ERROR_TAIL_CHARS: usize = 240;
 pub const FAILED_RECORD_CHARS: usize = 120;
 
 pub const MAX_CHRONOLOGY_CHARS: usize = 1000;
+pub const MAX_CONFIRMED_FACTS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerLimits {
+    pub max_failed_attempts: usize,
+    pub error_tail_chars: usize,
+    pub failed_record_chars: usize,
+    pub max_confirmed_facts: usize,
+    pub max_chronology_chars: usize,
+}
+
+impl Default for LedgerLimits {
+    fn default() -> Self {
+        Self {
+            max_failed_attempts: MAX_FAILED_ATTEMPTS,
+            error_tail_chars: ERROR_TAIL_CHARS,
+            failed_record_chars: FAILED_RECORD_CHARS,
+            max_confirmed_facts: MAX_CONFIRMED_FACTS,
+            max_chronology_chars: MAX_CHRONOLOGY_CHARS,
+        }
+    }
+}
 
 fn one_line(text: &str) -> String {
     text.split(['\n', '\r'])
@@ -95,6 +117,8 @@ pub struct StateLedger {
     pub verification_command: Option<String>,
     #[serde(default)]
     pub chronology: Vec<String>,
+    #[serde(default)]
+    pub limits: LedgerLimits,
 }
 
 impl StateLedger {
@@ -111,7 +135,12 @@ impl StateLedger {
             verification_status: VerifyStatus::NotRun,
             verification_command: None,
             chronology: Vec::new(),
+            limits: LedgerLimits::default(),
         }
+    }
+
+    pub fn set_limits(&mut self, limits: LedgerLimits) {
+        self.limits = limits;
     }
 
     pub fn record_failed_attempt(
@@ -123,12 +152,12 @@ impl StateLedger {
         self.failed_attempts.push(FailedAttempt {
             step,
             summary: summary.into(),
-            error_tail: truncate_chars(&error_tail.into(), ERROR_TAIL_CHARS),
+            error_tail: truncate_chars(&error_tail.into(), self.limits.error_tail_chars),
         });
         let excess = self
             .failed_attempts
             .len()
-            .saturating_sub(MAX_FAILED_ATTEMPTS);
+            .saturating_sub(self.limits.max_failed_attempts);
         if excess > 0 {
             self.failed_attempts.drain(..excess);
         }
@@ -150,7 +179,10 @@ impl StateLedger {
             return;
         }
         self.confirmed_facts.push(fact);
-        let excess = self.confirmed_facts.len().saturating_sub(16);
+        let excess = self
+            .confirmed_facts
+            .len()
+            .saturating_sub(self.limits.max_confirmed_facts);
         if excess > 0 {
             self.confirmed_facts.drain(..excess);
         }
@@ -193,14 +225,14 @@ impl StateLedger {
         }
         self.chronology.push(summary);
         let mut total: usize = self.chronology.iter().map(|s| s.chars().count()).sum();
-        while total > MAX_CHRONOLOGY_CHARS && self.chronology.len() > 1 {
+        while total > self.limits.max_chronology_chars && self.chronology.len() > 1 {
             let removed = self.chronology.remove(0);
             total = total.saturating_sub(removed.chars().count());
         }
         if let Some(last) = self.chronology.last_mut()
-            && last.chars().count() > MAX_CHRONOLOGY_CHARS
+            && last.chars().count() > self.limits.max_chronology_chars
         {
-            *last = truncate_chars(last, MAX_CHRONOLOGY_CHARS);
+            *last = truncate_chars(last, self.limits.max_chronology_chars);
         }
     }
 
@@ -260,7 +292,7 @@ impl StateLedger {
                     one_line(&attempt.summary),
                     one_line(&attempt.error_tail),
                 );
-                out.push_str(&truncate_chars(&record, FAILED_RECORD_CHARS));
+                out.push_str(&truncate_chars(&record, self.limits.failed_record_chars));
                 out.push('\n');
             }
         }

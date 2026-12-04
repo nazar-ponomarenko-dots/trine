@@ -6,8 +6,8 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::core::context::{
-    BUDGET_DEGRADE_PERCENT, BudgetProfile, ContextAssembler, ContextSlice, degrade_budget,
-    packet_budget_from_window,
+    BUDGET_DEGRADE_PERCENT, BudgetProfile, ContextAssembler, ContextLimits, ContextSlice,
+    degrade_budget, packet_budget_from_window,
 };
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
@@ -27,22 +27,16 @@ pub const DEFAULT_MAX_STEPS: usize = 25;
 pub const DEFAULT_MAX_STEP_RETRIES: usize = 3;
 pub const DEFAULT_MAX_VERIFY_REPAIRS: usize = 3;
 
+#[cfg(test)]
 const MAX_OBSERVATIONS: usize = 8;
 const OBSERVATION_TAIL_CHARS: usize = 2_000;
 const MIN_PLAN_ITEMS: usize = 2;
 const MAX_PLAN_ITEMS: usize = 5;
-const PREFETCH_LIMIT: usize = 4;
 const PREFETCH_MAX_STEP: usize = 2;
-const MAX_RECENT_READS: usize = 3;
-const RECENT_READS_TOKEN_CAP: usize = 1_400;
 const MAX_WORKING_FILES: usize = 6;
 const REREAD_CONTEXT_LINES: usize = 30;
 const REREAD_MAX_LINES: usize = 400;
-const GIT_DIFF_LINES: usize = 40;
 const ORACLE_ESCALATE_AFTER: usize = 2;
-const ORACLE_NOTE_CHARS: usize = 1_200;
-const MAX_RECENT_PROMPTS: usize = 3;
-const RECENT_PROMPT_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatelessProfile {
@@ -287,13 +281,21 @@ pub async fn run_stateless_loop_with_memory(
     if ledger.goal.trim().is_empty() {
         ledger.goal = prompt.to_string();
     }
+    let initial_budget = if config.budget_locked {
+        config.budget.token_budget()
+    } else {
+        peak_budget
+    };
+    let limits = ContextLimits::for_budget(initial_budget);
+    ledger.set_limits(limits.ledger());
     recent_prompts.push(prompt.to_string());
-    while recent_prompts.len() > MAX_RECENT_PROMPTS {
+    while recent_prompts.len() > limits.recent_prompts {
         recent_prompts.remove(0);
     }
     let mut memory = StepMemory {
         recent_reads: carried_reads,
         working_set: carried_working,
+        limits,
         ..StepMemory::default()
     };
     if config.structured {
@@ -302,7 +304,12 @@ pub async fn run_stateless_loop_with_memory(
         } else {
             provider.budget_hint().unwrap_or(config.budget)
         };
-        memory.prefetch = prefetch_memory(&config.workspace_root, prompt, budget);
+        memory.prefetch = prefetch_memory(
+            &config.workspace_root,
+            prompt,
+            budget,
+            memory.limits.prefetch_limit,
+        );
     }
     let mut total = Usage::default();
     let mut verify_repairs = 0usize;
@@ -327,15 +334,23 @@ pub async fn run_stateless_loop_with_memory(
                 } else {
                     degrade_budget(peak_budget, budget_level)
                 };
+                let limits = ContextLimits::for_budget(budget);
+                memory.limits = limits;
+                ledger.set_limits(limits.ledger());
                 let mut slices = memory.slices_for(step);
-                if let Some(diff) = current_git_diff(&config.workspace_root, &ledger) {
+                if let Some(diff) =
+                    current_git_diff(&config.workspace_root, &ledger, limits.git_diff_lines)
+                {
                     slices.push(diff);
                 }
                 if let Some(note) = &injected_note {
                     slices.push(note.clone());
                 }
                 if recent_prompts.len() > 1 {
-                    slices.push(recent_prompts_note(&recent_prompts));
+                    slices.push(recent_prompts_note(
+                        &recent_prompts,
+                        limits.recent_prompt_chars,
+                    ));
                 }
                 let packet = ContextAssembler::new(config.budget).assemble_with_tokens(
                     &header,
@@ -472,6 +487,7 @@ pub async fn run_stateless_loop_with_memory(
                             &mut memory.ephemeral,
                             step_id,
                             command,
+                            limits.observations,
                         )
                         .await;
                         sink.emit(AgentEvent::ToolFinished {
@@ -498,6 +514,7 @@ pub async fn run_stateless_loop_with_memory(
                                 &config.workspace_root,
                                 verify_repairs + 1,
                                 &mut oracle_asked,
+                                limits,
                             )
                             .await
                         {
@@ -639,6 +656,7 @@ struct StepMemory {
     recent_reads: Vec<ContextSlice>,
     working_set: Vec<ContextSlice>,
     prefetch: Vec<ContextSlice>,
+    limits: ContextLimits,
 }
 
 impl StepMemory {
@@ -682,18 +700,18 @@ impl StepMemory {
         });
         self.pin_read(slice.clone());
         self.recent_reads.push(slice);
-        while self.recent_reads.len() > MAX_RECENT_READS {
+        while self.recent_reads.len() > self.limits.recent_reads {
             self.recent_reads.remove(0);
         }
         while self.recent_reads.len() > 1
-            && recent_reads_tokens(&self.recent_reads) > RECENT_READS_TOKEN_CAP
+            && recent_reads_tokens(&self.recent_reads) > self.limits.recent_read_tokens
         {
             self.recent_reads.remove(0);
         }
-        if recent_reads_tokens(&self.recent_reads) > RECENT_READS_TOKEN_CAP
+        if recent_reads_tokens(&self.recent_reads) > self.limits.recent_read_tokens
             && let Some(last) = self.recent_reads.last_mut()
         {
-            *last = last.with_body_truncated(RECENT_READS_TOKEN_CAP * 4);
+            *last = last.with_body_truncated(self.limits.recent_read_tokens * 4);
         }
     }
 
@@ -993,6 +1011,7 @@ fn update_state(
                 tail: compact_tail(&outcome.content),
                 artifact_path: None,
             },
+            memory.limits.observations,
         );
         return;
     }
@@ -1047,6 +1066,7 @@ fn update_state(
                         .and_then(Value::as_str)
                         .map(str::to_string),
                 },
+                memory.limits.observations,
             );
         }
         "glob" | "grep" => {
@@ -1061,15 +1081,20 @@ fn update_state(
                     relevance: 0.4,
                     text: compact_tail(&outcome.content),
                 },
+                memory.limits.observations,
             );
         }
         _ => {}
     }
 }
 
-fn remember(observations: &mut Vec<ContextSlice>, slice: ContextSlice) {
+fn remember(
+    observations: &mut Vec<ContextSlice>,
+    slice: ContextSlice,
+    max_observations: usize,
+) {
     observations.push(slice);
-    while observations.len() > MAX_OBSERVATIONS {
+    while observations.len() > max_observations {
         let index = observations
             .iter()
             .position(|slice| {
@@ -1110,7 +1135,7 @@ fn file_lines_slice(path: &str, body: &str) -> ContextSlice {
     }
 }
 
-fn recent_prompts_note(prompts: &[String]) -> ContextSlice {
+fn recent_prompts_note(prompts: &[String], max_chars: usize) -> ContextSlice {
     let body = prompts
         .iter()
         .map(|prompt| {
@@ -1119,7 +1144,7 @@ fn recent_prompts_note(prompts: &[String]) -> ContextSlice {
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()
-                .take(RECENT_PROMPT_CHARS)
+                .take(max_chars)
                 .collect();
             format!("- {flat}")
         })
@@ -1204,12 +1229,17 @@ fn build_directive(
     directive
 }
 
-fn prefetch_memory(root: &Path, goal: &str, budget: BudgetProfile) -> Vec<ContextSlice> {
+fn prefetch_memory(
+    root: &Path,
+    goal: &str,
+    budget: BudgetProfile,
+    limit: usize,
+) -> Vec<ContextSlice> {
     let Ok(mut store) = MemoryStore::open(root) else {
         return Vec::new();
     };
     let _ = store.sync_workspace();
-    ContextAssembler::new(budget).pack_prefetch(store.prefetch(goal, PREFETCH_LIMIT))
+    ContextAssembler::new(budget).pack_prefetch(store.prefetch(goal, limit))
 }
 
 fn remaining_plan_lines(ledger: &StateLedger) -> Vec<String> {
@@ -1322,6 +1352,7 @@ async fn run_verify_gate(
     observations: &mut Vec<ContextSlice>,
     step: u32,
     command: &str,
+    max_observations: usize,
 ) -> (i32, String) {
     let options = ExecOptions {
         artifact_dir: config.workspace_root.join(".trine/artifacts"),
@@ -1361,6 +1392,7 @@ async fn run_verify_gate(
             tail: tail.clone(),
             artifact_path,
         },
+        max_observations,
     );
     (exit_code, tail)
 }
@@ -1419,7 +1451,11 @@ fn accumulate(total: &mut Usage, step: &Usage) {
     total.thinking_tokens += step.thinking_tokens;
 }
 
-pub fn current_git_diff(root: &Path, ledger: &StateLedger) -> Option<ContextSlice> {
+pub fn current_git_diff(
+    root: &Path,
+    ledger: &StateLedger,
+    max_lines: usize,
+) -> Option<ContextSlice> {
     use std::process::{Command, Stdio};
 
     let mut stat_cmd = Command::new("git");
@@ -1454,11 +1490,11 @@ pub fn current_git_diff(root: &Path, ledger: &StateLedger) -> Option<ContextSlic
         return None;
     }
     let mut kept = String::new();
-    for line in patch.lines().take(GIT_DIFF_LINES) {
+    for line in patch.lines().take(max_lines) {
         kept.push_str(line);
         kept.push('\n');
     }
-    if patch.lines().count() > GIT_DIFF_LINES {
+    if patch.lines().count() > max_lines {
         kept.push_str("… [diff truncated]\n");
     }
     Some(ContextSlice::GitDiff { stat, patch: kept })
@@ -1471,6 +1507,7 @@ async fn maybe_ask_oracle(
     workspace_root: &Path,
     failures: usize,
     asked: &mut usize,
+    limits: ContextLimits,
 ) -> Option<ContextSlice> {
     let repeated = has_repeated_failure(ledger);
     if failures < ORACLE_ESCALATE_AFTER && !repeated {
@@ -1490,7 +1527,9 @@ async fn maybe_ask_oracle(
     if let Some(tail) = last_error_tail(observations) {
         brief = brief.with_error(tail);
     }
-    if let Some(ContextSlice::GitDiff { stat, patch }) = current_git_diff(workspace_root, ledger) {
+    if let Some(ContextSlice::GitDiff { stat, patch }) =
+        current_git_diff(workspace_root, ledger, limits.git_diff_lines)
+    {
         brief.relevant_code = format!("{stat}\n{patch}");
     }
     brief.already_tried = ledger
@@ -1507,7 +1546,7 @@ async fn maybe_ask_oracle(
         .collect();
 
     let answer = client.ask_blocking(&brief).await.ok()?;
-    let trimmed: String = answer.chars().take(ORACLE_NOTE_CHARS).collect();
+    let trimmed: String = answer.chars().take(limits.oracle_note_chars).collect();
     Some(ContextSlice::RagNote {
         source: "oracle".to_string(),
         relevance: 1.0,
@@ -1600,6 +1639,7 @@ mod tests {
                 tail: "error".to_string(),
                 artifact_path: None,
             },
+            MAX_OBSERVATIONS,
         );
         for index in 0..MAX_OBSERVATIONS {
             remember(
@@ -1609,6 +1649,7 @@ mod tests {
                     relevance: 0.1,
                     text: "x".to_string(),
                 },
+                MAX_OBSERVATIONS,
             );
         }
         assert_eq!(observations.len(), MAX_OBSERVATIONS);

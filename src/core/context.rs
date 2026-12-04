@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::core::ledger::StateLedger;
+use crate::core::ledger::{LedgerLimits, StateLedger};
 use crate::core::types::{ContentBlock, Message, Role, ToolDefinition};
 use crate::providers::ProviderRequest;
 
@@ -224,6 +224,64 @@ impl ContextTier {
             ContextTier::Retrieval => "retrieval",
             ContextTier::Notes => "notes",
         }
+    }
+}
+
+/// Limits that scale with the packet budget instead of staying fixed for
+/// every model and every window size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLimits {
+    pub recent_reads: usize,
+    pub recent_read_tokens: usize,
+    pub observations: usize,
+    pub observation_tail_chars: usize,
+    pub git_diff_lines: usize,
+    pub error_tail_chars: usize,
+    pub failed_record_chars: usize,
+    pub max_failed_attempts: usize,
+    pub max_confirmed_facts: usize,
+    pub max_chronology_chars: usize,
+    pub prefetch_limit: usize,
+    pub recent_prompts: usize,
+    pub recent_prompt_chars: usize,
+    pub oracle_note_chars: usize,
+}
+
+impl ContextLimits {
+    pub fn for_budget(tokens: usize) -> Self {
+        let tokens = tokens.max(1);
+        Self {
+            recent_reads: (tokens / 1_500).clamp(3, 8),
+            recent_read_tokens: (tokens * 35 / 100).clamp(1_400, 24_000),
+            observations: (tokens / 700).clamp(8, 32),
+            observation_tail_chars: (tokens / 2).clamp(2_000, 12_000),
+            git_diff_lines: (tokens / 100).clamp(40, 600),
+            error_tail_chars: (tokens / 8).clamp(240, 4_000),
+            failed_record_chars: (tokens / 24).clamp(120, 1_000),
+            max_failed_attempts: (tokens / 1_000).clamp(8, 24),
+            max_confirmed_facts: (tokens / 500).clamp(16, 64),
+            max_chronology_chars: (tokens / 4).clamp(1_000, 8_000),
+            prefetch_limit: (tokens / 1_500).clamp(4, 16),
+            recent_prompts: (tokens / 1_500).clamp(3, 8),
+            recent_prompt_chars: (tokens / 30).clamp(200, 600),
+            oracle_note_chars: (tokens / 4).clamp(1_200, 6_000),
+        }
+    }
+
+    pub fn ledger(self) -> LedgerLimits {
+        LedgerLimits {
+            max_failed_attempts: self.max_failed_attempts,
+            error_tail_chars: self.error_tail_chars,
+            failed_record_chars: self.failed_record_chars,
+            max_confirmed_facts: self.max_confirmed_facts,
+            max_chronology_chars: self.max_chronology_chars,
+        }
+    }
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self::for_budget(BudgetProfile::Balanced.token_budget())
     }
 }
 
