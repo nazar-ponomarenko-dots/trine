@@ -1663,8 +1663,10 @@ fn context_report(
         / 1_000_000.0;
     let cost_text = if cost > 0.0 {
         format!("${cost:.4}")
+    } else if provider.is_local() {
+        "free (local)".to_string()
     } else {
-        "n/a (free/local)".to_string()
+        "n/a (no pricing)".to_string()
     };
     let approval = if knobs.turbo {
         "⚡ turbo (no ask)"

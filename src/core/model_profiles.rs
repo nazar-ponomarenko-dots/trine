@@ -186,7 +186,8 @@ pub fn builtin_profile(model: &str, is_local: bool) -> Option<ModelProfile> {
             return Some(priced(1_000_000, 65_536, 1.25, 0.31, 10.0));
         }
         if lower.contains("flash-lite") {
-            return Some(free(1_000_000, 65_536));
+            // gemini-2.5-flash-lite list price (the -latest alias resolves to it).
+            return Some(priced(1_000_000, 65_536, 0.10, 0.025, 0.40));
         }
         return Some(priced(1_000_000, 65_536, 0.30, 0.075, 2.50));
     }
