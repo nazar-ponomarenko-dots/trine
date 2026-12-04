@@ -1,6 +1,6 @@
 # trine
 
-Compact Rust AI coding harness with a Bun/OpenTUI interactive frontend and deterministic context engineering for models from **2B to 1T+**.
+Compact Rust AI coding harness with a CLI, an optional Bun/OpenTUI frontend, and deterministic context engineering that keeps small local models usable and scales to large-context APIs.
 
 `trine` moves as much deterministic work as possible out of the LLM context and into native Rust (0 tokens): AST indexing, search, content-addressed editing, process-group execution, verification gates, and compact state tracking. The model only receives the minimum context it needs, which keeps small and mid-size models usable and makes unstable, rate-limited APIs survivable.
 
@@ -25,7 +25,7 @@ All modes share the same core, tools, and provider pool:
 - Native streaming adapters for **`openai_compat`**, **`gemini`**, and **`anthropic`**.
 - Incremental SSE parser (multi-line `data:`, `[DONE]`, split UTF-8).
 - **`FallbackPool`** with health/cooldown/exhaustion state, request replay, and mid-stream hot-swap.
-- Adaptive context budgets by provider profile: `tight-tpm` (2.5K), `balanced` (4.5K), `tight-rpm` (10K).
+- Context budget profiles driven by provider rate limits: `tight-tpm` (2.5K), `balanced` (4.5K), `tight-rpm` (10K).
 
 ### Tools (`src/tools/`)
 
@@ -62,9 +62,8 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 ### UI (`tui/`, `src/drive.rs`)
 
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/mode`, `/structured`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`).
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/mode`, `/structured`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
 - **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`) is the only interactive UI; legacy cursive TUI removed.
 
 ---
 
@@ -76,14 +75,13 @@ trine/
 │   ├── main.rs        # CLI entry point
 │   ├── lib.rs         # library API + module declarations
 │   ├── core/          # types, StateLedger, StepPacket, config, events, transcripts, git
-│   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, text protocol
+│   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, ModelPool, text protocol
 │   ├── tools/         # read, hashline edit, write, glob, grep, bash, todo, snapshots
 │   ├── memory/        # tree-sitter AST index + SQLite FTS5 memory (feature: memory)
 │   ├── modes/         # basic, stateless (+ structured/schemaless), hybrid
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
-│   ├── drive.rs       # headless JSON bridge (core ⇄ UI)
-│   └── tui/           # legacy cursive UI (feature: tui)
+│   └── drive.rs       # headless JSON bridge (core ⇄ UI)
 ├── tui/               # Bun + @opentui/core frontend
 ├── tests/             # integration tests (offline mock SSE server)
 └── scripts/           # install script
