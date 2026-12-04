@@ -149,6 +149,14 @@ pub trait LlmProvider: Send + Sync {
     fn is_local(&self) -> bool {
         false
     }
+
+    /// Model name that will actually serve the next request. `None` for
+    /// single-model providers (the request carries the model); multi-model
+    /// pools report the currently active entry so the packet budget can be
+    /// recomputed per model.
+    fn active_model(&self) -> Option<String> {
+        None
+    }
 }
 
 pub fn build_provider(id: &str, cfg: &ProviderConfig) -> Result<Arc<dyn LlmProvider>, String> {

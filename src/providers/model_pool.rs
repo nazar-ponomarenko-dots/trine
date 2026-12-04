@@ -229,6 +229,14 @@ impl LlmProvider for ModelPool {
         self.inner.base.budget_hint()
     }
 
+    fn is_local(&self) -> bool {
+        self.inner.base.is_local()
+    }
+
+    fn active_model(&self) -> Option<String> {
+        Some(self.active_model())
+    }
+
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         // Recover to preferred model if it is available again.
         let current = self.inner.active.load(Ordering::Relaxed);

@@ -311,6 +311,24 @@ impl LlmProvider for FallbackPool {
         provider.budget_hint()
     }
 
+    fn is_local(&self) -> bool {
+        let provider = {
+            let entries = self.inner.entries.lock().expect("pool entries poisoned");
+            let index = self.inner.active.load(Ordering::Relaxed) % entries.len();
+            entries[index].provider.clone()
+        };
+        provider.is_local()
+    }
+
+    fn active_model(&self) -> Option<String> {
+        let provider = {
+            let entries = self.inner.entries.lock().expect("pool entries poisoned");
+            let index = self.inner.active.load(Ordering::Relaxed) % entries.len();
+            entries[index].provider.clone()
+        };
+        provider.active_model()
+    }
+
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         let mut rate_limit_waits = 0usize;
         loop {

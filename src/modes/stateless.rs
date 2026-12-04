@@ -29,6 +29,71 @@ pub const DEFAULT_MAX_STEPS: usize = 25;
 pub const DEFAULT_MAX_STEP_RETRIES: usize = 3;
 pub const DEFAULT_MAX_VERIFY_REPAIRS: usize = 3;
 
+/// Successful streams on a degraded budget before one ladder step is won back.
+pub const BUDGET_RECOVER_AFTER_STEPS: usize = 2;
+
+/// Everything the packet assembler needs for the model that will actually
+/// serve the next request. Recomputed whenever the active model changes so
+/// multi-model pools get a per-model window, output reserve and protocol.
+struct StepBudget {
+    model: String,
+    profile: ModelProfile,
+    window_tokens: usize,
+    peak_budget: usize,
+    schemaless: bool,
+    header: String,
+}
+
+impl StepBudget {
+    fn resolve(
+        config: &StatelessConfig,
+        provider: &dyn LlmProvider,
+        model: &str,
+        tools: &[crate::core::types::ToolDefinition],
+    ) -> Self {
+        let profile = resolve_model_profile(
+            model,
+            Some(provider.capabilities().max_context_tokens),
+            provider.is_local(),
+            &config.model_profiles,
+        );
+        // Models without native tool support get the text protocol.
+        let schemaless = config.schemaless || !profile.supports_tools;
+        let header = config
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| default_stateless_header(&config.workspace_root, schemaless));
+        let tools_tokens = if schemaless {
+            0
+        } else {
+            crate::core::context::estimate_tokens(
+                &serde_json::to_string(tools).unwrap_or_default(),
+            )
+        };
+        let window_tokens = config
+            .num_ctx
+            .map(|tokens| tokens as usize)
+            .unwrap_or(profile.context_window);
+        let reserve_output_tokens = config
+            .reserve_output_tokens
+            .max(profile.max_output_tokens.min(window_tokens));
+        let peak_budget = packet_budget_from_window(
+            window_tokens,
+            tools_tokens,
+            reserve_output_tokens,
+            config.max_packet_tokens,
+        );
+        Self {
+            model: model.to_string(),
+            profile,
+            window_tokens,
+            peak_budget,
+            schemaless,
+            header,
+        }
+    }
+}
+
 #[cfg(test)]
 const MAX_OBSERVATIONS: usize = 8;
 const OBSERVATION_TAIL_CHARS: usize = 2_000;
@@ -248,38 +313,13 @@ pub async fn run_stateless_loop_with_memory(
     });
     let _ = transcript.log("user", prompt, None);
 
-    let profile: ModelProfile = resolve_model_profile(
-        &config.model,
-        Some(provider.capabilities().max_context_tokens),
-        provider.is_local(),
-        &config.model_profiles,
-    );
-    // Models without native tool support get the text protocol automatically.
-    let schemaless = config.schemaless || !profile.supports_tools;
-    let header = config
-        .system_prompt
-        .clone()
-        .unwrap_or_else(|| default_stateless_header(&config.workspace_root, schemaless));
     let tools = registry.definitions();
-    let tools_tokens = if schemaless {
-        0
-    } else {
-        crate::core::context::estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default())
-    };
-    let window_tokens = config
-        .num_ctx
-        .map(|tokens| tokens as usize)
-        .unwrap_or(profile.context_window);
-    let reserve_output_tokens = config
-        .reserve_output_tokens
-        .max(profile.max_output_tokens.min(window_tokens));
-    let peak_budget = packet_budget_from_window(
-        window_tokens,
-        tools_tokens,
-        reserve_output_tokens,
-        config.max_packet_tokens,
-    );
+    let start_model = provider
+        .active_model()
+        .unwrap_or_else(|| config.model.clone());
+    let mut budget = StepBudget::resolve(config, provider, &start_model, &tools);
     let mut budget_level = 0usize;
+    let mut ok_steps_at_level = 0usize;
     let parser = TextActionParser::new();
     registry.set_goal(prompt);
     let carried = session.and_then(|slot| {
@@ -302,7 +342,7 @@ pub async fn run_stateless_loop_with_memory(
     let initial_budget = if config.budget_locked {
         config.budget.token_budget()
     } else {
-        peak_budget
+        budget.peak_budget
     };
     let limits = ContextLimits::for_budget(initial_budget);
     ledger.set_limits(limits.ledger());
@@ -341,6 +381,22 @@ pub async fn run_stateless_loop_with_memory(
         for step in 1..=config.max_steps.max(1) {
             let step_id = step as u32;
             registry.set_step(step_id);
+            // Multi-model pools may fail over between steps (and recover to
+            // the preferred model); the packet budget follows the model that
+            // will actually serve the next request.
+            let active = provider
+                .active_model()
+                .unwrap_or_else(|| config.model.clone());
+            if active != budget.model {
+                sink.emit(AgentEvent::StepError {
+                    message: format!(
+                        "active model -> {active}; recomputing the packet budget"
+                    ),
+                });
+                budget = StepBudget::resolve(config, provider, &active, &tools);
+                budget_level = 0;
+                ok_steps_at_level = 0;
+            }
             refresh_retrieval(&mut memory, &config.workspace_root, &ledger);
             let mut attempt = 0usize;
             let mut hint = carry_hint.take();
@@ -348,12 +404,12 @@ pub async fn run_stateless_loop_with_memory(
             let injected_note = oracle_note.take();
             let decision = loop {
                 let directive = build_directive(step, config, hint.as_deref(), &ledger);
-                let budget = if config.budget_locked {
+                let budget_tokens = if config.budget_locked {
                     config.budget.token_budget()
                 } else {
-                    degrade_budget(peak_budget, budget_level)
+                    degrade_budget(budget.peak_budget, budget_level)
                 };
-                let limits = ContextLimits::for_budget(budget);
+                let limits = ContextLimits::for_budget(budget_tokens);
                 memory.limits = limits;
                 ledger.set_limits(limits.ledger());
                 let mut slices = memory.slices_for(step);
@@ -372,33 +428,57 @@ pub async fn run_stateless_loop_with_memory(
                     ));
                 }
                 let packet = ContextAssembler::new(config.budget).assemble_with_tokens(
-                    &header,
+                    &budget.header,
                     &ledger,
                     slices,
                     &directive,
-                    budget,
+                    budget_tokens,
                 );
                 sink.emit(AgentEvent::ContextStats(
-                    packet.context_stats(step_id, window_tokens, budget_level),
+                    packet.context_stats(step_id, budget.window_tokens, budget_level),
                 ));
                 let mut request = packet.into_provider_request(
-                    config.model.clone(),
+                    budget.model.clone(),
                     tools.clone(),
-                    schemaless,
+                    budget.schemaless,
                 );
                 request.temperature = config.temperature;
                 // Only local runtimes accept the Ollama `options.num_ctx`
                 // field; there it pins the context window the profile chose.
                 request.num_ctx = config.num_ctx.or_else(|| {
-                    provider
-                        .is_local()
-                        .then(|| profile.context_window.min(u32::MAX as usize) as u32)
+                    provider.is_local().then(|| {
+                        budget
+                            .profile
+                            .context_window
+                            .min(u32::MAX as usize) as u32
+                    })
                 });
-                request.max_tokens = Some(profile.max_output_tokens.min(u32::MAX as usize) as u32);
+                request.max_tokens =
+                    Some(budget.profile.max_output_tokens.min(u32::MAX as usize) as u32);
 
                 match stream_step(provider, sink, request).await {
                     Ok(reply) => {
                         accumulate(&mut total, &reply.usage);
+                        // A successful stream on a degraded budget earns back
+                        // one ladder step after a couple of clean requests.
+                        if budget_level > 0 {
+                            ok_steps_at_level += 1;
+                            if ok_steps_at_level >= BUDGET_RECOVER_AFTER_STEPS
+                                && budget_level + 1 < BUDGET_DEGRADE_PERCENT.len()
+                            {
+                                budget_level -= 1;
+                                ok_steps_at_level = 0;
+                                let restored =
+                                    degrade_budget(budget.peak_budget, budget_level);
+                                sink.emit(AgentEvent::StepError {
+                                    message: format!(
+                                        "no overflow for {BUDGET_RECOVER_AFTER_STEPS} steps; restoring the packet budget to ~{restored} tokens"
+                                    ),
+                                });
+                            }
+                        } else {
+                            ok_steps_at_level = 0;
+                        }
                         sink.emit(AgentEvent::StepCompleted);
                         if reply.usage != Usage::default() {
                             sink.emit(AgentEvent::UsageUpdated {
@@ -422,7 +502,7 @@ pub async fn run_stateless_loop_with_memory(
                             ledger.record_chronology(&summary);
                         }
 
-                        match classify(&reply, schemaless, &parser) {
+                        match classify(&reply, budget.schemaless, &parser) {
                             Reply::Calls(calls) => {
                                 break StepDecision::Calls {
                                     calls,
@@ -465,7 +545,8 @@ pub async fn run_stateless_loop_with_memory(
                             && budget_level + 1 < BUDGET_DEGRADE_PERCENT.len()
                         {
                             budget_level += 1;
-                            let next_budget = degrade_budget(peak_budget, budget_level);
+                            ok_steps_at_level = 0;
+                            let next_budget = degrade_budget(budget.peak_budget, budget_level);
                             sink.emit(AgentEvent::StepError {
                                 message: format!(
                                     "context window exceeded; reducing the next request budget to ~{next_budget} tokens"
@@ -2092,6 +2173,37 @@ mod tests {
                 },
             ])))
         }
+    }
+
+    #[test]
+    fn step_budget_resolves_per_model_with_overrides() {
+        let mut config = StatelessConfig::new("gpt-4o", "/tmp");
+        config.model_profiles.insert(
+            "gpt-4o".to_string(),
+            crate::core::model_profiles::ModelProfileOverride {
+                context_window: Some(32_768),
+                max_output_tokens: Some(4_096),
+                ..Default::default()
+            },
+        );
+        let provider = ScriptedProvider::new(vec![]);
+        let budget = StepBudget::resolve(&config, &provider, "gpt-4o", &[]);
+        assert_eq!(budget.model, "gpt-4o");
+        assert_eq!(budget.profile.context_window, 32_768);
+        assert_eq!(budget.profile.max_output_tokens, 4_096);
+        assert_eq!(budget.window_tokens, 32_768);
+        // Peak = window - output reserve (no tool schemas passed).
+        assert!(
+            budget.peak_budget <= 32_768 - 4_096,
+            "peak {} too large",
+            budget.peak_budget
+        );
+        assert!(!budget.schemaless);
+
+        // A no-tools model flips the protocol and drops tool tokens.
+        let small = StepBudget::resolve(&config, &provider, "deepseek-r1:7b", &[]);
+        assert!(small.schemaless);
+        assert_eq!(small.model, "deepseek-r1:7b");
     }
 
     #[tokio::test]
