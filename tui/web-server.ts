@@ -460,7 +460,9 @@ function authorized(url: URL): boolean {
   return url.searchParams.get("token") === TOKEN
 }
 
-const server = Bun.serve({
+let server: ReturnType<typeof Bun.serve>
+try {
+  server = Bun.serve({
   port: PORT,
   hostname: BIND,
   routes: {
@@ -554,6 +556,15 @@ const server = Bun.serve({
     },
   },
 })
+} catch (error) {
+  console.error(
+    `[trine web] failed to start: port ${PORT} is already in use (or interface ${BIND} unavailable).\n` +
+      `  Another trine web is probably still running — stop it, e.g.:\n` +
+      `    pkill -f "trine web"\n` +
+      `  or pick another port: trine web --port $((PORT + 1))`,
+  )
+  process.exit(1)
+}
 
 const lanIps = lanAddresses()
 const lines = [
