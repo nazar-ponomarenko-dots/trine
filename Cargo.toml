@@ -10,8 +10,6 @@ description = "Compact Rust AI coding harness (Hybrid, Stateless + structured pi
 default = ["memory"]
 # Включается в Срезе 3 (тянет C-биндинги SQLite + Tree-sitter)
 memory = ["dep:rusqlite", "dep:tree-sitter", "dep:tree-sitter-rust"]
-# Включается в Срезе 4
-tui = ["dep:cursive", "dep:crossbeam-channel"]
 
 [dependencies]
 # Async runtime & HTTP/SSE (Срез 1+)
@@ -58,17 +56,6 @@ optional = true
 # Грамматика Rust для tree-sitter 0.26 (зависит только от `tree-sitter-language`).
 [dependencies.tree-sitter-rust]
 version = "0.24"
-optional = true
-
-# Канал `cursive::CbSink` — это `crossbeam_channel::Sender` (см. CARGO_TARGET ниже).
-[dependencies.crossbeam-channel]
-version = "0.5"
-optional = true
-
-[dependencies.cursive]
-version = "0.21.1"
-default-features = false
-features = ["crossterm-backend", "toml"]
 optional = true
 
 [dev-dependencies]

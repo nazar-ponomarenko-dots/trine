@@ -265,6 +265,7 @@ struct Settings {
     rpm_limit: Option<u32>,
     tpm_limit: Option<u32>,
     anthropic_beta: Option<String>,
+    models: Vec<String>,
 }
 
 impl Settings {
@@ -280,7 +281,7 @@ impl Settings {
             tpm_limit: self.tpm_limit,
             anthropic_beta: self.anthropic_beta.clone(),
             model: Some(self.model.clone()),
-            models: Vec::new(),
+            models: self.models.clone(),
         }
     }
 }
@@ -433,11 +434,21 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
     let settings = resolved.settings;
-    let mut providers = vec![build_provider_with_key(
+    let mut primary_provider = build_provider_with_key(
         "primary",
         &settings.as_provider_config(),
         settings.api_key.clone(),
-    )?];
+    )?;
+    if cfg.modes.stateless.auto_model_switch
+        && settings.models.len() > 1
+        && mode == ModeArg::Stateless
+    {
+        primary_provider = Arc::new(trine::providers::ModelPool::new(
+            primary_provider,
+            settings.models.clone(),
+        ));
+    }
+    let mut providers = vec![primary_provider];
     providers.extend(resolved.fallbacks);
     let fallbacks = providers.split_off(1);
     let primary = providers.pop().expect("primary provider");
@@ -477,36 +488,13 @@ fn opentui_available() -> bool {
 
 async fn run_tui_command(args: TuiArgs) -> Result<(), String> {
     let (options, primary, fallbacks) = build_tui_engine(args)?;
-    if opentui_available() {
-        return trine::drive::run_tui_opentui(options, primary, fallbacks).await;
-    }
-    #[cfg(feature = "tui")]
-    {
-        eprintln!(
-            "note: opentui frontend unavailable (need bun + tui/node_modules), falling back to legacy cursive TUI"
+    if !opentui_available() {
+        return Err(
+            "no frontend available: install bun (https://bun.sh) and run `bun install` in tui/"
+                .to_string(),
         );
-        let legacy = trine::tui::TuiOptions {
-            mode: match options.mode {
-                trine::drive::DriveMode::Basic => trine::tui::commands::UiMode::Basic,
-                trine::drive::DriveMode::Hybrid => trine::tui::commands::UiMode::Hybrid,
-                trine::drive::DriveMode::Stateless => trine::tui::commands::UiMode::Stateless,
-            },
-            structured: options.structured,
-            schemaless: options.schemaless,
-            provider: options.provider.clone(),
-            model: options.model.clone(),
-            workspace: options.workspace.clone(),
-            auto_approve: options.turbo,
-            max_steps: options.max_steps,
-            hashline_legacy: options.hashline_legacy,
-        };
-        trine::tui::run_tui_with_fallbacks(legacy, primary, fallbacks).map_err(|e| e.to_string())
     }
-    #[cfg(not(feature = "tui"))]
-    Err(
-        "no frontend available: install bun (https://bun.sh) and run `bun install` in tui/, or rebuild with --features tui"
-            .to_string(),
-    )
+    trine::drive::run_tui_opentui(options, primary, fallbacks).await
 }
 
 async fn run_drive_command(args: TuiArgs) -> Result<(), String> {
@@ -665,11 +653,19 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
 
     let sink: Arc<dyn EventSink> = Arc::new(CliEventSink::new(args.auto_approve));
 
-    let primary = build_provider_with_key(
+    let mut primary = build_provider_with_key(
         "primary",
         &settings.as_provider_config(),
         settings.api_key.clone(),
     )?;
+    if cfg.modes.stateless.auto_model_switch
+        && settings.models.len() > 1
+        && mode == ModeArg::Stateless
+    {
+        let pool = trine::providers::ModelPool::new(primary, settings.models.clone());
+        pool.attach_sink(sink.clone());
+        primary = Arc::new(pool);
+    }
     let provider: Arc<dyn LlmProvider> = if resolved.fallbacks.is_empty() {
         primary
     } else {
@@ -792,6 +788,7 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
     let mut rpm_limit = None;
     let mut tpm_limit = None;
     let mut anthropic_beta = None;
+    let mut models = Vec::new();
 
     let provider_name = args.provider.clone().or_else(|| {
         if cfg.default_provider.is_empty() {
@@ -818,6 +815,7 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
                 rpm_limit = provider.rpm_limit;
                 tpm_limit = provider.tpm_limit;
                 anthropic_beta = provider.anthropic_beta.clone();
+                models = provider.models.clone();
             }
             None if args.provider.is_some() => {
                 return Err(format!("provider `{name}` is not configured"));
@@ -859,6 +857,7 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
         rpm_limit,
         tpm_limit,
         anthropic_beta,
+        models,
     };
     Ok((
         Resolved {

@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod gemini;
+pub mod model_pool;
 pub mod openai;
 pub mod pool;
 pub mod sse;
@@ -8,6 +9,7 @@ pub mod text_protocol;
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use gemini::{GeminiConfig, GeminiProvider};
 pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use model_pool::ModelPool;
 pub use pool::{FallbackPool, ProviderState};
 pub use text_protocol::{TextActionParser, TextParseError, TextProtocolResponse};
 

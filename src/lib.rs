@@ -6,6 +6,3 @@ pub mod modes;
 pub mod oracle;
 pub mod providers;
 pub mod tools;
-
-#[cfg(feature = "tui")]
-pub mod tui;

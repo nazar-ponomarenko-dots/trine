@@ -196,6 +196,12 @@ pub struct PricingConfig {
 pub struct ModeSettings {
     pub hybrid: HybridModeConfig,
     pub structured: StructuredConfig,
+    pub stateless: StatelessModeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatelessModeConfig {
+    pub auto_model_switch: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -252,6 +258,10 @@ struct TomlStructured {
 struct TomlStateless {
     #[serde(default)]
     structured: TomlStructured,
+    #[serde(default)]
+    auto_model_switch: Option<bool>,
+    #[serde(default, alias = "auto_switch_models", alias = "auto_switch")]
+    auto_switch: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -394,6 +404,13 @@ impl ModeSettings {
             structured: StructuredConfig {
                 verify_cmd: toml.stateless.structured.verify_cmd.clone(),
                 max_verify_repairs: toml.stateless.structured.max_verify_repairs.unwrap_or(3),
+            },
+            stateless: StatelessModeConfig {
+                auto_model_switch: toml
+                    .stateless
+                    .auto_model_switch
+                    .or(toml.stateless.auto_switch)
+                    .unwrap_or(false),
             },
         }
     }

@@ -64,7 +64,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 - **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/mode`, `/structured`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`).
 - **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
-- **Optional cursive fallback** (`--features tui`).
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`) is the only interactive UI; legacy cursive TUI removed.
 
 ---
 
@@ -181,6 +181,7 @@ max_ephemeral_turns = 2
 target_packet_tokens = 4500
 text_protocol_fallback = true
 max_step_retries = 4
+auto_model_switch = true   # fail over between models listed in provider's `models`
 
 [modes.stateless.structured]
 max_verify_repairs = 3
@@ -195,7 +196,7 @@ verify_cmd = "cargo test"
 
 ```bash
 cargo test                    # unit + integration tests (offline mock SSE)
-cargo test --all-features     # enable memory and tui
+cargo test --all-features     # enable memory
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
