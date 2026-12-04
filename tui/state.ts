@@ -824,8 +824,11 @@ export function restyleAnswerFences(): void {
 
 export function renderTurnFooter(): void {
   const secs = status.busySince ? (Date.now() - status.busySince) / 1000 : 0
-  const tout = status.totalOut - status.turnOut
-  status.rate = secs > 0.3 ? Math.round(tout / secs) : 0
+  const tout = Math.max(0, status.totalOut - status.turnOut)
+  // A sane streaming rate for a local/remote model is well under this bound;
+  // anything above means the counters desynced — hide it instead of lying.
+  const rate = secs > 0.3 ? Math.round(tout / secs) : 0
+  status.rate = rate > 0 && rate < 100_000 ? rate : 0
   renderHeader()
 }
 
@@ -944,6 +947,8 @@ export function setBusy(busy: boolean): void {
     status.busySince = Date.now()
     status.turnIn = status.totalIn
     status.turnOut = status.totalOut
+    // Don't let the previous turn's rate bleed into this turn's header.
+    status.rate = 0
   } else {
     status.busySince = 0
   }
