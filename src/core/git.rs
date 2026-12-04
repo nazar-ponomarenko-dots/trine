@@ -133,6 +133,26 @@ impl GitCheckpoints {
         self.rollback_to(workspace, &hash)
     }
 
+    /// Recent trine checkpoint commits: (short hash, subject), newest first.
+    pub fn list(&self, workspace: &Path, limit: usize) -> Vec<(String, String)> {
+        git(
+            workspace,
+            &[
+                "log",
+                &format!("-n {limit}"),
+                "--format=%h%x1f%s",
+                "--grep=^trine:",
+            ],
+        )
+        .map(|out| {
+            out.lines()
+                .filter_map(|line| line.split_once('\x1f'))
+                .map(|(hash, subject)| (hash.to_string(), subject.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     pub fn rollback_all(&mut self, workspace: &Path) -> Option<String> {
         let hash = self.stack.first()?.clone();
         self.stack.clear();
@@ -199,11 +219,18 @@ mod tests {
             .expect("commit");
         assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v2");
 
+        let log = ck.list(&ws, 10);
+        assert!(
+            log.iter().any(|(_, subject)| subject.contains("turn done")),
+            "checkpoints listed: {log:?}"
+        );
+
         let rolled = ck.rollback_last(&ws).expect("rollback");
         assert_eq!(rolled, before, "rollback returns to the pre-turn snapshot");
         assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
         assert!(!ws.join("extra.txt").exists(), "turn leftovers cleaned");
         assert_eq!(head, before, "pre-turn snapshot is the initial HEAD");
+
         let _ = std::fs::remove_dir_all(&ws);
     }
 

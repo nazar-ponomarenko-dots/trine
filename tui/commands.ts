@@ -115,6 +115,12 @@ export const COMMANDS: CommandSpec[] = [
     run: () => send({ type: "prompt", text: "/undo" }),
   },
   {
+    name: "/checkpoints",
+    args: "",
+    desc: "list recent git checkpoints (targets for /undo)",
+    run: () => send({ type: "prompt", text: "/checkpoints" }),
+  },
+  {
     name: "/handoff",
     args: "",
     desc: "close the epoch: keep the state ledger, drop ephemeral noise",

@@ -1324,6 +1324,17 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                 sink.notice("error", "git unavailable — /undo disabled");
                             }
                         }
+                        ("checkpoints", _) => {
+                            let items = checkpoints.list(&options.workspace, 10);
+                            if items.is_empty() {
+                                sink.notice("error", "no checkpoints yet — they are created per turn");
+                            } else {
+                                sink.notice("info", &format!("recent checkpoints ({}/max 20):", items.len()));
+                                for (hash, subject) in &items {
+                                    sink.notice("info", &format!("  {hash}  {subject}"));
+                                }
+                            }
+                        }
                         ("plan", _) => {
                             plan = !plan;
                             sink.send(json!({"type": "plan_changed", "on": plan}));
