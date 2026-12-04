@@ -1604,6 +1604,7 @@ async fn run_one_turn(
         DriveMode::Hybrid => {
             let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
                 .with_max_steps(options.max_steps.max(1));
+            config.model_profiles = Config::load().model_profiles;
             if let Some(percent) = knobs.epoch_percent {
                 config = config.with_epoch_percent(percent);
             }

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::core::context::estimate_tokens;
+use crate::core::context::{BUDGET_DEGRADE_PERCENT, estimate_tokens};
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{StateLedger, VerifyStatus};
 use crate::core::transcript::JsonlTranscript;
@@ -22,6 +23,11 @@ pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
 pub const DEFAULT_MAX_STEPS: usize = 25;
 const EPOCH_DIFF_LINES: usize = 40;
 pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
+/// Floor for a degraded epoch threshold so tiny windows still fit the
+/// ledger + one tool exchange.
+const MIN_EPOCH_TOKENS: usize = 2_000;
+/// Clean steps on a degraded threshold before one ladder step is won back.
+const EPOCH_RECOVER_AFTER_STEPS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridConfig {
@@ -36,6 +42,7 @@ pub struct HybridConfig {
     pub num_ctx: Option<u32>,
     pub preserve_recent_reads_tokens: usize,
     pub start_new_epoch: bool,
+    pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
 }
 
 impl HybridConfig {
@@ -52,6 +59,17 @@ impl HybridConfig {
             num_ctx: None,
             preserve_recent_reads_tokens: DEFAULT_PRESERVE_READS_TOKENS,
             start_new_epoch: false,
+            model_profiles: HashMap::new(),
+        }
+    }
+
+    /// Effective context window: the model profile wins unless the user
+    /// pinned `max_context_tokens` explicitly (then the smaller of the two).
+    fn effective_window(&self, profile: &crate::core::model_profiles::ModelProfile) -> usize {
+        if self.max_context_tokens == HybridConfig::new("", "").max_context_tokens {
+            profile.context_window
+        } else {
+            self.max_context_tokens.min(profile.context_window)
         }
     }
 
@@ -166,6 +184,22 @@ pub async fn run_hybrid_loop(
         .clone()
         .unwrap_or_else(|| default_hybrid_header(&config.workspace_root));
     let tools = registry.definitions();
+    let profile = crate::core::model_profiles::resolve_model_profile(
+        &config.model,
+        Some(provider.capabilities().max_context_tokens),
+        provider.is_local(),
+        &config.model_profiles,
+    );
+    let window = config.effective_window(&profile);
+    // Degradation ladder: a context overflow shrinks the epoch threshold
+    // (and forces a compaction) instead of blindly retrying the same tape.
+    let mut overflow_level = 0usize;
+    let mut ok_steps_at_level = 0usize;
+    let epoch_threshold = |level: usize| -> usize {
+        let base = window.saturating_mul(config.epoch_percent as usize) / 100;
+        let degraded = base.saturating_mul(BUDGET_DEGRADE_PERCENT[level] as usize) / 100;
+        degraded.max(MIN_EPOCH_TOKENS)
+    };
     let ledger = shared_ledger.get_or_insert_with(|| StateLedger::new(session_id, prompt));
     let ledger_was_known = ledger_has_state(ledger);
     let mut epoch = if config.start_new_epoch && !history.is_empty() {
@@ -175,6 +209,7 @@ pub async fn run_hybrid_loop(
             ledger,
             sink,
             config,
+            window,
             "Handoff: starting a fresh epoch from the state ledger",
         );
         handoff
@@ -210,16 +245,19 @@ pub async fn run_hybrid_loop(
                 ledger,
                 sink,
                 config,
+                    window,
                 "Provider switched: starting a clean epoch from the ledger (no foreign thinking signatures)",
             );
             own_history = false;
             fresh_epoch = true;
-        } else if !fresh_epoch && needs_compaction(&epoch, &header, &tools, config) {
+        } else if !fresh_epoch && needs_compaction(&epoch, &header, &tools, epoch_threshold(overflow_level))
+        {
             compact_epoch(
                 &mut epoch,
                 ledger,
                 sink,
                 config,
+                    window,
                 "Epoch threshold reached: starting a new epoch from the ledger",
             );
             own_history = false;
@@ -232,18 +270,64 @@ pub async fn run_hybrid_loop(
             messages: epoch.messages.clone(),
             tools: tools.clone(),
             temperature: config.temperature,
-            max_tokens: None,
-            num_ctx: config.num_ctx,
+            // Cap the per-step output at half the window so a large profile
+            // max-output cannot exceed a small pinned window.
+            max_tokens: Some((profile.max_output_tokens.min(window / 2)).min(u32::MAX as usize)
+                as u32),
+            num_ctx: config.num_ctx.or_else(|| {
+                provider
+                    .is_local()
+                    .then(|| profile.context_window.min(u32::MAX as usize) as u32)
+            }),
             allow_failover_replay: !own_history,
         };
 
         let reply = match stream_step(provider, sink, request).await {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                if overflow_level > 0 {
+                    ok_steps_at_level += 1;
+                    if ok_steps_at_level >= EPOCH_RECOVER_AFTER_STEPS
+                        && overflow_level + 1 < BUDGET_DEGRADE_PERCENT.len()
+                    {
+                        overflow_level -= 1;
+                        ok_steps_at_level = 0;
+                        sink.emit(AgentEvent::StepError {
+                            message: format!(
+                                "no overflow for {EPOCH_RECOVER_AFTER_STEPS} steps; restoring the epoch threshold"
+                            ),
+                        });
+                    }
+                } else {
+                    ok_steps_at_level = 0;
+                }
+                reply
+            }
             Err(error) => {
                 sink.emit(AgentEvent::StepError {
                     message: error.to_string(),
                 });
                 let _ = transcript.log("error", &error.to_string(), None);
+                if is_context_overflow(&error) {
+                    // Shrink the epoch budget and compact now; retrying the
+                    // same oversized tape would only burn steps.
+                    if overflow_level + 1 < BUDGET_DEGRADE_PERCENT.len() {
+                        overflow_level += 1;
+                    }
+                    ok_steps_at_level = 0;
+                    compact_epoch(
+                        &mut epoch,
+                        ledger,
+                        sink,
+                        config,
+                    window,
+                        &format!(
+                            "Context overflow: epoch threshold shrunk to level {overflow_level}; dropping the old dialogue"
+                        ),
+                    );
+                    own_history = false;
+                    fresh_epoch = true;
+                    continue;
+                }
                 last_error = Some(error);
                 continue;
             }
@@ -332,6 +416,7 @@ pub async fn run_hybrid_loop(
                     ledger,
                     sink,
                     config,
+                    window,
                     &format!(
                         "Repair after verify failure. The harness ran `{command}` (exit {exit_code}). Error tail:\n{tail}"
                     ),
@@ -416,11 +501,18 @@ fn needs_compaction(
     epoch: &Epoch,
     header: &str,
     tools: &[crate::core::types::ToolDefinition],
-    config: &HybridConfig,
+    threshold_tokens: usize,
 ) -> bool {
     let used =
         estimate_tokens(header) + estimate_tools_tokens(tools) + epoch_tokens(&epoch.messages);
-    used >= config.epoch_budget()
+    used >= threshold_tokens
+}
+
+/// Overflow by error kind first (413/400 + provider text), text matching as
+/// a fallback for proxies that hide the status code.
+fn is_context_overflow(error: &ProviderError) -> bool {
+    matches!(error.kind, ProviderErrorKind::ContextOverflow)
+        || crate::core::types::is_context_overflow_text(&error.message)
 }
 
 fn estimate_tools_tokens(tools: &[crate::core::types::ToolDefinition]) -> usize {
@@ -438,6 +530,7 @@ fn compact_epoch(
     ledger: &mut StateLedger,
     sink: &dyn EventSink,
     config: &HybridConfig,
+    window: usize,
     reason: &str,
 ) {
     let summary = render_epoch_summary(epoch);
@@ -454,9 +547,10 @@ fn compact_epoch(
     });
     sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
 
+    let epoch_base = window.saturating_mul(config.epoch_percent as usize) / 100;
     let preserve_budget = config
         .preserve_recent_reads_tokens
-        .min((config.epoch_budget() / 4).max(1));
+        .min((epoch_base / 4).max(1));
     let preserved = recent_read_slices(&epoch.messages, preserve_budget);
 
     let mut text = String::new();
@@ -1011,6 +1105,21 @@ mod tests {
     }
 
     #[test]
+    fn effective_window_prefers_profile_until_user_pins_one() {
+        let config = HybridConfig::new("gemini-2.5-pro", "/tmp");
+        let profile = crate::core::model_profiles::builtin_profile("gemini-2.5-pro", false).unwrap();
+        // Default 128k is just a placeholder — the 1M profile window wins.
+        assert_eq!(config.effective_window(&profile), 1_000_000);
+
+        let pinned = config.with_max_context_tokens(64_000);
+        assert_eq!(pinned.effective_window(&profile), 64_000);
+
+        let local = HybridConfig::new("qwen2.5-coder:7b", "/tmp");
+        let small = crate::core::model_profiles::builtin_profile("qwen2.5-coder:7b", true).unwrap();
+        assert_eq!(local.effective_window(&small), small.context_window);
+    }
+
+    #[test]
     fn epoch_fill_includes_system_prompt_and_tool_schemas() {
         let dir = tempfile::tempdir().unwrap();
         let config = HybridConfig::new("m", dir.path())
@@ -1018,7 +1127,7 @@ mod tests {
             .with_max_context_tokens(2_000);
         let header = default_hybrid_header(dir.path());
         let epoch = Epoch::new(1, user("fix the typo"));
-        assert!(!needs_compaction(&epoch, &header, &[], &config));
+        assert!(!needs_compaction(&epoch, &header, &[], config.epoch_budget()));
 
         let tools = vec![crate::core::types::ToolDefinition {
             name: "edit".to_string(),
@@ -1035,10 +1144,10 @@ mod tests {
         let mut heavy = tools[0].clone();
         heavy.description = "x".repeat(8_000);
         assert!(
-            needs_compaction(&epoch, &header, &[heavy], &config),
+            needs_compaction(&epoch, &header, &[heavy], config.epoch_budget()),
             "tool schemas go on the wire and must count toward epoch fill"
         );
-        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
     }
 
     #[test]
@@ -1071,18 +1180,18 @@ mod tests {
         let header = default_hybrid_header(dir.path());
         let tools = Vec::new();
         let mut epoch = Epoch::new(1, user("fix the typo"));
-        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
 
         epoch.push(assistant_with_thinking("reading", "sig-heavy"));
         epoch.push(tool_message(&"1#AB:heavy observation line\n".repeat(200)));
         assert!(
-            needs_compaction(&epoch, &header, &tools, &config),
+            needs_compaction(&epoch, &header, &tools, config.epoch_budget()),
             "heavy epoch must cross the 20% threshold"
         );
 
         let mut ledger = StateLedger::new("task-1", "fix the typo");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
 
         assert_eq!(epoch.number, 2);
         assert_eq!(
@@ -1130,7 +1239,7 @@ mod tests {
             "compaction must emit EpochCompacted, got {names:?}"
         );
 
-        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
     }
 
     #[cfg(feature = "memory")]
@@ -1142,7 +1251,7 @@ mod tests {
         epoch.push(assistant_with_thinking("read parse_response", "sig"));
         let mut ledger = StateLedger::new("run-epoch", "goal");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
 
         let store = MemoryStore::open(dir.path()).unwrap();
         let hits = store.search_notes("parse_response", 5);
@@ -1174,7 +1283,7 @@ mod tests {
         let mut ledger = StateLedger::new("t", "fix the typo");
         let sink = MemorySink::default();
 
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
 
         assert_eq!(epoch.messages.len(), 1);
         let text = match &epoch.messages[0].content[0] {
@@ -1203,7 +1312,7 @@ mod tests {
         let mut epoch2 = Epoch::new(1, user("goal"));
         epoch2.push(tool_message(&format!("1#AA:{}\n", "x".repeat(4_000))));
         let mut ledger2 = StateLedger::new("t", "goal");
-        compact_epoch(&mut epoch2, &mut ledger2, &sink, &small, "test");
+        compact_epoch(&mut epoch2, &mut ledger2, &sink, &small, small.max_context_tokens, "test");
         let text2 = match &epoch2.messages[0].content[0] {
             ContentBlock::Text { text } => text.clone(),
             _ => panic!("expected text"),
@@ -1227,7 +1336,7 @@ mod tests {
         let mut ledger = StateLedger::new("t", "fix the timeout");
         ledger.record_confirmed_fact("src/a.rs:42 has the timeout");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "Handoff");
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "Handoff");
         assert_eq!(epoch.number, 2);
         let text = match &epoch.messages[0].content[0] {
             ContentBlock::Text { text } => text.clone(),
@@ -1266,6 +1375,7 @@ mod tests {
             &mut ledger,
             &sink,
             &config,
+            config.max_context_tokens,
             "Provider switched: starting a clean epoch",
         );
         assert_eq!(epoch.messages.len(), 1);

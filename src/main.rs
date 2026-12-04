@@ -768,6 +768,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 .with_max_context_tokens(hybrid.max_context_tokens);
             config.max_steps = args.max_steps.max(1);
             config.verify_cmd = args.verify_cmd.clone();
+            config.model_profiles = cfg.model_profiles.clone();
             config.system_prompt =
                 legacy_prompt.map(|base| format!("{base}{}", trine::modes::hybrid::HYBRID_SUFFIX));
             run_hybrid_loop(
