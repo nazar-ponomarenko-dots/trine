@@ -50,6 +50,8 @@ pub enum ContextSlice {
         start_line: usize,
         end_line: usize,
         hashlined_body: String,
+        #[serde(default)]
+        pinned: bool,
     },
     AstOutline {
         path: String,
@@ -91,6 +93,7 @@ impl ContextSlice {
                 start_line,
                 end_line,
                 hashlined_body,
+                ..
             } => {
                 let range = if *start_line == 0 {
                     String::new()
@@ -180,6 +183,193 @@ impl ContextSlice {
         }
         cloned
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContextTier {
+    Pinned,
+    Diagnostics,
+    Recent,
+    Retrieval,
+    Notes,
+}
+
+impl ContextTier {
+    pub const ALL: [ContextTier; 5] = [
+        ContextTier::Pinned,
+        ContextTier::Diagnostics,
+        ContextTier::Recent,
+        ContextTier::Retrieval,
+        ContextTier::Notes,
+    ];
+
+    /// Incremental share of the available packet budget. Shares are summed
+    /// into cumulative caps by [`ContextAssembler`], so unused earlier budget
+    /// flows to later tiers.
+    pub fn share_percent(self) -> usize {
+        match self {
+            ContextTier::Pinned => 30,
+            ContextTier::Diagnostics => 25,
+            ContextTier::Recent => 20,
+            ContextTier::Retrieval => 15,
+            ContextTier::Notes => 10,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ContextTier::Pinned => "pinned",
+            ContextTier::Diagnostics => "diagnostics",
+            ContextTier::Recent => "recent",
+            ContextTier::Retrieval => "retrieval",
+            ContextTier::Notes => "notes",
+        }
+    }
+}
+
+impl ContextSlice {
+    pub fn tier(&self) -> ContextTier {
+        match self {
+            ContextSlice::FileLines { pinned: true, .. } => ContextTier::Pinned,
+            ContextSlice::CommandTail { exit_code, .. } if *exit_code != 0 => {
+                ContextTier::Diagnostics
+            }
+            ContextSlice::FileLines { .. }
+            | ContextSlice::GitDiff { .. }
+            | ContextSlice::CommandTail { .. } => ContextTier::Recent,
+            ContextSlice::AstOutline { .. } => ContextTier::Retrieval,
+            ContextSlice::RagNote { source, .. } => {
+                if source.starts_with("recent user turns") {
+                    ContextTier::Notes
+                } else {
+                    ContextTier::Retrieval
+                }
+            }
+        }
+    }
+
+    pub fn with_pinned(mut self, pinned: bool) -> Self {
+        if let ContextSlice::FileLines {
+            pinned: current, ..
+        } = &mut self
+        {
+            *current = pinned;
+        }
+        self
+    }
+}
+
+/// Merge overlapping/adjacent line ranges of the same file and drop exact
+/// duplicate non-file slices. Keeps the packet compact before budgeting.
+pub fn dedupe_and_merge(slices: Vec<ContextSlice>) -> Vec<ContextSlice> {
+    use std::collections::{BTreeMap, HashSet};
+
+    let mut files: BTreeMap<String, Vec<ContextSlice>> = BTreeMap::new();
+    let mut others = Vec::new();
+    let mut seen = HashSet::new();
+
+    for slice in slices {
+        match slice {
+            ContextSlice::FileLines { ref path, .. } => {
+                files.entry(path.clone()).or_default().push(slice);
+            }
+            other => {
+                let key = other.render();
+                if seen.insert(key) {
+                    others.push(other);
+                }
+            }
+        }
+    }
+
+    let mut merged = Vec::new();
+    for (_, mut group) in files {
+        group.sort_by_key(|slice| match slice {
+            ContextSlice::FileLines { start_line, .. } => *start_line,
+            _ => 0,
+        });
+        let mut current: Option<ContextSlice> = None;
+        for slice in group {
+            match current.take() {
+                None => current = Some(slice),
+                Some(previous) => {
+                    if let Some(combined) = merge_file_lines(&previous, &slice) {
+                        current = Some(combined);
+                    } else {
+                        merged.push(previous);
+                        current = Some(slice);
+                    }
+                }
+            }
+        }
+        if let Some(slice) = current {
+            merged.push(slice);
+        }
+    }
+    merged.extend(others);
+    merged
+}
+
+fn merge_file_lines(a: &ContextSlice, b: &ContextSlice) -> Option<ContextSlice> {
+    let ContextSlice::FileLines {
+        path,
+        start_line: a_start,
+        end_line: a_end,
+        hashlined_body: a_body,
+        pinned: a_pinned,
+    } = a
+    else {
+        return None;
+    };
+    let ContextSlice::FileLines {
+        start_line: b_start,
+        end_line: b_end,
+        hashlined_body: b_body,
+        pinned: b_pinned,
+        ..
+    } = b
+    else {
+        return None;
+    };
+    if *a_start == 0 || *b_start == 0 {
+        return None;
+    }
+    let overlap_or_adjacent = *a_start <= b_end.saturating_add(1) && *b_start <= a_end.saturating_add(1);
+    if !overlap_or_adjacent {
+        return None;
+    }
+    let mut lines = parse_hashlines(a_body)?;
+    for (number, line) in parse_hashlines(b_body)? {
+        lines.insert(number, line);
+    }
+    let start_line = (*a_start).min(*b_start);
+    let end_line = (*a_end).max(*b_end);
+    let hashlined_body = lines.into_values().collect::<Vec<_>>().join("\n");
+    Some(ContextSlice::FileLines {
+        path: path.clone(),
+        start_line,
+        end_line,
+        hashlined_body,
+        pinned: *a_pinned || *b_pinned,
+    })
+}
+
+fn parse_hashlines(body: &str) -> Option<std::collections::BTreeMap<usize, String>> {
+    let mut lines = std::collections::BTreeMap::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("---") && !trimmed.contains('#') {
+            continue;
+        }
+        let (anchor, _) = trimmed.split_once(':')?;
+        let (number, _) = anchor.split_once('#')?;
+        let number: usize = number.trim().parse().ok()?;
+        lines.insert(number, trimmed.to_string());
+    }
+    if lines.is_empty() { None } else { Some(lines) }
 }
 
 pub fn estimate_tokens(text: &str) -> usize {
@@ -373,29 +563,51 @@ impl ContextAssembler {
         step_directive: &str,
         budget: usize,
     ) -> StepPacket {
-        let mut used = estimate_tokens(static_header)
+        let overhead = estimate_tokens(static_header)
             + estimate_tokens(&ledger.render_compact())
             + estimate_tokens(step_directive);
-
-        let mut ordered = slices;
-        ordered.sort_by_key(ContextSlice::priority_rank);
+        let available = budget.saturating_sub(overhead);
 
         let mut kept = Vec::new();
-        for slice in ordered {
-            let tokens = estimate_tokens(&slice.render());
-            if used + tokens <= budget {
-                used += tokens;
-                kept.push(slice);
-                continue;
+        if available >= MIN_SLICE_TOKENS {
+            let mut groups: std::collections::BTreeMap<ContextTier, Vec<ContextSlice>> =
+                std::collections::BTreeMap::new();
+            for slice in dedupe_and_merge(slices) {
+                groups.entry(slice.tier()).or_default().push(slice);
             }
-            let remaining = budget.saturating_sub(used);
-            if remaining < MIN_SLICE_TOKENS {
-                break;
+
+            let mut cumulative_percent = 0usize;
+            let mut used_by_tiers = 0usize;
+            for tier in ContextTier::ALL {
+                cumulative_percent += tier.share_percent();
+                let cumulative_cap = available.saturating_mul(cumulative_percent) / 100;
+                let tier_cap = cumulative_cap.saturating_sub(used_by_tiers);
+                let mut remaining = tier_cap;
+                let mut list = groups.remove(&tier).unwrap_or_default();
+                match tier {
+                    ContextTier::Diagnostics => list.reverse(),
+                    ContextTier::Retrieval => list.sort_by(|a, b| {
+                        relevance(b)
+                            .total_cmp(&relevance(a))
+                            .then_with(|| a.priority_rank().cmp(&b.priority_rank()))
+                    }),
+                    _ => {}
+                }
+                for slice in list {
+                    let tokens = estimate_tokens(&slice.render());
+                    if tokens == 0 {
+                        continue;
+                    }
+                    if tokens <= remaining {
+                        remaining -= tokens;
+                        kept.push(slice);
+                    } else if remaining >= MIN_SLICE_TOKENS {
+                        kept.push(slice.with_body_truncated(remaining * 4));
+                        remaining = 0;
+                    }
+                }
+                used_by_tiers += tier_cap.saturating_sub(remaining);
             }
-            let max_chars = remaining * 4;
-            let truncated = slice.with_body_truncated(max_chars);
-            kept.push(truncated);
-            break;
         }
 
         StepPacket {
@@ -474,6 +686,7 @@ mod tests {
             start_line: 1,
             end_line: 1,
             hashlined_body: body.to_string(),
+            pinned: false,
         }
     }
 
@@ -614,6 +827,82 @@ mod tests {
         assert_eq!(capped, 64_000);
         let local = packet_budget_from_window(8_192, 1_500, 2_000, None);
         assert_eq!(local, 4_692);
+    }
+
+    #[test]
+    fn dedupe_merges_overlapping_file_ranges_and_drops_duplicate_notes() {
+        let a = ContextSlice::FileLines {
+            path: "a.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            hashlined_body: "1#AA:a\n2#BB:b\n3#CC:c".to_string(),
+            pinned: false,
+        };
+        let b = ContextSlice::FileLines {
+            path: "a.rs".to_string(),
+            start_line: 3,
+            end_line: 4,
+            hashlined_body: "3#CC:c\n4#DD:d".to_string(),
+            pinned: true,
+        };
+        let note = ContextSlice::RagNote {
+            source: "n".to_string(),
+            relevance: 0.5,
+            text: "same".to_string(),
+        };
+        let merged = dedupe_and_merge(vec![a, b, note.clone(), note]);
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        let file = merged
+            .iter()
+            .find(|slice| matches!(slice, ContextSlice::FileLines { .. }))
+            .unwrap();
+        match file {
+            ContextSlice::FileLines {
+                start_line,
+                end_line,
+                hashlined_body,
+                pinned,
+                ..
+            } => {
+                assert_eq!((*start_line, *end_line), (1, 4));
+                assert!(hashlined_body.contains("1#AA:a"));
+                assert!(hashlined_body.contains("4#DD:d"));
+                assert!(*pinned, "pinned flag must survive a merge");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn tiered_packing_keeps_later_tiers_alive_after_a_huge_slice() {
+        let ledger = StateLedger::new("t", "g");
+        let huge = ContextSlice::FileLines {
+            path: "huge.rs".to_string(),
+            start_line: 1,
+            end_line: 1,
+            hashlined_body: "1#AA:".to_string() + &"x".repeat(40_000),
+            pinned: false,
+        };
+        let note = ContextSlice::RagNote {
+            source: "recent user turns".to_string(),
+            relevance: 0.6,
+            text: "keep this instruction".to_string(),
+        };
+        let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble_with_tokens(
+            "H",
+            &ledger,
+            vec![huge, note],
+            "go",
+            2_000,
+        );
+        assert!(
+            packet
+                .slices
+                .iter()
+                .any(|slice| matches!(slice, ContextSlice::RagNote { .. })),
+            "notes must still be packed after a huge recent slice: {:?}",
+            packet.slices
+        );
     }
 
     #[test]

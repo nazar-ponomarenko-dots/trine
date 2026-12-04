@@ -35,6 +35,9 @@ const PREFETCH_LIMIT: usize = 4;
 const PREFETCH_MAX_STEP: usize = 2;
 const MAX_RECENT_READS: usize = 3;
 const RECENT_READS_TOKEN_CAP: usize = 1_400;
+const MAX_WORKING_FILES: usize = 6;
+const REREAD_CONTEXT_LINES: usize = 30;
+const REREAD_MAX_LINES: usize = 400;
 const GIT_DIFF_LINES: usize = 40;
 const ORACLE_ESCALATE_AFTER: usize = 2;
 const ORACLE_NOTE_CHARS: usize = 1_200;
@@ -128,6 +131,7 @@ fn is_small_model(model: &str) -> bool {
 pub struct StatelessMemory {
     pub ledger: Option<StateLedger>,
     pub recent_reads: Vec<ContextSlice>,
+    pub working_set: Vec<ContextSlice>,
     pub recent_prompts: Vec<String>,
 }
 
@@ -135,6 +139,7 @@ impl StatelessMemory {
     pub fn clear(&mut self) {
         self.ledger = None;
         self.recent_reads.clear();
+        self.working_set.clear();
         self.recent_prompts.clear();
     }
 }
@@ -270,11 +275,13 @@ pub async fn run_stateless_loop_with_memory(
             (
                 guard.ledger.clone(),
                 guard.recent_reads.clone(),
+                guard.working_set.clone(),
                 guard.recent_prompts.clone(),
             )
         })
     });
-    let (carried_ledger, carried_reads, mut recent_prompts) = carried.unwrap_or_default();
+    let (carried_ledger, carried_reads, carried_working, mut recent_prompts) =
+        carried.unwrap_or_default();
     let mut ledger =
         carried_ledger.unwrap_or_else(|| StateLedger::new(session_id, prompt.to_string()));
     if ledger.goal.trim().is_empty() {
@@ -286,6 +293,7 @@ pub async fn run_stateless_loop_with_memory(
     }
     let mut memory = StepMemory {
         recent_reads: carried_reads,
+        working_set: carried_working,
         ..StepMemory::default()
     };
     if config.structured {
@@ -587,7 +595,14 @@ pub async fn run_stateless_loop_with_memory(
                             mutated = true;
                             mutated_this_turn = true;
                         }
-                        update_state(&mut ledger, &mut memory, step_id, &call, &outcome);
+                        update_state(
+                            &mut ledger,
+                            &mut memory,
+                            &config.workspace_root,
+                            step_id,
+                            &call,
+                            &outcome,
+                        );
                     }
                     if config.structured && mutated {
                         advance_plan(&mut ledger);
@@ -612,6 +627,7 @@ pub async fn run_stateless_loop_with_memory(
     {
         guard.ledger = Some(ledger.clone());
         guard.recent_reads = memory.recent_reads.clone();
+        guard.working_set = memory.working_set.clone();
         guard.recent_prompts = recent_prompts;
     }
     outcome
@@ -621,19 +637,21 @@ pub async fn run_stateless_loop_with_memory(
 struct StepMemory {
     ephemeral: Vec<ContextSlice>,
     recent_reads: Vec<ContextSlice>,
+    working_set: Vec<ContextSlice>,
     prefetch: Vec<ContextSlice>,
 }
 
 impl StepMemory {
     fn slices_for(&self, step: usize) -> Vec<ContextSlice> {
         let mut slices = self.ephemeral.clone();
-        if step <= PREFETCH_MAX_STEP && self.recent_reads.is_empty() {
+        if step <= PREFETCH_MAX_STEP && self.recent_reads.is_empty() && self.working_set.is_empty() {
             for slice in &self.prefetch {
                 if !slices.contains(slice) {
                     slices.push(slice.clone());
                 }
             }
         }
+        slices.extend(self.working_set.iter().cloned());
         slices.extend(self.recent_reads.iter().cloned());
         slices
     }
@@ -662,6 +680,7 @@ impl StepMemory {
             };
             !(existing_path == &path && ranges_overlap((*start_line, *end_line), range))
         });
+        self.pin_read(slice.clone());
         self.recent_reads.push(slice);
         while self.recent_reads.len() > MAX_RECENT_READS {
             self.recent_reads.remove(0);
@@ -678,11 +697,109 @@ impl StepMemory {
         }
     }
 
+    fn pin_read(&mut self, slice: ContextSlice) {
+        let ContextSlice::FileLines {
+            path,
+            start_line,
+            end_line,
+            ..
+        } = &slice
+        else {
+            return;
+        };
+        let path = path.clone();
+        let range = (*start_line, *end_line);
+        self.working_set.retain(|existing| {
+            let ContextSlice::FileLines {
+                path: existing_path,
+                start_line,
+                end_line,
+                ..
+            } = existing
+            else {
+                return false;
+            };
+            !(existing_path == &path && ranges_overlap((*start_line, *end_line), range))
+        });
+        self.working_set.push(slice.with_pinned(true));
+        while self.working_set.len() > MAX_WORKING_FILES {
+            self.working_set.remove(0);
+        }
+    }
+
+    fn range_for_path(&self, path: &str) -> Option<(usize, usize)> {
+        self.working_set
+            .iter()
+            .chain(self.recent_reads.iter())
+            .filter_map(|slice| match slice {
+                ContextSlice::FileLines {
+                    path: known,
+                    start_line,
+                    end_line,
+                    ..
+                } if known == path => Some((*start_line, *end_line)),
+                _ => None,
+            })
+            .reduce(|left, right| (left.0.min(right.0), left.1.max(right.1)))
+    }
+
+    fn refresh_path(&mut self, root: &Path, path: &str) {
+        let previous = self.range_for_path(path);
+        self.invalidate_path(path);
+        if let Some(fresh) = reread_file_slice(root, path, previous) {
+            self.remember_read(fresh);
+        }
+    }
+
     fn invalidate_path(&mut self, path: &str) {
         self.recent_reads.retain(
             |slice| !matches!(slice, ContextSlice::FileLines { path: known, .. } if known == path),
         );
+        self.working_set.retain(
+            |slice| !matches!(slice, ContextSlice::FileLines { path: known, .. } if known == path),
+        );
     }
+}
+
+fn reread_file_slice(root: &Path, path: &str, previous: Option<(usize, usize)>) -> Option<ContextSlice> {
+    let full = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        root.join(path)
+    };
+    let text = std::fs::read_to_string(&full).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let total = lines.len();
+    let (start, mut end) = match previous {
+        Some((start, end)) if start > 0 => (
+            start.saturating_sub(REREAD_CONTEXT_LINES).max(1),
+            end.saturating_add(REREAD_CONTEXT_LINES).min(total),
+        ),
+        _ => (1, total.min(REREAD_MAX_LINES)),
+    };
+    if end < start {
+        end = start;
+    }
+    if end - start + 1 > REREAD_MAX_LINES {
+        end = start + REREAD_MAX_LINES - 1;
+    }
+    let mut body = String::new();
+    for number in start..=end {
+        if let Some(line) = lines.get(number - 1) {
+            body.push_str(&crate::tools::hashline::format_line(number, line));
+            body.push('\n');
+        }
+    }
+    Some(ContextSlice::FileLines {
+        path: path.to_string(),
+        start_line: start,
+        end_line: end,
+        hashlined_body: body.trim_end().to_string(),
+        pinned: true,
+    })
 }
 
 fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
@@ -843,6 +960,7 @@ fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: 
 fn update_state(
     ledger: &mut StateLedger,
     memory: &mut StepMemory,
+    workspace_root: &Path,
     step: u32,
     call: &ToolCall,
     outcome: &ToolOutcome,
@@ -888,7 +1006,7 @@ fn update_state(
         }
         "write" | "edit" => {
             if let Some(path) = path {
-                memory.invalidate_path(path);
+                memory.refresh_path(workspace_root, path);
                 ledger.record_touched_file(path, format!("{} applied", call.name));
                 ledger.record_confirmed_fact(format!("{path}: {} applied", call.name));
                 if ledger.verification_status == VerifyStatus::Passed {
@@ -988,6 +1106,7 @@ fn file_lines_slice(path: &str, body: &str) -> ContextSlice {
         start_line,
         end_line,
         hashlined_body: body.trim_end().to_string(),
+        pinned: false,
     }
 }
 
@@ -1459,6 +1578,7 @@ mod tests {
                 start_line,
                 end_line,
                 hashlined_body,
+                ..
             } => {
                 assert_eq!(path, "big.rs");
                 assert_eq!((start_line, end_line), (1, 2));
@@ -1560,7 +1680,7 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, 1, &call, &outcome);
+        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 1, &call, &outcome);
         assert_eq!(ledger.verification_status, VerifyStatus::Passed);
         assert_eq!(ledger.verification_command.as_deref(), Some("cargo test"));
         let rendered = ledger.render_compact();
@@ -1595,6 +1715,7 @@ mod tests {
         update_state(
             &mut ledger,
             &mut memory,
+            std::path::Path::new("/nonexistent"),
             1,
             &read_call("c1", "file_a.rs"),
             &read_outcome("file_a.rs", "1#AA:left 5\n2#AB:right 1"),
@@ -1619,7 +1740,7 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, 1, &bash_call, &bash_outcome);
+        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 1, &bash_call, &bash_outcome);
         assert!(
             memory
                 .slices_for(2)
@@ -1632,6 +1753,7 @@ mod tests {
         update_state(
             &mut ledger,
             &mut memory,
+            std::path::Path::new("/nonexistent"),
             2,
             &read_call("c3", "file_b.rs"),
             &read_outcome("file_b.rs", "1#CD:noisy_b helper\n2#CE:return 7"),
@@ -1659,6 +1781,7 @@ mod tests {
         update_state(
             &mut ledger,
             &mut memory,
+            std::path::Path::new("/nonexistent"),
             1,
             &read_call("c1", "foo.rs"),
             &read_outcome("foo.rs", "1#AA:let x = 1;\n2#AB:let y = 2;"),
@@ -1679,7 +1802,7 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, 2, &edit, &edit_outcome);
+        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 2, &edit, &edit_outcome);
         assert!(
             memory.recent_reads.is_empty(),
             "stale LINE#HASH must never survive an edit: {:?}",
@@ -2028,7 +2151,7 @@ mod tests {
         let mut sizes = Vec::new();
         for step in 1..=10usize {
             memory.ephemeral.clear();
-            update_state(&mut ledger, &mut memory, step as u32, &call, &outcome);
+            update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), step as u32, &call, &outcome);
             let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble(
                 "HEADER",
                 &ledger,
@@ -2206,6 +2329,57 @@ mod tests {
             provider.requests.lock().unwrap().len(),
             1,
             "a question turn must not be nudged to run checks"
+        );
+    }
+
+    #[test]
+    fn edit_refreshes_working_set_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.rs");
+        std::fs::write(&path, "let x = 1;\nlet y = 2;\n").unwrap();
+        let mut ledger = StateLedger::new("t", "fix foo");
+        let mut memory = StepMemory::default();
+        update_state(
+            &mut ledger,
+            &mut memory,
+            dir.path(),
+            1,
+            &read_call("c1", "foo.rs"),
+            &read_outcome("foo.rs", "1#AA:let x = 1;\n2#AB:let y = 2;"),
+        );
+        assert!(!memory.working_set.is_empty());
+
+        std::fs::write(&path, "let x = 1;\nlet y = 42;\nlet z = 3;\n").unwrap();
+        let edit = ToolCall {
+            id: "c2".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "foo.rs", "ops": []}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let edit_outcome = ToolOutcome {
+            tool_call_id: "c2".to_string(),
+            name: "edit".to_string(),
+            content: serde_json::json!({"path": "foo.rs"}).to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_state(&mut ledger, &mut memory, dir.path(), 2, &edit, &edit_outcome);
+
+        let rendered = memory
+            .slices_for(2)
+            .iter()
+            .map(ContextSlice::render)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("let y = 42;"), "{rendered}");
+        assert!(rendered.contains("let z = 3;"), "{rendered}");
+        assert!(
+            memory
+                .working_set
+                .iter()
+                .all(|slice| matches!(slice, ContextSlice::FileLines { pinned: true, .. })),
+            "working set must stay pinned"
         );
     }
 
