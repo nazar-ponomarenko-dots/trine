@@ -120,6 +120,13 @@ Install system-wide (Arch-oriented helper script):
 ./scripts/install.sh
 ```
 
+Or build and install locally, so `trine` just works as a command (installs to
+`~/.local/bin`, updates PATH in your shell rc, re-runnable after pulling):
+
+```bash
+./trine.sh                 # PREFIX=/usr ./trine.sh for another location
+```
+
 ---
 
 ## Usage
