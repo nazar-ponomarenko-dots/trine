@@ -178,10 +178,10 @@ trine web --workspace /path/to/ws --rows 40 --cols 160
 ```
 
 - The URL must carry the token (`/?token=...`); requests without it get `401`. `/health` is open for probes.
-- One active browser client: a newly connected client replaces the previous session (last client wins).
-- The terminal renders in a monospace font stack (ui-monospace → JetBrains Mono → Fira Code → system monospace).
-- The terminal size is fixed (`--rows`/`--cols`, default 120x34); resizing is not supported yet.
-- xterm.js is loaded from a CDN, so the client browser needs internet access.
+- Sessions survive disconnects: locking a phone or losing Wi-Fi keeps the PTY running for up to 15 minutes; reconnecting replays recent output, and the browser auto-reconnects. A newly attached client takes over from the previous one (last client wins).
+- The terminal fits the client screen (phones included): the browser reports its size, the PTY is resized live, and the layout re-fits when the on-screen keyboard opens.
+- Monospace font stack (ui-monospace → JetBrains Mono → Fira Code → system monospace) with WebGL rendering when available.
+- xterm.js and its addons are loaded from a CDN, so the client browser needs internet access.
 - Security: anyone with the token can run agent commands on the host. `127.0.0.1` (default) is local-only; `--bind lan`/`public`/`0.0.0.0` expose the port to the network — keep the token secret and put a TLS reverse proxy in front for anything beyond the LAN.
 
 ---
