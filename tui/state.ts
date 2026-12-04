@@ -976,7 +976,7 @@ export function renderComposerStatus(): void {
   const mode = status.profile || status.mode || "basic"
   const plan = status.plan ? " · plan" : ""
   line.content = status.busy
-    ? t`${fg(C.yellow)(`✎ writing...${elapsed} · ${mode}${plan} (esc — stop & rollback)`)}${queue ? fg(C.muted)(queue) : ""}`
+    ? t`${fg(C.yellow)(`✎ writing...${elapsed} · ${mode}${plan} (esc — stop & discard turn changes)`)}${queue ? fg(C.muted)(queue) : ""}`
     : t`${fg(C.green)(`✓ ready`)}${fg(C.muted)(` · ${mode}${plan}`)}${fg(C.dim)(status.route ? ` — ${status.route}` : "")}`
 }
 
@@ -991,7 +991,8 @@ export function rolledBack(hash?: string): void {
   finalizeDeltas()
   status.busy = false
   if (hash) {
-    addLine(t`${fg(C.dim)(`↩ rolled back to ${hash}`)}`)
+    addLine(t`${fg(C.yellow)(`↩ stopped — rolled back to ${hash}`)}`)
+    addLine(t`${fg(C.dim)("  changes made during the cancelled turn were discarded (git checkpoint)")}`)
   }
   rebuildWindow()
   renderStatus()
