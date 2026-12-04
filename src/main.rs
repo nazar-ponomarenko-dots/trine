@@ -71,8 +71,36 @@ enum Commands {
     Run(Box<RunArgs>),
     Tui(Box<TuiArgs>),
     Drive(Box<TuiArgs>),
+    Web(Box<WebArgs>),
     Oracle(Box<OracleArgs>),
     Bench(Box<BenchArgs>),
+}
+
+#[derive(Debug, Args)]
+struct WebArgs {
+    /// Serve the TUI for this workspace.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Interface to bind. Use 0.0.0.0 (or a LAN IP) to accept remote machines.
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+
+    /// HTTP/WebSocket port.
+    #[arg(long, default_value_t = 8088)]
+    port: u16,
+
+    /// Shared-secret token required in the URL. Generated when omitted.
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Fixed terminal height handed to the browser session.
+    #[arg(long, default_value_t = 34)]
+    rows: u32,
+
+    /// Fixed terminal width handed to the browser session.
+    #[arg(long, default_value_t = 120)]
+    cols: u32,
 }
 
 #[derive(Debug, Args)]
@@ -326,6 +354,13 @@ async fn main() {
                 1
             }
         },
+        Commands::Web(args) => match run_web_command(*args).await {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("error: {message}");
+                1
+            }
+        },
         Commands::Oracle(args) => match oracle_reply(*args) {
             Ok(path) => {
                 println!("oracle reply saved: {}", path.display());
@@ -505,6 +540,52 @@ async fn run_tui_command(args: TuiArgs) -> Result<(), String> {
 async fn run_drive_command(args: TuiArgs) -> Result<(), String> {
     let (options, primary, fallbacks) = build_tui_engine(args)?;
     trine::drive::run_stdio(options, primary, fallbacks).await
+}
+
+/// `trine web` — serve the TUI 1:1 in a browser for remote machines.
+/// The bun server runs the actual terminal frontend in a PTY per client and
+/// streams it over WebSocket (xterm.js), so the web copy is literally the TUI.
+async fn run_web_command(args: WebArgs) -> Result<(), String> {
+    if !opentui_available() {
+        return Err(
+            "web UI needs bun: install bun (https://bun.sh) and run `bun install` in tui/".to_string(),
+        );
+    }
+    let app_dir = std::env::var("TRINE_TUI_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tui"));
+    let entry = app_dir.join("web-server.ts");
+    if !entry.is_file() {
+        return Err(format!("web server script not found: {}", entry.display()));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve trine binary: {e}"))?;
+    let workspace = args
+        .workspace
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if !workspace.is_dir() {
+        return Err(format!("workspace is not a directory: {}", workspace.display()));
+    }
+    let mut command = tokio::process::Command::new("bun");
+    command
+        .arg(&entry)
+        .env("TRINE_WEB_PORT", args.port.to_string())
+        .env("TRINE_WEB_BIND", &args.bind)
+        .env("TRINE_WEB_BIN", &exe)
+        .env("TRINE_WEB_WORKSPACE", &workspace)
+        .env("TRINE_WEB_ROWS", args.rows.to_string())
+        .env("TRINE_WEB_COLS", args.cols.to_string());
+    if let Some(token) = &args.token {
+        command.env("TRINE_WEB_TOKEN", token);
+    }
+    let status = command
+        .status()
+        .await
+        .map_err(|e| format!("cannot start bun web server ({e}); install bun (https://bun.sh)"))?;
+    if !status.success() {
+        return Err(format!("web server exited with {status}"));
+    }
+    Ok(())
 }
 
 fn oracle_reply(args: OracleArgs) -> Result<PathBuf, String> {
