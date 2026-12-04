@@ -1,0 +1,1277 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use serde_json::Value;
+
+use crate::core::context::estimate_tokens;
+use crate::core::events::{AgentEvent, EventSink};
+use crate::core::ledger::{StateLedger, VerifyStatus};
+use crate::core::transcript::JsonlTranscript;
+use crate::core::types::{
+    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+};
+use crate::memory::MemoryStore;
+use crate::modes::loop_basic::{prepare_arguments, preview, summarize};
+use crate::modes::outcome::RunOutcome;
+use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
+use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
+use crate::tools::exec::{self, ExecOptions};
+
+pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
+pub const DEFAULT_MAX_STEPS: usize = 25;
+const EPOCH_DIFF_LINES: usize = 40;
+pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HybridConfig {
+    pub model: String,
+    pub workspace_root: PathBuf,
+    pub epoch_percent: u8,
+    pub max_context_tokens: usize,
+    pub max_steps: usize,
+    pub system_prompt: Option<String>,
+    pub verify_cmd: Option<String>,
+    pub temperature: Option<f32>,
+    pub num_ctx: Option<u32>,
+    pub preserve_recent_reads_tokens: usize,
+    pub start_new_epoch: bool,
+}
+
+impl HybridConfig {
+    pub fn new(model: impl Into<String>, workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            model: model.into(),
+            workspace_root: workspace_root.into(),
+            epoch_percent: DEFAULT_EPOCH_PERCENT,
+            max_context_tokens: 128_000,
+            max_steps: DEFAULT_MAX_STEPS,
+            system_prompt: None,
+            verify_cmd: None,
+            temperature: None,
+            num_ctx: None,
+            preserve_recent_reads_tokens: DEFAULT_PRESERVE_READS_TOKENS,
+            start_new_epoch: false,
+        }
+    }
+
+    pub fn with_epoch_percent(mut self, percent: u8) -> Self {
+        self.epoch_percent = percent.clamp(1, 95);
+        self
+    }
+
+    pub fn with_max_context_tokens(mut self, tokens: usize) -> Self {
+        self.max_context_tokens = tokens.max(1);
+        self
+    }
+
+    pub fn with_max_steps(mut self, steps: usize) -> Self {
+        self.max_steps = steps.max(1);
+        self
+    }
+
+    pub fn with_verify_cmd(mut self, cmd: Option<String>) -> Self {
+        self.verify_cmd = cmd;
+        self
+    }
+
+    pub fn with_temperature(mut self, t: Option<f32>) -> Self {
+        self.temperature = t;
+        self
+    }
+
+    pub fn with_num_ctx(mut self, num_ctx: Option<u32>) -> Self {
+        self.num_ctx = num_ctx;
+        self
+    }
+
+    pub fn epoch_budget(&self) -> usize {
+        self.max_context_tokens
+            .saturating_mul(self.epoch_percent as usize)
+            / 100
+    }
+}
+
+pub const HYBRID_SUFFIX: &str = "\n\nHYBRID MODE: you keep a warm multi-turn dialogue inside an epoch. Earlier turns are exact \
+         and append-only; trust them. When the harness starts a new epoch you receive a compact STATE \
+         LEDGER summary instead of the old dialogue: continue from it, do not re-read files whose \
+         content is already summarized.";
+
+pub fn default_hybrid_header(workspace_root: &Path) -> String {
+    default_hybrid_header_with(workspace_root, false)
+}
+
+pub fn default_hybrid_header_with(workspace_root: &Path, hashline_legacy: bool) -> String {
+    let mut header =
+        crate::modes::loop_basic::default_system_prompt_with(workspace_root, hashline_legacy);
+    header.push_str(HYBRID_SUFFIX);
+    header.push_str(
+        "\n\nEnd every reply with <summary>one short sentence about what you did</summary>.",
+    );
+    header
+}
+
+struct StepReply {
+    message: Message,
+    text: String,
+    usage: Usage,
+}
+
+struct Epoch {
+    number: usize,
+    messages: Vec<Message>,
+}
+
+impl Epoch {
+    #[cfg(test)]
+    fn new(number: usize, first_user: Message) -> Self {
+        Self {
+            number,
+            messages: vec![first_user],
+        }
+    }
+
+    fn with_messages(number: usize, messages: Vec<Message>) -> Self {
+        Self { number, messages }
+    }
+
+    fn push(&mut self, message: Message) {
+        self.messages.push(message);
+    }
+}
+
+pub async fn run_hybrid_loop(
+    provider: &dyn LlmProvider,
+    registry: &ToolRegistry,
+    sink: &dyn EventSink,
+    transcript: &mut JsonlTranscript,
+    config: &HybridConfig,
+    prompt: &str,
+    shared_ledger: &mut Option<StateLedger>,
+) -> Result<RunOutcome, ProviderError> {
+    let session_id = format!("sess-hybrid-{}-{}", now_millis(), std::process::id());
+    sink.emit(AgentEvent::SessionStarted {
+        session_id: session_id.clone(),
+        mode: "hybrid".to_string(),
+        model: config.model.clone(),
+    });
+    let history = crate::core::transcript::replay_history(
+        transcript.path(),
+        crate::core::transcript::REPLAY_BUDGET_CHARS,
+    );
+    let _ = transcript.log("user", prompt, None);
+
+    let header = config
+        .system_prompt
+        .clone()
+        .unwrap_or_else(|| default_hybrid_header(&config.workspace_root));
+    let tools = registry.definitions();
+    let ledger = shared_ledger.get_or_insert_with(|| StateLedger::new(session_id, prompt));
+    let ledger_was_known = ledger_has_state(ledger);
+    let mut epoch = if config.start_new_epoch && !history.is_empty() {
+        let mut handoff = Epoch::with_messages(1, history);
+        compact_epoch(
+            &mut handoff,
+            ledger,
+            sink,
+            config,
+            "Handoff: starting a fresh epoch from the state ledger",
+        );
+        handoff
+    } else {
+        Epoch::with_messages(1, history)
+    };
+    let carry_ledger = !config.start_new_epoch && epoch.messages.is_empty() && ledger_was_known;
+    let mut prompt_text = prompt.to_string();
+    if carry_ledger {
+        prompt_text = format!("{}\n\n{}", ledger.render_compact(), prompt);
+    }
+    epoch.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: prompt_text }],
+        tool_calls: None,
+    });
+    let mut own_history = false;
+    let mut provider_route = provider.active_id();
+    let mut verify_repaired = false;
+    let mut last_error: Option<ProviderError> = None;
+    let mut fresh_epoch = true;
+
+    for step in 1..=config.max_steps.max(1) {
+        let step_id = step as u32;
+        registry.set_step(step_id);
+
+        let route = provider.active_id();
+        let route_changed = route != provider_route;
+        if route_changed {
+            provider_route = route;
+            compact_epoch(
+                &mut epoch,
+                ledger,
+                sink,
+                config,
+                "Provider switched: starting a clean epoch from the ledger (no foreign thinking signatures)",
+            );
+            own_history = false;
+            fresh_epoch = true;
+        } else if !fresh_epoch && needs_compaction(&epoch, &header, &tools, config) {
+            compact_epoch(
+                &mut epoch,
+                ledger,
+                sink,
+                config,
+                "Epoch threshold reached: starting a new epoch from the ledger",
+            );
+            own_history = false;
+            fresh_epoch = true;
+        }
+
+        let request = ProviderRequest {
+            model: config.model.clone(),
+            system_prompt: header.clone(),
+            messages: epoch.messages.clone(),
+            tools: tools.clone(),
+            temperature: config.temperature,
+            max_tokens: None,
+            num_ctx: config.num_ctx,
+            allow_failover_replay: !own_history,
+        };
+
+        let reply = match stream_step(provider, sink, request).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                sink.emit(AgentEvent::StepError {
+                    message: error.to_string(),
+                });
+                let _ = transcript.log("error", &error.to_string(), None);
+                last_error = Some(error);
+                continue;
+            }
+        };
+        last_error = None;
+
+        sink.emit(AgentEvent::StepCompleted);
+        if reply.usage != Usage::default() {
+            sink.emit(AgentEvent::UsageUpdated {
+                uncached_in: reply
+                    .usage
+                    .input_tokens
+                    .saturating_sub(reply.usage.cached_input_tokens),
+                cached_in: reply.usage.cached_input_tokens,
+                output: reply.usage.output_tokens,
+            });
+        }
+        let usage = (reply.usage != Usage::default()).then(|| reply.usage.clone());
+        let _ = transcript.log("assistant", &reply.text, usage);
+        if let Some(summary) = crate::modes::instructions::extract_summary(&reply.text) {
+            ledger.record_chronology(&summary);
+        }
+
+        let message = reply.message;
+        let calls = message.tool_calls.clone().unwrap_or_else(|| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        raw_arguments,
+                        thought_signature,
+                    } => Some(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                        raw_arguments: raw_arguments.clone(),
+                        thought_signature: thought_signature.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        });
+
+        if calls.is_empty() {
+            epoch.push(message.clone());
+
+            if let Some(command) = config.verify_cmd.as_deref() {
+                let (exit_code, tail) = run_verify(command, &config.workspace_root).await;
+                sink.emit(AgentEvent::ToolStarted {
+                    call_id: format!("verify-{step_id}"),
+                    name: "verify".to_string(),
+                    summary: command.to_string(),
+                });
+                sink.emit(AgentEvent::ToolFinished {
+                    call_id: format!("verify-{step_id}"),
+                    name: "verify".to_string(),
+                    is_error: exit_code != 0,
+                    preview: format!("`{command}` exited {exit_code}"),
+                });
+                if exit_code == 0 {
+                    ledger.set_verification(VerifyStatus::Passed, command);
+                    if !reply.text.trim().is_empty() {
+                        let _ = transcript.log("final", &reply.text, None);
+                    }
+                    sink.emit(AgentEvent::TurnFinished);
+                    return Ok(RunOutcome::Completed);
+                }
+                ledger.set_verification(VerifyStatus::Failed, command);
+                ledger.record_failed_attempt(
+                    step_id,
+                    format!("verify gate: `{command}` failed"),
+                    tail.clone(),
+                );
+                verify_repaired = true;
+                sink.emit(AgentEvent::StepError {
+                    message: format!(
+                        "verify gate `{command}` failed (exit {exit_code}); starting a repair epoch"
+                    ),
+                });
+                compact_epoch(
+                    &mut epoch,
+                    ledger,
+                    sink,
+                    config,
+                    &format!(
+                        "Repair after verify failure. The harness ran `{command}` (exit {exit_code}). Error tail:\n{tail}"
+                    ),
+                );
+                own_history = false;
+                fresh_epoch = true;
+                continue;
+            }
+
+            if !reply.text.trim().is_empty() {
+                let _ = transcript.log("final", &reply.text, None);
+            }
+            sink.emit(AgentEvent::TurnFinished);
+            return Ok(RunOutcome::Completed);
+        }
+
+        fresh_epoch = false;
+
+        epoch.push(message.clone());
+        own_history = true;
+        let mut results: Vec<ContentBlock> = Vec::with_capacity(calls.len());
+        for call in &calls {
+            let outcome = execute_tool(sink, transcript, registry, call).await;
+            update_ledger(ledger, step_id, call, &outcome);
+            results.push(outcome.to_block());
+        }
+        epoch.push(Message {
+            role: Role::Tool,
+            content: results,
+            tool_calls: None,
+        });
+        ledger.set_phase(format!("step_{}", step + 1));
+        sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+    }
+
+    sink.emit(AgentEvent::TurnFinished);
+    match last_error {
+        Some(error) => Err(error),
+        None => {
+            let reason = if verify_repaired {
+                "step budget exhausted while repairing the verify gate".to_string()
+            } else {
+                "step budget exhausted before the task was finished".to_string()
+            };
+            Ok(RunOutcome::Aborted { reason })
+        }
+    }
+}
+
+pub fn epoch_tokens(epoch_messages: &[Message]) -> usize {
+    epoch_messages
+        .iter()
+        .map(estimate_message_tokens)
+        .sum::<usize>()
+}
+
+fn estimate_message_tokens(message: &Message) -> usize {
+    let mut chars = 0usize;
+    for block in &message.content {
+        chars += match block {
+            ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => text.len(),
+            ContentBlock::ToolCall {
+                name, arguments, ..
+            } => name.len() + arguments.to_string().len(),
+            ContentBlock::ToolResult { content, .. } => content.len(),
+        };
+    }
+    let calls_in_content = message
+        .content
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
+        .count();
+    if calls_in_content == 0 {
+        for call in message.tool_calls.iter().flatten() {
+            chars += call.name.len() + call.arguments.to_string().len();
+        }
+    }
+    (chars / 4).max(1)
+}
+
+fn needs_compaction(
+    epoch: &Epoch,
+    header: &str,
+    tools: &[crate::core::types::ToolDefinition],
+    config: &HybridConfig,
+) -> bool {
+    let used =
+        estimate_tokens(header) + estimate_tools_tokens(tools) + epoch_tokens(&epoch.messages);
+    used >= config.epoch_budget()
+}
+
+fn estimate_tools_tokens(tools: &[crate::core::types::ToolDefinition]) -> usize {
+    tools
+        .iter()
+        .map(|tool| match serde_json::to_string(tool) {
+            Ok(raw) => estimate_tokens(&raw),
+            Err(_) => estimate_tokens(&tool.name) + estimate_tokens(&tool.description),
+        })
+        .sum()
+}
+
+fn compact_epoch(
+    epoch: &mut Epoch,
+    ledger: &mut StateLedger,
+    sink: &dyn EventSink,
+    config: &HybridConfig,
+    reason: &str,
+) {
+    let summary = render_epoch_summary(epoch);
+    ledger.record_confirmed_fact(summary.clone());
+    ledger.set_phase(format!("epoch_{}", epoch.number + 1));
+    if let Ok(mut store) = MemoryStore::open(&config.workspace_root) {
+        let run_id = ledger.task_id.clone();
+        let _ = store.save_note(&run_id, "epoch_summary", None, &summary);
+    }
+
+    sink.emit(AgentEvent::EpochCompacted {
+        epoch: epoch.number,
+        reason: reason.to_string(),
+    });
+    sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
+
+    let preserve_budget = config
+        .preserve_recent_reads_tokens
+        .min((config.epoch_budget() / 4).max(1));
+    let preserved = recent_read_slices(&epoch.messages, preserve_budget);
+
+    let mut text = String::new();
+    text.push_str(&ledger.render_compact());
+    if !preserved.is_empty() {
+        text.push_str("\n\n## FRESHLY READ (still valid — do not re-read)\n");
+        for body in &preserved {
+            text.push_str(body.trim_end());
+            text.push('\n');
+        }
+    }
+    if let Some(diff) = current_git_diff(&config.workspace_root, EPOCH_DIFF_LINES) {
+        text.push_str("\n\n## CURRENT DIFF\n");
+        text.push_str(diff.trim_end());
+    }
+    text.push_str(&format!(
+        "\n\n## EPOCH {} SUMMARY\n{}\n\nПродолжай задачу: this is a fresh epoch. The old \
+         dialogue was dropped on purpose; rely on the ledger and the diff above.",
+        epoch.number,
+        compact_messages(&epoch.messages)
+    ));
+
+    epoch.number += 1;
+    epoch.messages.clear();
+    epoch.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text }],
+        tool_calls: None,
+    });
+}
+
+fn render_epoch_summary(epoch: &Epoch) -> String {
+    let mut tools_used: Vec<String> = Vec::new();
+    let mut last_text = String::new();
+    let mut turns = 0usize;
+    for message in &epoch.messages {
+        if message.role == Role::Assistant {
+            turns += 1;
+            for block in &message.content {
+                match block {
+                    ContentBlock::Text { text } if !text.trim().is_empty() => {
+                        last_text = text.trim().to_string();
+                    }
+                    ContentBlock::ToolCall {
+                        name, arguments, ..
+                    } => {
+                        tools_used.push(summarize(name, arguments));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    tools_used.truncate(8);
+    let mut summary = format!("epoch summary: {turns} assistant turn(s)");
+    if !tools_used.is_empty() {
+        summary.push_str("; tools: ");
+        summary.push_str(&tools_used.join("; "));
+    }
+    if !last_text.is_empty() {
+        summary.push_str("; last note: ");
+        summary.push_str(&last_text.chars().take(200).collect::<String>());
+    }
+    summary
+}
+
+fn recent_read_slices(messages: &[Message], budget: usize) -> Vec<String> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut tokens = 0usize;
+    for message in messages.iter().rev() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in message.content.iter().rev() {
+            let ContentBlock::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            if name != "read" || *is_error || content.trim().is_empty() {
+                continue;
+            }
+            let mut body = content.clone();
+            let mut cost = estimate_tokens(&body);
+            if cost > budget {
+                let limit = budget.saturating_mul(4).max(200);
+                body = body.chars().take(limit).collect::<String>();
+                body.push_str("\n... [read truncated to fit the new epoch]");
+                cost = estimate_tokens(&body);
+            }
+            if !kept.is_empty() && tokens + cost > budget {
+                break;
+            }
+            tokens += cost;
+            kept.push(body);
+            if kept.len() >= 2 || tokens >= budget {
+                break;
+            }
+        }
+        if kept.len() >= 2 || tokens >= budget {
+            break;
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+fn ledger_has_state(ledger: &StateLedger) -> bool {
+    !ledger.confirmed_facts.is_empty()
+        || !ledger.touched_files.is_empty()
+        || !ledger.failed_attempts.is_empty()
+        || !ledger.plan.is_empty()
+        || ledger.verification_status != VerifyStatus::NotRun
+}
+
+fn compact_messages(messages: &[Message]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        match message.role {
+            Role::Assistant => {
+                let texts: Vec<&str> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let calls: Vec<String> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall {
+                            name, arguments, ..
+                        } => Some(summarize(name, arguments)),
+                        _ => None,
+                    })
+                    .collect();
+                if !texts.is_empty() {
+                    out.push_str("- assistant: ");
+                    out.push_str(&preview(&texts.join(" ")));
+                    out.push('\n');
+                }
+                for call in calls {
+                    out.push_str("- tool call: ");
+                    out.push_str(&call);
+                    out.push('\n');
+                }
+            }
+            Role::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        name,
+                        content,
+                        is_error,
+                        ..
+                    } = block
+                    {
+                        out.push_str(&format!(
+                            "- {name} result ({}): {}\n",
+                            if *is_error { "error" } else { "ok" },
+                            preview(content)
+                        ));
+                    }
+                }
+            }
+            Role::User => {
+                for block in &message.content {
+                    if let ContentBlock::Text { text } = block {
+                        out.push_str("- user: ");
+                        out.push_str(&preview(text));
+                        out.push('\n');
+                    }
+                }
+            }
+            Role::System => {}
+        }
+    }
+    out
+}
+
+async fn stream_step(
+    provider: &dyn LlmProvider,
+    sink: &dyn EventSink,
+    request: ProviderRequest,
+) -> Result<StepReply, ProviderError> {
+    let mut stream = provider.stream(request).await?;
+    let mut usage = Usage::default();
+    let mut text = String::new();
+    let mut terminal: Option<(StopReason, Message)> = None;
+
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::TextDelta(delta) => {
+                text.push_str(&delta);
+                sink.emit(AgentEvent::TextDelta(delta));
+            }
+            StreamEvent::ThinkingDelta(delta) => sink.emit(AgentEvent::ThinkingDelta(delta)),
+            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::Usage(step_usage) => usage = step_usage,
+            StreamEvent::Done {
+                stop_reason,
+                message,
+            } => {
+                terminal = Some((stop_reason, message));
+                break;
+            }
+            StreamEvent::Error(error) => return Err(error),
+        }
+    }
+
+    let Some((_stop_reason, message)) = terminal else {
+        return Err(ProviderError::new(
+            ProviderErrorKind::TransportBroken,
+            "hybrid provider stream ended without a terminal event",
+        ));
+    };
+    let final_text = if text.trim().is_empty() {
+        message_text(&message)
+    } else {
+        text
+    };
+    Ok(StepReply {
+        message,
+        text: final_text,
+        usage,
+    })
+}
+
+async fn execute_tool(
+    sink: &dyn EventSink,
+    transcript: &mut JsonlTranscript,
+    registry: &ToolRegistry,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let args = match prepare_arguments(call) {
+        Ok(args) => args,
+        Err(message) => {
+            let outcome = ToolOutcome {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: serde_json::json!({ "error": message }).to_string(),
+                is_error: true,
+                file_diff: None,
+            };
+            finish_tool(sink, transcript, &outcome);
+            return outcome;
+        }
+    };
+    sink.emit(AgentEvent::ToolStarted {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        summary: summarize(&call.name, &args),
+    });
+    if registry.approvals_enabled() && matches!(call.name.as_str(), "bash" | "write" | "edit") {
+        let allowed = crate::modes::request_tool_approval(sink, &call.name, &args).await;
+        if !allowed {
+            let denied = ToolOutcome {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: serde_json::json!({ "error": "denied by user" }).to_string(),
+                is_error: true,
+                file_diff: None,
+            };
+            finish_tool(sink, transcript, &denied);
+            return denied;
+        }
+    }
+    let outcome = registry.call(&call.id, &call.name, &args).await;
+    finish_tool(sink, transcript, &outcome);
+    outcome
+}
+
+fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: &ToolOutcome) {
+    let _ = transcript.log("tool_result", &outcome.content, None);
+    sink.emit(AgentEvent::ToolFinished {
+        call_id: outcome.tool_call_id.clone(),
+        name: outcome.name.clone(),
+        is_error: outcome.is_error,
+        preview: crate::modes::loop_basic::tool_preview(&outcome.name, &outcome.content),
+    });
+    crate::tools::dispatcher::emit_outcome_extras(sink, outcome);
+}
+
+fn update_ledger(ledger: &mut StateLedger, step: u32, call: &ToolCall, outcome: &ToolOutcome) {
+    if call.name == "todo"
+        && !outcome.is_error
+        && let Ok(value) = serde_json::from_str::<Value>(&outcome.content)
+        && let Some(items) = value.get("todos")
+        && let Ok(list) = serde_json::from_value::<Vec<crate::core::types::TodoItem>>(items.clone())
+    {
+        ledger.set_plan_from_todos(&list);
+    }
+    let path = call.arguments.get("path").and_then(Value::as_str);
+    if outcome.is_error {
+        ledger.record_failed_attempt(
+            step,
+            summarize(&call.name, &call.arguments),
+            preview(&outcome.content),
+        );
+        return;
+    }
+    match call.name.as_str() {
+        "read" => {
+            if let Some(path) = path {
+                ledger.record_confirmed_fact(format!("{path}: read"));
+            }
+        }
+        "write" | "edit" => {
+            if let Some(path) = path {
+                ledger.record_touched_file(path, format!("{} applied", call.name));
+                ledger.record_confirmed_fact(format!("{path}: {} applied", call.name));
+            }
+        }
+        "bash" => {
+            let value: Value = serde_json::from_str(&outcome.content).unwrap_or(Value::Null);
+            let exit_code = value.get("exit_code").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let command = value
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("bash")
+                .to_string();
+            if exit_code == 0 {
+                ledger.set_verification(VerifyStatus::Passed, &command);
+            } else {
+                ledger.set_verification(VerifyStatus::Failed, &command);
+                ledger.record_failed_attempt(
+                    step,
+                    format!("`{command}` failed"),
+                    preview(&outcome.content),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn current_git_diff(root: &Path, max_lines: usize) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--stat"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stat = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string();
+    let patch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "-U2"])
+        .output()
+        .ok()?;
+    if !patch.status.success() {
+        return None;
+    }
+    let patch = String::from_utf8_lossy(&patch.stdout);
+    if stat.is_empty() && patch.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if !stat.is_empty() {
+        out.push_str(&stat);
+        out.push('\n');
+    }
+    for line in patch.lines().take(max_lines) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if patch.lines().count() > max_lines {
+        out.push_str("… [diff truncated]\n");
+    }
+    Some(out)
+}
+
+async fn run_verify(command: &str, root: &Path) -> (i32, String) {
+    let options = ExecOptions {
+        artifact_dir: root.join(".trine/artifacts"),
+        ..ExecOptions::default()
+    };
+    let wrapped = format!("cd -- {} && {command}", shell_quote(root));
+    match exec::run(&wrapped, &options).await {
+        Ok(output) => {
+            let exit_code = output.exit_code.unwrap_or(-1);
+            let tail = if output.stderr.trim().is_empty() {
+                tail_chars(&output.stdout)
+            } else {
+                tail_chars(&format!("{}\n[stderr]\n{}", output.stdout, output.stderr))
+            };
+            (exit_code, tail)
+        }
+        Err(error) => (-1, tail_chars(&error.to_string())),
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn tail_chars(text: &str) -> String {
+    const LIMIT: usize = 2_000;
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= LIMIT {
+        return trimmed.to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(trimmed.chars().skip(count - LIMIT));
+    out
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemorySink {
+        names: Mutex<Vec<String>>,
+        switches: Mutex<Vec<(String, String)>>,
+    }
+
+    impl EventSink for MemorySink {
+        fn emit(&self, event: AgentEvent) {
+            match event {
+                AgentEvent::ProviderSwitched { from, to, .. } => {
+                    self.switches.lock().unwrap().push((from, to));
+                }
+                AgentEvent::StepError { .. } => {
+                    self.names.lock().unwrap().push("StepError".to_string());
+                }
+                AgentEvent::EpochCompacted { .. } => {
+                    self.names
+                        .lock()
+                        .unwrap()
+                        .push("EpochCompacted".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn assistant_with_thinking(text: &str, signature: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "reasoning".to_string(),
+                    signature: Some(signature.to_string()),
+                },
+                ContentBlock::Text {
+                    text: text.to_string(),
+                },
+            ],
+            tool_calls: None,
+        }
+    }
+
+    fn tool_message(body: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: "c1".to_string(),
+                name: "read".to_string(),
+                content: body.to_string(),
+                is_error: false,
+            }],
+            tool_calls: None,
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            tool_calls: None,
+        }
+    }
+
+    #[test]
+    fn ledger_plan_syncs_from_todo_outcome() {
+        let mut ledger = StateLedger::new("t", "goal");
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "todo".into(),
+            arguments: serde_json::json!({}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let outcome = ToolOutcome {
+            tool_call_id: "c1".into(),
+            name: "todo".into(),
+            content: serde_json::json!({
+                "summary": "2 todos: 0 completed, 1 in progress",
+                "todos": [
+                    {"content": "step alpha", "status": "in_progress"},
+                    {"content": "step beta", "status": "pending"}
+                ]
+            })
+            .to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_ledger(&mut ledger, 1, &call, &outcome);
+        assert_eq!(ledger.plan.len(), 2);
+        assert_eq!(
+            ledger.plan[0].status,
+            crate::core::ledger::PlanStatus::Active
+        );
+        assert!(ledger.render_compact().contains("[>] 1. step alpha"));
+    }
+
+    #[test]
+    fn epoch_budget_is_percent_of_window() {
+        let config = HybridConfig::new("m", "/tmp")
+            .with_epoch_percent(20)
+            .with_max_context_tokens(1_000);
+        assert_eq!(config.epoch_budget(), 200);
+        let clamped = HybridConfig::new("m", "/tmp").with_epoch_percent(200);
+        assert_eq!(clamped.epoch_percent, 95);
+    }
+
+    #[test]
+    fn epoch_fill_includes_system_prompt_and_tool_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path())
+            .with_epoch_percent(50)
+            .with_max_context_tokens(2_000);
+        let header = default_hybrid_header(dir.path());
+        let epoch = Epoch::new(1, user("fix the typo"));
+        assert!(!needs_compaction(&epoch, &header, &[], &config));
+
+        let tools = vec![crate::core::types::ToolDefinition {
+            name: "edit".to_string(),
+            description: "Apply hashline edits".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "ops": {"type": "array", "items": {"type": "object"}}
+                },
+                "required": ["path", "ops"]
+            }),
+        }];
+        let mut heavy = tools[0].clone();
+        heavy.description = "x".repeat(8_000);
+        assert!(
+            needs_compaction(&epoch, &header, &[heavy], &config),
+            "tool schemas go on the wire and must count toward epoch fill"
+        );
+        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+    }
+
+    #[test]
+    fn append_only_epoch_keeps_thinking_signature() {
+        let mut epoch = Epoch::new(1, user("fix it"));
+        epoch.push(assistant_with_thinking("read the file", "sig-1"));
+        epoch.push(tool_message("1#AB:helo"));
+        epoch.push(assistant_with_thinking("done", "sig-2"));
+        assert_eq!(epoch.messages.len(), 4);
+        assert_eq!(epoch.messages[0].role, Role::User);
+        let signatures: Vec<&str> = epoch
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => signature.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(signatures, vec!["sig-1", "sig-2"]);
+    }
+
+    #[test]
+    fn epoch_crossing_percent_drops_thinking_and_heavy_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path())
+            .with_epoch_percent(20)
+            .with_max_context_tokens(5_000);
+        assert_eq!(config.epoch_budget(), 1_000);
+        let header = default_hybrid_header(dir.path());
+        let tools = Vec::new();
+        let mut epoch = Epoch::new(1, user("fix the typo"));
+        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+
+        epoch.push(assistant_with_thinking("reading", "sig-heavy"));
+        epoch.push(tool_message(&"1#AB:heavy observation line\n".repeat(200)));
+        assert!(
+            needs_compaction(&epoch, &header, &tools, &config),
+            "heavy epoch must cross the 20% threshold"
+        );
+
+        let mut ledger = StateLedger::new("task-1", "fix the typo");
+        let sink = MemorySink::default();
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+
+        assert_eq!(epoch.number, 2);
+        assert_eq!(
+            epoch.messages.len(),
+            1,
+            "new epoch starts from one user message"
+        );
+        let start = &epoch.messages[0];
+        assert_eq!(start.role, Role::User);
+        let text = match &start.content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(text.contains("TASK: fix the typo"), "{text}");
+        assert!(text.contains("Продолжай задачу"), "{text}");
+        for message in &epoch.messages {
+            for block in &message.content {
+                assert!(
+                    !matches!(block, ContentBlock::Thinking { .. }),
+                    "old thinking blocks must be dropped"
+                );
+                assert!(
+                    !matches!(block, ContentBlock::ToolResult { .. }),
+                    "heavy tool observations must be dropped"
+                );
+            }
+        }
+        assert!(
+            text.len() < 8_000,
+            "fresh epoch must not carry the heavy observation ({} bytes)",
+            text.len()
+        );
+        assert!(ledger.current_phase.starts_with("epoch_"));
+        assert!(
+            ledger
+                .confirmed_facts
+                .iter()
+                .any(|fact| fact.starts_with("epoch summary")),
+            "{:?}",
+            ledger.confirmed_facts
+        );
+        let names = sink.names.lock().unwrap();
+        assert!(
+            names.iter().any(|name| name == "EpochCompacted"),
+            "compaction must emit EpochCompacted, got {names:?}"
+        );
+
+        assert!(!needs_compaction(&epoch, &header, &tools, &config));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn compaction_writes_epoch_summary_to_memory_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path());
+        let mut epoch = Epoch::new(1, user("goal"));
+        epoch.push(assistant_with_thinking("read parse_response", "sig"));
+        let mut ledger = StateLedger::new("run-epoch", "goal");
+        let sink = MemorySink::default();
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+
+        let store = MemoryStore::open(dir.path()).unwrap();
+        let hits = store.search_notes("parse_response", 5);
+        assert!(
+            hits.iter().any(|slice| matches!(
+                slice,
+                crate::core::context::ContextSlice::RagNote { source, .. }
+                    if source.contains("epoch_summary")
+            )),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn compaction_preserves_fresh_reads_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path());
+        let mut epoch = Epoch::new(1, user("fix the typo"));
+        epoch.push(assistant_with_thinking("reading", "sig"));
+        epoch.push(tool_message(
+            "--- src/old.rs (lines 1-1 of 1) ---\n1#ZZ:old observation",
+        ));
+        epoch.push(tool_message(
+            "--- src/a.rs (lines 1-2 of 2) ---\n1#AA:left value\n2#AB:right value",
+        ));
+        epoch.push(tool_message(
+            "--- src/b.rs (lines 1-1 of 1) ---\n1#CD:unrelated",
+        ));
+        let mut ledger = StateLedger::new("t", "fix the typo");
+        let sink = MemorySink::default();
+
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "test");
+
+        assert_eq!(epoch.messages.len(), 1);
+        let text = match &epoch.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        let fresh = text
+            .split("## FRESHLY READ")
+            .nth(1)
+            .and_then(|rest| rest.split("## EPOCH").next())
+            .unwrap_or("");
+        assert!(text.contains("FRESHLY READ"), "{text}");
+        assert!(
+            fresh.contains("1#AA:left value"),
+            "fresh read body must be carried into the new epoch: {text}"
+        );
+        assert!(!fresh.contains("old observation"), "{fresh}");
+        for message in &epoch.messages {
+            for block in &message.content {
+                assert!(!matches!(block, ContentBlock::Thinking { .. }));
+                assert!(!matches!(block, ContentBlock::ToolResult { .. }));
+            }
+        }
+        let mut small = HybridConfig::new("m", dir.path());
+        small.preserve_recent_reads_tokens = 1;
+        let mut epoch2 = Epoch::new(1, user("goal"));
+        epoch2.push(tool_message(&format!("1#AA:{}\n", "x".repeat(4_000))));
+        let mut ledger2 = StateLedger::new("t", "goal");
+        compact_epoch(&mut epoch2, &mut ledger2, &sink, &small, "test");
+        let text2 = match &epoch2.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(text2.len() < 9_000, "{}", text2.len());
+    }
+
+    #[test]
+    fn handoff_starts_from_ledger_without_replaying_dialogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HybridConfig::new("m", dir.path());
+        config.start_new_epoch = true;
+        let mut epoch = Epoch::with_messages(
+            1,
+            vec![
+                user("look at src/a.rs"),
+                assistant_with_thinking("it needs a timeout fix", "sig"),
+                user("now fix it"),
+            ],
+        );
+        let mut ledger = StateLedger::new("t", "fix the timeout");
+        ledger.record_confirmed_fact("src/a.rs:42 has the timeout");
+        let sink = MemorySink::default();
+        compact_epoch(&mut epoch, &mut ledger, &sink, &config, "Handoff");
+        assert_eq!(epoch.number, 2);
+        let text = match &epoch.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("TASK: fix the timeout"), "{text}");
+        assert!(text.contains("src/a.rs:42"), "{text}");
+        assert!(text.contains("epoch summary"), "{text}");
+    }
+
+    #[test]
+    fn summary_never_leaks_thinking_text() {
+        let mut epoch = Epoch::new(1, user("goal"));
+        let mut message = assistant_with_thinking("visible answer", "sig");
+        if let ContentBlock::Thinking { text, .. } = &mut message.content[0] {
+            *text = "SECRET-CHAIN-OF-THOUGHT".to_string();
+        }
+        epoch.push(message);
+        let summary = render_epoch_summary(&epoch);
+        let compacted = compact_messages(&epoch.messages);
+        assert!(!summary.contains("SECRET"));
+        assert!(!compacted.contains("SECRET"));
+        assert!(compacted.contains("visible answer"));
+    }
+
+    #[test]
+    fn provider_switch_reason_is_documented_in_epoch_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path());
+        let mut epoch = Epoch::new(1, user("goal"));
+        epoch.push(assistant_with_thinking("x", "foreign-sig"));
+        let mut ledger = StateLedger::new("t", "goal");
+        let sink = MemorySink::default();
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            "Provider switched: starting a clean epoch",
+        );
+        assert_eq!(epoch.messages.len(), 1);
+        assert!(matches!(
+            &epoch.messages[0].content[..],
+            [ContentBlock::Text { .. }]
+        ));
+    }
+}

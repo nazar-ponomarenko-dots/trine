@@ -1,0 +1,27 @@
+# Build output
+/target/
+
+# Runtime data, sessions, memory, cached state
+.trine/
+.freebuff/
+.zcode/
+
+# Environment / secrets
+.env
+.env.*
+
+# JS deps
+node_modules/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Generated benchmark artifacts
+**/.work/
+**/.smoke/
+*.log
+*.db
+
+# Misc
+.DS_Store

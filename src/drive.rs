@@ -1,0 +1,2644 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::core::config::{Config, ProviderConfig};
+use crate::core::events::{AgentEvent, EventSink};
+use crate::core::ledger::StateLedger;
+use crate::core::preferences::{PreferenceMode, Preferences};
+use crate::core::transcript::{JsonlTranscript, truncate_before_last_user};
+use crate::core::types::ProviderKind;
+use crate::modes::stateless::{
+    StatelessMemory, auto_stateless_policy, run_stateless_loop_with_memory,
+};
+use crate::providers::{FallbackPool, LlmProvider, build_provider_with_key};
+use crate::tools::dispatcher::ToolRegistry;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveMode {
+    Basic,
+    Stateless,
+    Hybrid,
+}
+
+impl DriveMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "basic" => Some(Self::Basic),
+            "stateless" => Some(Self::Stateless),
+            "hybrid" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Stateless => "stateless",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveOptions {
+    pub mode: DriveMode,
+    pub structured: bool,
+    pub schemaless: bool,
+    pub turbo: bool,
+    pub epoch_percent: Option<u8>,
+    pub hashline_legacy: bool,
+    pub provider: String,
+    pub model: String,
+    pub workspace: PathBuf,
+    pub max_steps: usize,
+    pub provider_config: ProviderConfig,
+}
+
+pub struct DriveSink {
+    tx: mpsc::UnboundedSender<serde_json::Value>,
+    allowed: Mutex<Vec<String>>,
+    approval_commands: Mutex<HashMap<String, String>>,
+    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    answer: Mutex<String>,
+    committed: AtomicBool,
+    usage: Mutex<(u64, u64, u64)>,
+    steps_total: AtomicU64,
+    epoch_steps: AtomicU64,
+}
+
+impl DriveSink {
+    pub fn channel() -> (Arc<Self>, mpsc::UnboundedReceiver<serde_json::Value>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                tx,
+                allowed: Mutex::new(Vec::new()),
+                approval_commands: Mutex::new(HashMap::new()),
+                approvals: Mutex::new(HashMap::new()),
+                answer: Mutex::new(String::new()),
+                committed: AtomicBool::new(false),
+                usage: Mutex::new((0, 0, 0)),
+                steps_total: AtomicU64::new(0),
+                epoch_steps: AtomicU64::new(0),
+            }),
+            rx,
+        )
+    }
+
+    pub fn attach(
+        &self,
+        mut rx: mpsc::UnboundedReceiver<serde_json::Value>,
+        mut out: impl AsyncWrite + Unpin + Send + 'static,
+    ) {
+        tokio::spawn(async move {
+            while let Some(value) = rx.recv().await {
+                let mut line = value.to_string();
+                line.push('\n');
+                if out.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = out.flush().await;
+            }
+        });
+    }
+
+    pub fn send(&self, value: serde_json::Value) {
+        let _ = self.tx.send(value);
+    }
+
+    pub fn notice(&self, level: &str, text: &str) {
+        self.send(json!({"type": "notice", "level": level, "text": text}));
+    }
+
+    fn take_answer(&self) -> String {
+        self.answer.lock().map(|a| a.clone()).unwrap_or_default()
+    }
+
+    fn usage_totals(&self) -> (u64, u64, u64) {
+        self.usage.lock().map(|usage| *usage).unwrap_or((0, 0, 0))
+    }
+
+    fn steps_total(&self) -> u64 {
+        self.steps_total.load(Ordering::Relaxed)
+    }
+
+    fn epoch_steps(&self) -> u64 {
+        self.epoch_steps.load(Ordering::Relaxed)
+    }
+
+    fn reset_epoch_steps(&self) {
+        self.epoch_steps.store(0, Ordering::Relaxed);
+    }
+}
+
+impl EventSink for DriveSink {
+    fn emit(&self, event: AgentEvent) {
+        let value = match event {
+            AgentEvent::SessionStarted {
+                session_id,
+                mode,
+                model,
+            } => json!({"type": "session", "session_id": session_id, "mode": mode, "model": model}),
+            AgentEvent::TextDelta(text) => {
+                if self.committed.swap(false, Ordering::SeqCst)
+                    && let Ok(mut answer) = self.answer.lock()
+                {
+                    answer.clear();
+                }
+                if let Ok(mut answer) = self.answer.lock() {
+                    answer.push_str(&text);
+                }
+                json!({"type": "text", "text": text})
+            }
+            AgentEvent::ThinkingDelta(text) => json!({"type": "thinking", "text": text}),
+            AgentEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+            } => {
+                json!({"type": "tool_started", "call_id": call_id, "name": *name, "summary": summary})
+            }
+            AgentEvent::ToolFinished {
+                call_id,
+                name,
+                is_error,
+                preview,
+            } => {
+                json!({"type": "tool_finished", "call_id": call_id, "name": *name, "is_error": is_error, "preview": preview})
+            }
+            AgentEvent::ProviderSwitched { from, to, reason } => {
+                json!({"type": "provider", "from": from, "to": to, "reason": reason})
+            }
+            AgentEvent::UsageUpdated {
+                uncached_in,
+                cached_in,
+                output,
+            } => {
+                if let Ok(mut totals) = self.usage.lock() {
+                    totals.0 += uncached_in;
+                    totals.1 += cached_in;
+                    totals.2 += output;
+                }
+                json!({"type": "usage", "in": uncached_in, "cached": cached_in, "out": output})
+            }
+            AgentEvent::FileChanged {
+                path,
+                added,
+                removed,
+                patch,
+            } => {
+                json!({"type": "file_changed", "path": path, "added": added, "removed": removed, "patch": patch})
+            }
+            AgentEvent::TodosUpdated { items } => json!({"type": "todos", "items": items}),
+            AgentEvent::ApprovalRequired { id, command, reply } => {
+                let tool = command.split(' ').next().unwrap_or("").to_string();
+                let auto = self
+                    .allowed
+                    .lock()
+                    .map(|a| {
+                        a.iter()
+                            .any(|p| !p.is_empty() && command.starts_with(p.as_str()))
+                    })
+                    .unwrap_or(false);
+                if auto {
+                    let _ = reply.send(true);
+                    self.notice("info", &format!("auto-approved {tool} (always allow)"));
+                    return;
+                }
+                if let Ok(mut map) = self.approval_commands.lock() {
+                    map.insert(id.clone(), command.clone());
+                }
+                if let Ok(mut approvals) = self.approvals.lock() {
+                    approvals.insert(id.clone(), reply);
+                }
+                json!({"type": "approval", "id": id, "command": command})
+            }
+            AgentEvent::StepError { message } => json!({"type": "step_error", "message": message}),
+            AgentEvent::LedgerUpdated(ledger) => {
+                json!({"type": "ledger", "text": ledger.render_compact()})
+            }
+            AgentEvent::EpochCompacted { epoch, reason } => {
+                self.reset_epoch_steps();
+                json!({"type": "epoch_compacted", "epoch": epoch, "reason": reason})
+            }
+            AgentEvent::StepCompleted => {
+                self.steps_total.fetch_add(1, Ordering::Relaxed);
+                self.epoch_steps.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            AgentEvent::TurnFinished => {
+                self.committed.store(true, Ordering::SeqCst);
+                json!({"type": "turn_done"})
+            }
+        };
+        self.send(value);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TurnKnobs {
+    mode: DriveMode,
+    structured: Option<bool>,
+    schemaless: Option<bool>,
+    plan: bool,
+    turbo: bool,
+    handoff: bool,
+    epoch_percent: Option<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn current_knobs(
+    mode: DriveMode,
+    structured: Option<bool>,
+    schemaless: Option<bool>,
+    plan: bool,
+    turbo: bool,
+    handoff: bool,
+    epoch_percent: Option<u8>,
+) -> TurnKnobs {
+    TurnKnobs {
+        mode,
+        structured,
+        schemaless,
+        plan,
+        turbo,
+        handoff,
+        epoch_percent,
+    }
+}
+
+fn stateless_choice(
+    provider_name: &str,
+    model: &str,
+    capabilities: &crate::providers::ProviderCapabilities,
+    knobs: &TurnKnobs,
+) -> (bool, bool, String) {
+    let policy = auto_stateless_policy(provider_name, model, capabilities.supports_native_tools);
+    let structured = knobs.structured.unwrap_or(policy.structured());
+    let schemaless = knobs.schemaless.unwrap_or(policy.schemaless());
+    let label = if knobs.structured.is_none() && knobs.schemaless.is_none() {
+        format!("stateless (auto: {})", policy.as_str())
+    } else {
+        let profile = if schemaless {
+            "text"
+        } else if structured {
+            "guided"
+        } else {
+            "free"
+        };
+        format!("stateless ({profile})")
+    };
+    (structured, schemaless, label)
+}
+
+fn profile_label(
+    mode: DriveMode,
+    provider_name: &str,
+    model: &str,
+    capabilities: &crate::providers::ProviderCapabilities,
+    knobs: &TurnKnobs,
+) -> String {
+    match mode {
+        DriveMode::Basic => "basic".to_string(),
+        DriveMode::Hybrid => format!(
+            "hybrid ({}%)",
+            knobs
+                .epoch_percent
+                .unwrap_or(crate::modes::hybrid::DEFAULT_EPOCH_PERCENT)
+        ),
+        DriveMode::Stateless => stateless_choice(provider_name, model, capabilities, knobs).2,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_turn(
+    options: &DriveOptions,
+    knobs: TurnKnobs,
+    model: &str,
+    provider: &Arc<dyn LlmProvider>,
+    provider_name: &str,
+    sink: &Arc<DriveSink>,
+    session_id: &str,
+    shared_ledger: Arc<tokio::sync::Mutex<Option<StateLedger>>>,
+    stateless_memory: Arc<Mutex<StatelessMemory>>,
+    last_failed: Arc<Mutex<Option<String>>>,
+    text: &str,
+) -> tokio::task::JoinHandle<()> {
+    let turn_options = options.clone();
+    let turn_model = model.to_string();
+    let turn_provider = provider.clone();
+    let turn_provider_name = provider_name.to_string();
+    let turn_sink = sink.clone();
+    let turn_text = text.to_string();
+    let turn_session = session_id.to_string();
+    tokio::spawn(async move {
+        let result = run_one_turn(
+            &turn_options,
+            &knobs,
+            &turn_model,
+            &turn_provider,
+            &turn_provider_name,
+            turn_sink.as_ref(),
+            &turn_session,
+            &shared_ledger,
+            &stateless_memory,
+            &turn_text,
+        )
+        .await;
+        match result {
+            Ok(_) => {
+                if let Ok(mut slot) = last_failed.lock() {
+                    *slot = None;
+                }
+            }
+            Err(error) => {
+                if let Ok(mut slot) = last_failed.lock() {
+                    *slot = Some(turn_text.clone());
+                }
+                turn_sink.notice("error", &error);
+            }
+        }
+    })
+}
+
+fn queue_state(queue: &VecDeque<String>) -> serde_json::Value {
+    json!({
+        "type": "dequeued",
+        "count": queue.len(),
+        "items": queue.iter().take(10).cloned().collect::<Vec<_>>(),
+    })
+}
+
+fn queue_remove_by_index(queue: &mut VecDeque<String>, index: i64) -> Option<String> {
+    if index == -1 {
+        let n = queue.len();
+        queue.clear();
+        (n > 0).then(|| "all".to_string())
+    } else if index >= 0 && (index as usize) < queue.len() {
+        let text = queue.remove(index as usize)?;
+        Some(text.chars().take(40).collect())
+    } else {
+        None
+    }
+}
+
+fn last_model_path(_workspace: &std::path::Path) -> std::path::PathBuf {
+    crate::core::config::data_dir().join("last-model.toml")
+}
+
+fn save_last_choice(workspace: &std::path::Path, provider: &str, model: &str) {
+    let body = format!("provider = {provider:?}\nmodel = {model:?}\n");
+    let _ = std::fs::create_dir_all(crate::core::config::data_dir());
+    let _ = std::fs::write(last_model_path(workspace), body);
+}
+
+fn load_last_choice(workspace: &std::path::Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(last_model_path(workspace)).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let provider = value.get("provider")?.as_str()?.to_string();
+    let model = value.get("model")?.as_str()?.to_string();
+    Some((provider, model))
+}
+
+async fn drive_loop<R: AsyncRead + Unpin>(
+    reader: BufReader<R>,
+    sink: Arc<DriveSink>,
+    options: DriveOptions,
+    primary: Arc<dyn LlmProvider>,
+    fallbacks: Vec<Arc<dyn LlmProvider>>,
+) {
+    sink.notice(
+        "info",
+        &format!(
+            "ready — provider {} · model {} · workspace {} · type /help for commands",
+            options.provider,
+            options.model,
+            options.workspace.display()
+        ),
+    );
+    sink.send(json!({
+        "type": "welcome",
+        "provider": options.provider,
+        "model": options.model,
+        "workspace": options.workspace.display().to_string(),
+    }));
+    let mut provider: Arc<dyn LlmProvider> = if fallbacks.is_empty() {
+        primary
+    } else {
+        let mut providers: Vec<Arc<dyn LlmProvider>> = vec![primary];
+        providers.extend(fallbacks);
+        let pool = FallbackPool::new(providers);
+        pool.attach_sink(sink.clone());
+        Arc::new(pool)
+    };
+
+    use tokio::task::JoinHandle;
+    let mut mode = options.mode;
+    let mut preferences = Preferences::load(&options.workspace);
+    if let Some(pref_mode) = PreferenceMode::parse(mode.as_str()) {
+        preferences.set_mode(pref_mode);
+    }
+    preferences.set_turbo(options.turbo);
+    if let Err(error) = preferences.save_workspace(&options.workspace) {
+        sink.notice("error", &error);
+    }
+    let mut structured_override: Option<bool> = options.structured.then_some(true);
+    let schemaless_override: Option<bool> = options.schemaless.then_some(true);
+    let mut epoch_percent_override: Option<u8> = options.epoch_percent;
+    let mut turbo = options.turbo;
+    let mut handoff_pending = false;
+    let mut model = options.model.clone();
+    let mut turn: Option<JoinHandle<()>> = None;
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut checkpoints = crate::core::git::GitCheckpoints::new();
+    let git_ready = checkpoints.ensure_repo(&options.workspace).is_some();
+    let mut session_id = new_session_id();
+    sink.notice("info", &format!("session {session_id}"));
+    sink.send(json!({"type": "turbo", "on": turbo}));
+    sink.send(json!({"type": "session", "mode": mode.as_str(), "model": model}));
+    let shared_ledger: Arc<tokio::sync::Mutex<Option<StateLedger>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let stateless_memory: Arc<Mutex<StatelessMemory>> =
+        Arc::new(Mutex::new(StatelessMemory::default()));
+    let last_failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut plan = false;
+    let mut book: HashMap<String, ProviderConfig> = Config::load().providers;
+    book.insert(options.provider.clone(), options.provider_config.clone());
+    let mut provider_name = options.provider.clone();
+    if let Some((last_provider, last_model)) = load_last_choice(&options.workspace)
+        && let Some(cfg) = book.get(&last_provider).cloned()
+        && (last_provider != provider_name || last_model != model)
+    {
+        match build_provider_with_key(&last_provider, &cfg, None) {
+            Ok(next) => {
+                provider = next;
+                provider_name = last_provider.clone();
+                model = last_model.clone();
+                sink.notice(
+                    "info",
+                    &format!("restored last choice: {provider_name} · {model}"),
+                );
+            }
+            Err(error) => sink.notice("error", &format!("provider {last_provider}: {error}")),
+        }
+    }
+    send_providers(&sink, &provider_name, &model, &book);
+    let mut lines = reader.lines();
+    loop {
+        let line = if let Some(handle) = turn.as_mut() {
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                },
+                _ = handle => {
+                    turn = None;
+                    if git_ready {
+                        checkpoints.commit_after_turn(&options.workspace, "turn");
+                    }
+                    while turn.is_none() {
+                        let Some(next) = queue.pop_front() else {
+                            break;
+                        };
+                        let mut ckpt_note = String::new();
+                        if git_ready
+                            && let Some(hash) =
+                                checkpoints.snapshot_before_turn(&options.workspace, &next)
+                        {
+                            ckpt_note = format!(" · ckpt {hash}");
+                        }
+                        sink.send(json!({
+                            "type": "dequeued",
+                            "count": queue.len(),
+                            "items": queue.iter().take(10).cloned().collect::<Vec<_>>(),
+                        }));
+                        sink.notice(
+                            "info",
+                            &format!(
+                                "running queued prompt ({}{ckpt_note})",
+                                next.chars().take(24).collect::<String>(),
+                            ),
+                        );
+                        turn = Some(spawn_turn(
+                            &options,
+                            TurnKnobs {
+                                mode,
+                                structured: structured_override,
+                                schemaless: schemaless_override,
+                                plan,
+                                turbo,
+                                handoff: std::mem::take(&mut handoff_pending),
+                                epoch_percent: epoch_percent_override,
+                            },
+                            &model,
+                            &provider,
+                            &provider_name,
+                            &sink,
+                            &session_id,
+                            shared_ledger.clone(),
+                            stateless_memory.clone(),
+                            last_failed.clone(),
+                            &next,
+                        ));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            match lines.next_line().await {
+                Ok(Some(line)) => line,
+                _ => break,
+            }
+        };
+        let Ok(command) = serde_json::from_str::<serde_json::Value>(&line) else {
+            sink.notice("error", "malformed command line");
+            continue;
+        };
+        let kind = command.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match kind {
+            "quit" => {
+                if let Some(handle) = turn.take() {
+                    handle.abort();
+                }
+                break;
+            }
+            "cancel" => {
+                let was_active = turn.take();
+                if let Some(handle) = was_active.as_ref() {
+                    handle.abort();
+                }
+                if was_active.is_some() && git_ready {
+                    match checkpoints.rollback_last(&options.workspace) {
+                        Some(hash) => {
+                            sink.send(json!({"type": "rolled_back", "hash": hash}));
+                            sink.notice("info", &format!("interrupted — rolled back to {hash}"));
+                        }
+                        None => sink.notice("error", "git rollback failed"),
+                    }
+                }
+                if queue.is_empty() {
+                    sink.notice("info", "turn cancelled");
+                } else {
+                    sink.notice(
+                        "info",
+                        &format!("turn cancelled — {} queued, next starts", queue.len()),
+                    );
+                }
+            }
+            "turbo" => {
+                turbo = command
+                    .get("on")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!turbo);
+                preferences.set_turbo(turbo);
+                if let Err(error) = preferences.save_workspace(&options.workspace) {
+                    sink.notice("error", &error);
+                }
+                sink.send(json!({"type": "turbo", "on": turbo}));
+                sink.notice(
+                    "info",
+                    if turbo {
+                        "⚡ TURBO — no approval prompts"
+                    } else {
+                        "SAFE — bash/write/edit ask first"
+                    },
+                );
+            }
+            "queue_remove" => {
+                let index = command.get("index").and_then(|v| v.as_i64()).unwrap_or(-2);
+                match queue_remove_by_index(&mut queue, index) {
+                    Some(what) => {
+                        sink.send(queue_state(&queue));
+                        sink.notice("info", &format!("removed from queue: {what}"));
+                    }
+                    None => sink.notice("error", "no such queue index"),
+                }
+            }
+            "queue_pop" => match queue.pop_back() {
+                Some(text) => {
+                    sink.send(queue_state(&queue));
+                    sink.send(json!({"type": "queue_popped", "text": text}));
+                }
+                None => sink.notice("info", "queue is empty"),
+            },
+            "copy_text" => {
+                let text = command.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if text.is_empty() {
+                    sink.notice("error", "copy_text without text");
+                } else if crate::oracle::copy_to_clipboard(text) {
+                    sink.notice("info", "copied to clipboard");
+                } else {
+                    sink.notice(
+                        "error",
+                        "no clipboard utility found (wl-copy/xclip/xsel/pbcopy)",
+                    );
+                }
+            }
+            "rewind_last" => {
+                if turn.is_some() {
+                    sink.notice("error", "a turn is running — esc to cancel it first");
+                } else {
+                    let hash = if git_ready {
+                        checkpoints.rollback_last(&options.workspace)
+                    } else {
+                        None
+                    };
+                    let path = crate::core::config::data_dir()
+                        .join("sessions")
+                        .join(format!("{session_id}.jsonl"));
+                    let removed = truncate_before_last_user(&path).unwrap_or(0);
+                    if let Ok(mut memory) = stateless_memory.lock() {
+                        memory.recent_prompts.pop();
+                    }
+                    handoff_pending = false;
+                    sink.reset_epoch_steps();
+                    sink.send(json!({
+                        "type": "rewound_last",
+                        "hash": hash,
+                        "removed": removed,
+                    }));
+                    sink.notice(
+                        "info",
+                        &format!(
+                            "rewound last turn ({removed} transcript lines{})",
+                            hash.map(|h| format!(" · {h}")).unwrap_or_default()
+                        ),
+                    );
+                }
+            }
+            "revert_all" => {
+                if turn.is_some() {
+                    sink.notice("error", "a turn is running — esc to cancel it first");
+                } else if git_ready {
+                    match checkpoints.rollback_all(&options.workspace) {
+                        Some(hash) => {
+                            shared_ledger.lock().await.take();
+                            if let Ok(mut memory) = stateless_memory.lock() {
+                                memory.clear();
+                            }
+                            handoff_pending = false;
+                            sink.reset_epoch_steps();
+                            session_id = new_session_id();
+                            sink.send(json!({"type": "reverted_all", "hash": hash}));
+                            sink.notice(
+                                "info",
+                                &format!("reverted all session changes to {hash} — new session"),
+                            );
+                        }
+                        None => sink.notice("error", "nothing to revert — no checkpoints"),
+                    }
+                } else {
+                    sink.notice("error", "git unavailable — revert disabled");
+                }
+            }
+            "copy" => {
+                let answer = sink.take_answer();
+                if answer.is_empty() {
+                    sink.notice("info", "nothing to copy — no reply yet");
+                } else if crate::oracle::copy_to_clipboard(&answer) {
+                    sink.notice("info", "copied reply to clipboard");
+                } else {
+                    sink.notice(
+                        "error",
+                        "no clipboard utility found (wl-copy/xclip/xsel/pbcopy)",
+                    );
+                }
+            }
+            "approval" => {
+                let id = command
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let allow = command
+                    .get("allow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let always = command
+                    .get("always")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Ok(mut approvals) = sink.approvals.lock() {
+                    if let Some(reply) = approvals.remove(&id) {
+                        let _ = reply.send(allow);
+                    } else {
+                        sink.notice("error", &format!("unknown approval id: {id}"));
+                    }
+                }
+                if allow
+                    && always
+                    && let Ok(map) = sink.approval_commands.lock()
+                    && let Some(cmd) = map.get(&id)
+                {
+                    let tool = cmd.split(' ').next().unwrap_or("").to_string();
+                    if !tool.is_empty()
+                        && let Ok(mut allowed) = sink.allowed.lock()
+                        && !allowed.contains(&tool)
+                    {
+                        allowed.push(tool.clone());
+                        sink.notice("info", &format!("always allow: {tool}"));
+                    }
+                }
+            }
+            "resume" => {
+                let name = command
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(".jsonl")
+                    .to_string();
+                let path = crate::core::config::data_dir()
+                    .join("sessions")
+                    .join(format!("{name}.jsonl"));
+                if name.is_empty() || !path.is_file() {
+                    sink.notice("error", &format!("no session: {name}"));
+                    continue;
+                }
+                session_id = name;
+                shared_ledger.lock().await.take();
+                if let Ok(mut memory) = stateless_memory.lock() {
+                    memory.clear();
+                }
+                handoff_pending = false;
+                sink.reset_epoch_steps();
+                let mut items: Vec<serde_json::Value> = Vec::new();
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    for line in text.lines() {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                            continue;
+                        };
+                        let role = value.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                        if role != "user" && role != "assistant" && role != "error" {
+                            continue;
+                        }
+                        let content = value.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if content.trim().is_empty() {
+                            continue;
+                        }
+                        items.push(json!({
+                            "role": role,
+                            "content": content,
+                            "ts": value.get("ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                        }));
+                    }
+                }
+                sink.send(json!({"type": "history", "name": session_id, "items": items}));
+                sink.notice(
+                    "info",
+                    &format!("resumed {session_id} — history loaded, next prompt continues it"),
+                );
+            }
+            "providers_list" => send_providers(&sink, &provider_name, &model, &book),
+            "list_sessions" => {
+                let dir = crate::core::config::data_dir().join("sessions");
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut items: Vec<serde_json::Value> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                            continue;
+                        }
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("?")
+                            .to_string();
+                        let metadata = entry.metadata().ok();
+                        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let mtime_sec = metadata
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let age_sec = now.saturating_sub(mtime_sec);
+                        let text = std::fs::read_to_string(&path).unwrap_or_default();
+                        let mut title: Option<String> = None;
+                        let mut messages = 0usize;
+                        for line in text.lines() {
+                            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                                continue;
+                            };
+                            let role = value.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                            if role != "user" && role != "assistant" {
+                                continue;
+                            }
+                            messages += 1;
+                            if title.is_none() && role == "user" {
+                                let content = value
+                                    .get("content")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if !content.is_empty() {
+                                    title = Some(content.to_string());
+                                }
+                            }
+                        }
+                        let title = title
+                            .map(|first| {
+                                let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+                                let mut shown: String = first.chars().take(57).collect();
+                                if first.chars().count() > 57 {
+                                    shown.push('…');
+                                }
+                                shown
+                            })
+                            .unwrap_or_default();
+                        items.push(json!({
+                            "name": name,
+                            "title": title,
+                            "size": size,
+                            "age_sec": age_sec,
+                            "mtime_sec": mtime_sec,
+                            "messages": messages,
+                        }));
+                    }
+                }
+                items.sort_by_key(|item| -item["mtime_sec"].as_i64().unwrap_or(0));
+                items.truncate(30);
+                sink.send(json!({"type": "sessions", "items": items}));
+            }
+            "reload_config" => {
+                let mut fresh: HashMap<String, ProviderConfig> = Config::load().providers;
+                fresh.insert(provider_name.clone(), options.provider_config.clone());
+                book = fresh;
+                sink.notice("info", "config reloaded");
+                send_providers(&sink, &provider_name, &model, &book);
+            }
+            "select_provider" => {
+                let Some(name) = command.get("name").and_then(|v| v.as_str()) else {
+                    sink.notice("error", "select_provider without name");
+                    continue;
+                };
+                let Some(cfg) = book.get(name).cloned() else {
+                    sink.notice("error", &format!("unknown provider: {name}"));
+                    continue;
+                };
+                match build_provider_with_key(name, &cfg, None) {
+                    Ok(next) => {
+                        let old = provider_name.clone();
+                        model = cfg.default_model.clone();
+                        provider_name = name.to_string();
+                        provider = next;
+                        save_last_choice(&options.workspace, &provider_name, &model);
+                        preferences.set_model(Some(&provider_name), &model);
+                        if let Err(error) = preferences.save_workspace(&options.workspace) {
+                            sink.notice("error", &error);
+                        }
+                        sink.notice(
+                            "info",
+                            &format!("provider -> {provider_name} (model {model})"),
+                        );
+                        let _ = old;
+                        send_providers(&sink, &provider_name, &model, &book);
+                    }
+                    Err(error) => sink.notice("error", &format!("provider {name}: {error}")),
+                }
+            }
+            "discover_models" => {
+                let name = command
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| provider_name.clone());
+                match book.get(&name) {
+                    Some(cfg) => match discover_provider_models(cfg).await {
+                        Ok(models) => sink.send(json!({
+                            "type": "provider_models",
+                            "provider": name,
+                            "items": models,
+                        })),
+                        Err(error) => sink.notice("error", &format!("model discovery: {error}")),
+                    },
+                    None => sink.notice("error", &format!("unknown provider: {name}")),
+                }
+            }
+            "select_model" => {
+                let Some(model_value) = command.get("model").and_then(|v| v.as_str()) else {
+                    sink.notice("error", "select_model without model");
+                    continue;
+                };
+                let name = command
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| provider_name.clone());
+                if name != provider_name {
+                    let Some(cfg) = book.get(&name).cloned() else {
+                        sink.notice("error", &format!("unknown provider: {name}"));
+                        continue;
+                    };
+                    match build_provider_with_key(&name, &cfg, None) {
+                        Ok(next) => {
+                            provider_name = name.clone();
+                            provider = next;
+                        }
+                        Err(error) => {
+                            sink.notice("error", &format!("provider {name}: {error}"));
+                            continue;
+                        }
+                    }
+                }
+                model = model_value.to_string();
+                save_last_choice(&options.workspace, &provider_name, &model);
+                preferences.set_model(Some(&provider_name), &model);
+                if let Err(error) = preferences.save_workspace(&options.workspace) {
+                    sink.notice("error", &error);
+                }
+                sink.notice("info", &format!("model -> {model} ({provider_name})"));
+                send_providers(&sink, &provider_name, &model, &book);
+            }
+            "url_test" => {
+                let kind = command
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("openai-compat")
+                    .to_string();
+                let base = command
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let test_sink = sink.clone();
+                tokio::spawn(async move {
+                    let (ok, detail, models) = test_provider_url(&kind, &base).await;
+                    test_sink.send(
+                        json!({"type": "url_test", "ok": ok, "detail": detail, "models": models}),
+                    );
+                });
+            }
+            "add_provider" => {
+                let get = |k: &str| {
+                    command
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let (name, base_url, kind_str, api_key_env, api_key) = (
+                    get("name"),
+                    get("base_url"),
+                    get("kind"),
+                    get("api_key_env"),
+                    get("api_key"),
+                );
+                let model_custom_raw = get("model");
+                let mut models_list: Vec<String> = command
+                    .get("models")
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if models_list.is_empty() {
+                    models_list = model_custom_raw
+                        .split([',', '\n', '\r', ' ', '\t'])
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+                if name.is_empty() || base_url.is_empty() || models_list.is_empty() {
+                    sink.notice(
+                        "error",
+                        "custom provider needs name, base_url and at least one model",
+                    );
+                    continue;
+                }
+                let model_custom = models_list[0].clone();
+                let kind = match kind_from_str(&kind_str) {
+                    Some(kind) => kind,
+                    None => {
+                        sink.notice("error", "kind must be openai-compat | gemini | anthropic");
+                        continue;
+                    }
+                };
+                let env_default = match kind {
+                    ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+                    _ => "OPENAI_API_KEY",
+                };
+                let cfg = ProviderConfig {
+                    kind,
+                    base_url: Some(base_url.clone()),
+                    api_key: (!api_key.trim().is_empty()).then_some(api_key),
+                    api_key_env: if api_key_env.is_empty() {
+                        env_default.to_string()
+                    } else {
+                        api_key_env
+                    },
+                    default_model: model_custom.clone(),
+                    timeout_idle_secs: 300,
+                    rpm_limit: None,
+                    tpm_limit: None,
+                    anthropic_beta: None,
+                    model: Some(model_custom.clone()),
+                    models: models_list.clone(),
+                };
+                match build_provider_with_key(&name, &cfg, None) {
+                    Ok(next) => {
+                        model = model_custom;
+                        provider_name = name.clone();
+                        provider = next;
+                        book.insert(name.clone(), cfg.clone());
+                        match persist_provider(&options.workspace, &name, &cfg) {
+                            Ok(path) => sink.notice(
+                                "info",
+                                &format!("custom provider added: {provider_name} (model {model}) — saved to {}", path.display()),
+                            ),
+                            Err(error) => sink.notice(
+                                "info",
+                                &format!("custom provider added: {provider_name} (model {model}) — session only ({error})"),
+                            ),
+                        }
+                        send_providers(&sink, &provider_name, &model, &book);
+                    }
+                    Err(error) => sink.notice("error", &format!("custom provider: {error}")),
+                }
+            }
+            "prompt" => {
+                let Some(text) = command.get("text").and_then(|v| v.as_str()) else {
+                    sink.notice("error", "prompt without text");
+                    continue;
+                };
+                if let Some((kind, arg)) = text
+                    .strip_prefix('/')
+                    .map(|rest| rest.split_once(' ').unwrap_or((rest.trim(), "")))
+                {
+                    match (kind, arg) {
+                        ("mode", value) => {
+                            if let Some(next) = DriveMode::parse(value) {
+                                mode = next;
+                                if let Some(pref_mode) = PreferenceMode::parse(mode.as_str()) {
+                                    preferences.set_mode(pref_mode);
+                                    if let Err(error) =
+                                        preferences.save_workspace(&options.workspace)
+                                    {
+                                        sink.notice("error", &error);
+                                    }
+                                }
+                                sink.send(json!({"type": "mode_changed", "mode": mode.as_str()}));
+                            } else {
+                                sink.notice("error", "unknown mode (basic|stateless|hybrid)");
+                            }
+                        }
+                        ("structured", _) => {
+                            let auto = stateless_choice(
+                                &provider_name,
+                                &model,
+                                provider.capabilities(),
+                                &current_knobs(
+                                    mode,
+                                    structured_override,
+                                    schemaless_override,
+                                    plan,
+                                    turbo,
+                                    false,
+                                    epoch_percent_override,
+                                ),
+                            )
+                            .0;
+                            let effective = structured_override.unwrap_or(auto);
+                            structured_override = Some(!effective);
+                            sink.notice("info", &format!("structured -> {}", !effective));
+                        }
+                        ("turbo", value) => {
+                            turbo = match value.trim() {
+                                "on" | "1" | "true" | "yes" => true,
+                                "off" | "0" | "false" | "no" => false,
+                                _ => !turbo,
+                            };
+                            preferences.set_turbo(turbo);
+                            if let Err(error) = preferences.save_workspace(&options.workspace) {
+                                sink.notice("error", &error);
+                            }
+                            sink.send(json!({"type": "turbo", "on": turbo}));
+                            sink.notice(
+                                "info",
+                                if turbo {
+                                    "⚡ TURBO — no approval prompts"
+                                } else {
+                                    "SAFE — bash/write/edit ask first"
+                                },
+                            );
+                        }
+                        ("epoch", value) => match value.trim().parse::<u8>() {
+                            Ok(percent) => {
+                                epoch_percent_override = Some(percent.clamp(1, 95));
+                                sink.send(json!({
+                                    "type": "profile",
+                                    "mode": "hybrid",
+                                    "label": format!(
+                                        "hybrid ({}%)",
+                                        epoch_percent_override.unwrap_or(80)
+                                    ),
+                                    "turbo": turbo,
+                                }));
+                                sink.notice(
+                                    "info",
+                                    &format!(
+                                        "hybrid epoch threshold -> {}%",
+                                        epoch_percent_override.unwrap_or(80)
+                                    ),
+                                );
+                            }
+                            Err(_) => sink.notice("error", "usage: /epoch 50|80 (1..=95)"),
+                        },
+                        ("handoff", _) | ("compact", _) => {
+                            if turn.is_some() {
+                                sink.notice(
+                                    "error",
+                                    "a turn is running — wait for it or press esc first",
+                                );
+                            } else {
+                                match mode {
+                                    DriveMode::Hybrid => {
+                                        let has_state =
+                                            shared_ledger.lock().await.as_ref().is_some_and(
+                                                |ledger| {
+                                                    !ledger.confirmed_facts.is_empty()
+                                                        || !ledger.touched_files.is_empty()
+                                                        || !ledger.failed_attempts.is_empty()
+                                                },
+                                            );
+                                        if has_state {
+                                            handoff_pending = true;
+                                            sink.reset_epoch_steps();
+                                            sink.notice(
+                                                "info",
+                                                "handoff: next turn starts a fresh epoch from the state ledger",
+                                            );
+                                        } else {
+                                            sink.notice(
+                                                "info",
+                                                "handoff: nothing to compact yet — the ledger is empty",
+                                            );
+                                        }
+                                    }
+                                    DriveMode::Stateless => {
+                                        let mut handed = false;
+                                        if let Ok(mut guard) = stateless_memory.lock() {
+                                            let last = guard
+                                                .recent_prompts
+                                                .last()
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            if let Some(ledger) = guard.ledger.as_mut() {
+                                                if !last.is_empty() {
+                                                    ledger.record_confirmed_fact(format!(
+                                                        "handoff: {last}"
+                                                    ));
+                                                }
+                                                handed = true;
+                                            }
+                                            if handed && !last.is_empty() {
+                                                guard.recent_prompts.clear();
+                                                guard.recent_prompts.push(last);
+                                            }
+                                        }
+                                        if handed {
+                                            session_id = new_session_id();
+                                            sink.reset_epoch_steps();
+                                            sink.notice(
+                                                "info",
+                                                &format!(
+                                                    "handoff: state ledger kept, ephemeral noise dropped — new {session_id}"
+                                                ),
+                                            );
+                                        } else {
+                                            sink.notice(
+                                                "info",
+                                                "handoff: nothing to compact yet — no prior turn",
+                                            );
+                                        }
+                                    }
+                                    DriveMode::Basic => {
+                                        session_id = new_session_id();
+                                        sink.reset_epoch_steps();
+                                        sink.notice(
+                                            "info",
+                                            &format!("handoff: fresh transcript — {session_id}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ("context", _) => {
+                            let ledger = match mode {
+                                DriveMode::Hybrid => shared_ledger.lock().await.clone(),
+                                DriveMode::Stateless => stateless_memory
+                                    .lock()
+                                    .ok()
+                                    .and_then(|guard| guard.ledger.clone()),
+                                DriveMode::Basic => None,
+                            };
+                            let recent_reads = match mode {
+                                DriveMode::Stateless => Some(
+                                    stateless_memory
+                                        .lock()
+                                        .map(|guard| guard.recent_reads.len())
+                                        .unwrap_or(0),
+                                ),
+                                _ => None,
+                            };
+                            let knobs = current_knobs(
+                                mode,
+                                structured_override,
+                                schemaless_override,
+                                plan,
+                                turbo,
+                                handoff_pending,
+                                epoch_percent_override,
+                            );
+                            sink.send(context_report(
+                                &provider_name,
+                                &model,
+                                &provider,
+                                &knobs,
+                                ledger.as_ref(),
+                                recent_reads,
+                                &sink,
+                            ));
+                        }
+                        ("model", value) if !value.is_empty() => {
+                            let value = value.split('/').next_back().unwrap_or(value);
+                            model = value.to_string();
+                            save_last_choice(&options.workspace, &provider_name, &model);
+                            sink.notice("info", &format!("model -> {model}"));
+                        }
+                        ("undo", _) => {
+                            if turn.is_some() {
+                                sink.notice("error", "a turn is running — esc to cancel it first");
+                            } else if git_ready {
+                                match checkpoints.rollback_last(&options.workspace) {
+                                    Some(hash) => {
+                                        sink.send(json!({"type": "rolled_back", "hash": hash}));
+                                        sink.notice("info", &format!("rolled back to {hash}"));
+                                    }
+                                    None => sink.notice("error", "nothing to undo — no checkpoint"),
+                                }
+                            } else {
+                                sink.notice("error", "git unavailable — /undo disabled");
+                            }
+                        }
+                        ("plan", _) => {
+                            plan = !plan;
+                            sink.send(json!({"type": "plan_changed", "on": plan}));
+                            sink.notice(
+                                "info",
+                                if plan {
+                                    "plan mode ON — edit/write blocked, present a plan"
+                                } else {
+                                    "plan mode OFF — build"
+                                },
+                            );
+                        }
+                        ("init", _) => {
+                            if turn.is_some() {
+                                sink.notice("error", "a turn is running — wait for it");
+                            } else {
+                                let text = format!(
+                                    "Analyze this project and create or refresh AGENTS.md in the                                      workspace root: read the README and key config files, detect the                                      layout, build/test/lint commands and conventions, then write a                                      concise AGENTS.md (overview, layout, commands, conventions) under                                      60 lines. If AGENTS.md already exists, update only stale parts.                                      Workspace: {}",
+                                    options.workspace.display()
+                                );
+                                let mut ckpt_note = String::new();
+                                if git_ready
+                                    && let Some(hash) = checkpoints
+                                        .snapshot_before_turn(&options.workspace, "init AGENTS.md")
+                                {
+                                    ckpt_note = format!(" · ckpt {hash}");
+                                }
+                                sink.notice("info", &format!("running /init…{ckpt_note}"));
+                                turn = Some(spawn_turn(
+                                    &options,
+                                    TurnKnobs {
+                                        mode,
+                                        structured: structured_override,
+                                        schemaless: schemaless_override,
+                                        plan,
+                                        turbo,
+                                        handoff: std::mem::take(&mut handoff_pending),
+                                        epoch_percent: epoch_percent_override,
+                                    },
+                                    &model,
+                                    &provider,
+                                    &provider_name,
+                                    &sink,
+                                    &session_id,
+                                    shared_ledger.clone(),
+                                    stateless_memory.clone(),
+                                    last_failed.clone(),
+                                    &text,
+                                ));
+                            }
+                        }
+                        ("clear", _) => {
+                            queue.clear();
+                            shared_ledger.lock().await.take();
+                            if let Ok(mut memory) = stateless_memory.lock() {
+                                memory.clear();
+                            }
+                            handoff_pending = false;
+                            sink.reset_epoch_steps();
+                            session_id = new_session_id();
+                            sink.send(json!({"type": "dequeued", "count": 0}));
+                            sink.notice("info", &format!("session cleared — new {session_id}"));
+                        }
+                        ("retry", _) => {
+                            let retry_text = last_failed.lock().ok().and_then(|mut s| s.take());
+                            match retry_text {
+                                Some(text) if turn.is_none() => {
+                                    sink.notice("info", "retrying failed turn");
+                                    if git_ready
+                                        && let Some(hash) = checkpoints
+                                            .snapshot_before_turn(&options.workspace, &text)
+                                    {
+                                        sink.notice(
+                                            "info",
+                                            &format!(
+                                                "running in {} mode… · ckpt {hash}",
+                                                mode.as_str()
+                                            ),
+                                        );
+                                    } else {
+                                        sink.notice(
+                                            "info",
+                                            &format!("running in {} mode…", mode.as_str()),
+                                        );
+                                    }
+                                    turn = Some(spawn_turn(
+                                        &options,
+                                        TurnKnobs {
+                                            mode,
+                                            structured: structured_override,
+                                            schemaless: schemaless_override,
+                                            plan,
+                                            turbo,
+                                            handoff: std::mem::take(&mut handoff_pending),
+                                            epoch_percent: epoch_percent_override,
+                                        },
+                                        &model,
+                                        &provider,
+                                        &provider_name,
+                                        &sink,
+                                        &session_id,
+                                        shared_ledger.clone(),
+                                        stateless_memory.clone(),
+                                        last_failed.clone(),
+                                        &text,
+                                    ));
+                                }
+                                Some(_) => {
+                                    sink.notice("error", "a turn is already running");
+                                    if let Ok(mut slot) = last_failed.lock() {
+                                        *slot = retry_text;
+                                    }
+                                }
+                                None => sink.notice("info", "nothing failed — nothing to retry"),
+                            }
+                        }
+                        ("queue_remove", arg) => {
+                            let index: i64 = arg.trim().parse().unwrap_or(-2);
+                            match queue_remove_by_index(&mut queue, index) {
+                                Some(what) => {
+                                    sink.send(queue_state(&queue));
+                                    sink.notice("info", &format!("removed from queue: {what}"));
+                                }
+                                None => sink.notice("error", "no such queue index"),
+                            }
+                        }
+                        ("queue_pop", _) => match queue.pop_back() {
+                            Some(text) => {
+                                sink.send(queue_state(&queue));
+                                sink.send(json!({"type": "queue_popped", "text": text}));
+                            }
+                            None => sink.notice("info", "queue is empty"),
+                        },
+                        ("invalid", reason) => sink.notice("error", reason),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if turn.is_some() {
+                    queue.push_back(text.to_string());
+                    sink.send(json!({
+                        "type": "queued",
+                        "count": queue.len(),
+                        "items": queue.iter().take(10).cloned().collect::<Vec<_>>(),
+                    }));
+                    continue;
+                }
+                let mut ckpt_note = String::new();
+                if git_ready
+                    && let Some(hash) = checkpoints.snapshot_before_turn(&options.workspace, text)
+                {
+                    ckpt_note = format!(" · ckpt {hash}");
+                }
+                sink.notice(
+                    "info",
+                    &format!("running in {} mode…{ckpt_note}", mode.as_str()),
+                );
+                turn = Some(spawn_turn(
+                    &options,
+                    TurnKnobs {
+                        mode,
+                        structured: structured_override,
+                        schemaless: schemaless_override,
+                        plan,
+                        turbo,
+                        handoff: std::mem::take(&mut handoff_pending),
+                        epoch_percent: epoch_percent_override,
+                    },
+                    &model,
+                    &provider,
+                    &provider_name,
+                    &sink,
+                    &session_id,
+                    shared_ledger.clone(),
+                    stateless_memory.clone(),
+                    last_failed.clone(),
+                    text,
+                ));
+            }
+            other => {
+                sink.notice("error", &format!("unknown command type: {other}"));
+            }
+        }
+    }
+    if let Some(handle) = turn.take() {
+        handle.abort();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_turn(
+    options: &DriveOptions,
+    knobs: &TurnKnobs,
+    model: &str,
+    provider: &Arc<dyn LlmProvider>,
+    provider_name: &str,
+    sink: &DriveSink,
+    session_id: &str,
+    shared_ledger: &Arc<tokio::sync::Mutex<Option<StateLedger>>>,
+    stateless_memory: &Arc<Mutex<StatelessMemory>>,
+    prompt: &str,
+) -> Result<(), String> {
+    let sessions_dir = crate::core::config::data_dir().join("sessions");
+    let mut transcript = JsonlTranscript::new(session_id, &sessions_dir)
+        .map_err(|e| format!("cannot open transcript: {e}"))?;
+    let mut registry = ToolRegistry::new(&options.workspace);
+    registry.set_hashline_legacy(options.hashline_legacy);
+    registry.set_approvals(!knobs.turbo);
+    registry.set_plan_mode(knobs.plan);
+    registry.set_session(session_id);
+    let sys = crate::modes::instructions::build_turn_prompt_with(
+        &options.workspace,
+        knobs.plan,
+        session_id,
+        options.hashline_legacy,
+    );
+    let label = profile_label(
+        knobs.mode,
+        provider_name,
+        model,
+        provider.capabilities(),
+        knobs,
+    );
+    sink.send(json!({
+        "type": "profile",
+        "mode": knobs.mode.as_str(),
+        "label": label,
+        "turbo": knobs.turbo,
+    }));
+    match knobs.mode {
+        DriveMode::Basic => {
+            let config = crate::modes::loop_basic::BasicLoopConfig {
+                model: model.to_string(),
+                workspace_root: options.workspace.clone(),
+                max_steps: options.max_steps.max(1),
+                system_prompt: Some(sys),
+                temperature: None,
+                num_ctx: None,
+            };
+            crate::modes::loop_basic::run_basic_loop(
+                provider.as_ref(),
+                &registry,
+                sink,
+                &mut transcript,
+                &config,
+                prompt,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        DriveMode::Stateless => {
+            let (structured, schemaless, _) =
+                stateless_choice(provider_name, model, provider.capabilities(), knobs);
+            let mut config =
+                crate::modes::stateless::StatelessConfig::new(model, &options.workspace);
+            config.max_steps = options.max_steps.max(1);
+            config.schemaless = schemaless;
+            config.structured = structured;
+            config.system_prompt = Some(crate::modes::stateless::stateless_header_from_with(
+                sys.clone(),
+                schemaless,
+                options.hashline_legacy,
+            ));
+            run_stateless_loop_with_memory(
+                provider.as_ref(),
+                &registry,
+                sink,
+                &mut transcript,
+                &config,
+                prompt,
+                Some(stateless_memory),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        }
+        DriveMode::Hybrid => {
+            let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
+                .with_max_steps(options.max_steps.max(1));
+            if let Some(percent) = knobs.epoch_percent {
+                config = config.with_epoch_percent(percent);
+            }
+            config.system_prompt = Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
+            config.start_new_epoch = knobs.handoff;
+            let mut guard = shared_ledger.lock().await;
+            crate::modes::hybrid::run_hybrid_loop(
+                provider.as_ref(),
+                &registry,
+                sink,
+                &mut transcript,
+                &config,
+                prompt,
+                &mut guard,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context_report(
+    provider_name: &str,
+    model: &str,
+    provider: &Arc<dyn LlmProvider>,
+    knobs: &TurnKnobs,
+    ledger: Option<&StateLedger>,
+    recent_reads: Option<usize>,
+    sink: &DriveSink,
+) -> serde_json::Value {
+    let label = profile_label(
+        knobs.mode,
+        provider_name,
+        model,
+        provider.capabilities(),
+        knobs,
+    );
+    let rendered = ledger
+        .map(|ledger| ledger.render_compact())
+        .unwrap_or_default();
+    let chars = rendered.chars().count();
+    let tokens = chars / 4;
+    let (uncached, cached, output) = sink.usage_totals();
+    let price = Config::load()
+        .pricing
+        .get(model)
+        .map(|p| (p.input, p.cached, p.output))
+        .or_else(|| {
+            crate::bench::ModelPricing::builtin_for_model(model)
+                .map(|p| (p.input_per_1m, p.cached_per_1m, p.output_per_1m))
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+    let cost = (uncached as f64 * price.0 + cached as f64 * price.1 + output as f64 * price.2)
+        / 1_000_000.0;
+    let cost_text = if cost > 0.0 {
+        format!("${cost:.4}")
+    } else {
+        "n/a (free/local)".to_string()
+    };
+    let approval = if knobs.turbo {
+        "⚡ turbo (no ask)"
+    } else {
+        "safe (ask)"
+    };
+    let lines = vec![
+        format!("mode: {label} · {approval}"),
+        format!(
+            "ledger: ~{tokens} tokens ({chars} chars) · recent reads: {}",
+            recent_reads
+                .map(|count| count.to_string())
+                .unwrap_or_else(|| "auto".to_string())
+        ),
+        format!(
+            "epoch: {} steps · session: {} steps",
+            sink.epoch_steps(),
+            sink.steps_total()
+        ),
+        format!(
+            "usage: uncached {uncached} · cached {cached} · output {output} · cost {cost_text}"
+        ),
+    ];
+    json!({"type": "context", "lines": lines, "label": label})
+}
+
+fn new_session_id() -> String {
+    format!(
+        "tui-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    )
+}
+
+pub async fn run_stdio(
+    options: DriveOptions,
+    primary: Arc<dyn LlmProvider>,
+    fallbacks: Vec<Arc<dyn LlmProvider>>,
+) -> Result<(), String> {
+    let (sink, rx) = DriveSink::channel();
+    let stdout = tokio::io::stdout();
+    sink.attach(rx, stdout);
+    let reader = BufReader::new(tokio::io::stdin());
+    drive_loop(reader, sink, options, primary, fallbacks).await;
+    Ok(())
+}
+
+const TERMINAL_RESET: &[u8] =
+    b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?25h\x1b[?1049l";
+
+fn reset_terminal_now() {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(TERMINAL_RESET);
+    let _ = stdout.flush();
+}
+
+struct TerminalResetGuard;
+
+impl Drop for TerminalResetGuard {
+    fn drop(&mut self) {
+        reset_terminal_now();
+    }
+}
+
+pub async fn run_tui_opentui(
+    options: DriveOptions,
+    primary: Arc<dyn LlmProvider>,
+    fallbacks: Vec<Arc<dyn LlmProvider>>,
+) -> Result<(), String> {
+    let app_dir = std::env::var("TRINE_TUI_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tui"));
+    let entry = app_dir.join("index.ts");
+    if !entry.is_file() {
+        return Err(format!("opentui frontend not found: {}", entry.display()));
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("cannot bind drive socket: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("cannot read drive socket addr: {e}"))?
+        .port();
+
+    let _terminal_reset = TerminalResetGuard;
+    let mut child = tokio::process::Command::new("bun")
+        .arg(&entry)
+        .env("TRINE_DRIVE_PORT", port.to_string())
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot start bun frontend ({e}); install bun (https://bun.sh) and run `bun install` in {app_dir:?}"
+            )
+        })?;
+
+    let (socket, _) = listener
+        .accept()
+        .await
+        .map_err(|e| format!("drive socket accept failed: {e}"))?;
+    let (read_half, write_half) = socket.into_split();
+    let (sink, rx) = DriveSink::channel();
+    sink.attach(rx, write_half);
+    let reader = BufReader::new(read_half);
+    drive_loop(reader, sink, options, primary, fallbacks).await;
+    let _ = child.kill().await;
+    reset_terminal_now();
+    Ok(())
+}
+
+fn send_providers(
+    sink: &DriveSink,
+    current: &str,
+    model: &str,
+    book: &HashMap<String, ProviderConfig>,
+) {
+    let mut names: Vec<&String> = book.keys().collect();
+    names.sort();
+    let items: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let cfg = &book[name.as_str()];
+            json!({
+                "name": name.as_str(),
+                "kind": kind_str(cfg.kind),
+                "model": cfg.model.clone().unwrap_or_else(|| cfg.default_model.clone()),
+                "base_url": cfg.base_url.clone().unwrap_or_default(),
+                "models": cfg.models.clone(),
+            })
+        })
+        .collect();
+    sink.send(json!({"type": "providers", "current": current, "model": model, "items": items}));
+}
+
+fn kind_str(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAiCompat => "openai-compat",
+        ProviderKind::Gemini => "gemini",
+        ProviderKind::Anthropic => "anthropic",
+    }
+}
+
+fn kind_from_str(s: &str) -> Option<ProviderKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "openai_compat" | "openai-compat" | "openaicompatible" | "openai" | "ollama"
+        | "deepseek" | "groq" | "openrouter" | "together" | "mistral" | "xai" | "grok"
+        | "azure" | "lmstudio" | "vllm" => Some(ProviderKind::OpenAiCompat),
+        "gemini" | "google" | "vertex" => Some(ProviderKind::Gemini),
+        "anthropic" | "claude" => Some(ProviderKind::Anthropic),
+        _ => None,
+    }
+}
+
+async fn discover_provider_models(cfg: &ProviderConfig) -> Result<Vec<String>, String> {
+    let base = cfg
+        .base_url
+        .clone()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_string();
+    if base.is_empty() {
+        return Err("base url is empty".to_string());
+    }
+    let api_key = cfg
+        .api_key
+        .clone()
+        .or_else(|| std::env::var(&cfg.api_key_env).ok())
+        .filter(|value| !value.trim().is_empty());
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|error| format!("http client: {error}"))?;
+
+    if cfg.kind == ProviderKind::Anthropic {
+        let url = format!("{base}/v1/models");
+        let mut request = client.get(&url).header("anthropic-version", "2023-06-01");
+        if let Some(key) = &api_key {
+            request = request.header("x-api-key", key);
+        }
+        if let Ok(response) = request.send().await
+            && let Ok(value) = response.json::<serde_json::Value>().await
+        {
+            let models = parse_model_ids(&value);
+            if !models.is_empty() {
+                return Ok(models);
+            }
+        }
+    }
+
+    if cfg.kind == ProviderKind::Gemini
+        && let Some(key) = &api_key
+    {
+        let url = format!("{base}/models?key={key}");
+        if let Ok(response) = client.get(&url).send().await
+            && let Ok(value) = response.json::<serde_json::Value>().await
+        {
+            let models = parse_model_ids(&value);
+            if !models.is_empty() {
+                return Ok(models);
+            }
+        }
+    }
+
+    for path in ["/models", "/api/tags"] {
+        let url = format!("{base}{path}");
+        let mut request = client.get(&url);
+        if let Some(key) = &api_key {
+            request = request.bearer_auth(key);
+        }
+        let Ok(response) = request.send().await else {
+            continue;
+        };
+        let Ok(value) = response.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let models = parse_model_ids(&value);
+        if !models.is_empty() {
+            return Ok(models);
+        }
+    }
+
+    Err("no models discovered (endpoint did not return a model list)".to_string())
+}
+
+fn parse_model_ids(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|m| {
+                    m.get("id")
+                        .or_else(|| m.get("name"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn test_provider_url(kind_str: &str, base_url: &str) -> (bool, String, Vec<String>) {
+    let base = base_url.trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return (false, "empty base url".to_string(), Vec::new());
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return (false, format!("http client: {error}"), Vec::new()),
+    };
+    if kind_from_str(kind_str) == Some(ProviderKind::Anthropic) {
+        let url = format!("{base}/v1/models");
+        match client
+            .get(&url)
+            .header("anthropic-version", "2023-06-01")
+            .header("x-api-key", "probe")
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let status = response.status();
+                let mut models = Vec::new();
+                if let Ok(value) = response.json::<serde_json::Value>().await {
+                    models = parse_model_ids(&value);
+                }
+                (true, format!("reachable ({status})"), models)
+            }
+            Err(error) => (false, format!("{url}: {error}"), Vec::new()),
+        }
+    } else {
+        for path in ["/models", "/api/tags"] {
+            let url = format!("{base}{path}");
+            let Ok(response) = client.get(&url).send().await else {
+                continue;
+            };
+            let status = response.status();
+            let mut models = Vec::new();
+            if let Ok(value) = response.json::<serde_json::Value>().await {
+                models = parse_model_ids(&value);
+            }
+            return (true, format!("reachable ({status}) via {path}"), models);
+        }
+        (
+            false,
+            format!("{base}: unreachable (timeout/refused)"),
+            Vec::new(),
+        )
+    }
+}
+
+fn persist_provider(
+    _workspace: &std::path::Path,
+    name: &str,
+    cfg: &ProviderConfig,
+) -> Result<std::path::PathBuf, String> {
+    let dir = crate::core::config::data_dir();
+    let path = dir.join("config.toml");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.contains(&format!("[providers.{name}]")) {
+        return Err("section already exists".to_string());
+    }
+    let mut section = format!(
+        "\n[providers.{name}]\nkind = \"{}\"\nbase_url = \"{}\"\napi_key_env = \"{}\"\nmodel = \"{}\"\n",
+        kind_str(cfg.kind),
+        cfg.base_url.clone().unwrap_or_default(),
+        cfg.api_key_env,
+        cfg.model
+            .clone()
+            .unwrap_or_else(|| cfg.default_model.clone()),
+    );
+    if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+        section.push_str(&format!("api_key = \"{escaped}\"\n"));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(section.as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn last_choice_roundtrip_and_garbage() {
+        let _env = crate::core::config::test_env_lock().blocking_lock();
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("TRINE_DATA_DIR", dir.path());
+        }
+        assert!(load_last_choice(dir.path()).is_none(), "no file yet");
+        save_last_choice(dir.path(), "ollama", "nemotron-3.5-bolt:e4b");
+        let (provider, model) = load_last_choice(dir.path()).expect("restored");
+        assert_eq!(provider, "ollama");
+        assert_eq!(model, "nemotron-3.5-bolt:e4b");
+        std::fs::write(dir.path().join("last-model.toml"), "not toml at all \x00").unwrap();
+        assert!(load_last_choice(dir.path()).is_none(), "garbage tolerated");
+    }
+
+    use super::*;
+    use crate::core::types::{ContentBlock, Message, ProviderError, Role, StopReason};
+    use crate::providers::{ProviderCapabilities, ProviderRequest, ProviderStream, StreamEvent};
+    use futures_util::stream;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn drive_mode_parses_known_values() {
+        assert_eq!(DriveMode::parse("stateless"), Some(DriveMode::Stateless));
+        assert_eq!(DriveMode::parse("nope"), None);
+    }
+
+    fn test_options(workspace: PathBuf) -> DriveOptions {
+        unsafe {
+            std::env::set_var("TRINE_DATA_DIR", workspace.join(".trine"));
+        }
+        DriveOptions {
+            mode: DriveMode::Basic,
+            structured: false,
+            schemaless: false,
+            turbo: false,
+            epoch_percent: None,
+            hashline_legacy: false,
+            provider: "mock".to_string(),
+            model: "mock-model".to_string(),
+            workspace,
+            max_steps: 4,
+            provider_config: ProviderConfig::new(
+                ProviderKind::OpenAiCompat,
+                None,
+                "MOCK_KEY".to_string(),
+                "mock-model".to_string(),
+                5,
+            ),
+        }
+    }
+
+    struct ApprovalMockProvider {
+        sink: Arc<DriveSink>,
+        calls: AtomicUsize,
+        caps: ProviderCapabilities,
+    }
+
+    impl ApprovalMockProvider {
+        fn new(sink: Arc<DriveSink>) -> Self {
+            Self {
+                sink,
+                calls: AtomicUsize::new(0),
+                caps: ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ApprovalMockProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(&self, _req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+            use futures_util::StreamExt as _;
+            let step = self.calls.fetch_add(1, Ordering::SeqCst);
+            let sink = self.sink.clone();
+            let stream = stream::once(async move {
+                let (tx, rx) = oneshot::channel();
+                sink.emit(AgentEvent::ApprovalRequired {
+                    id: format!("app_{step}"),
+                    command: "echo ok".to_string(),
+                    reply: tx,
+                });
+                let allowed = rx.await.unwrap_or(false);
+                let text = if allowed { "approved" } else { "denied" };
+                stream::iter(vec![
+                    StreamEvent::TextDelta(text.to_string()),
+                    StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: text.to_string(),
+                            }],
+                            tool_calls: None,
+                        },
+                    },
+                ])
+            })
+            .flatten();
+            Ok(Box::pin(stream))
+        }
+    }
+
+    struct ScriptedMockProvider {
+        replies: Mutex<std::collections::VecDeque<Message>>,
+        requests: Mutex<Vec<ProviderRequest>>,
+        caps: ProviderCapabilities,
+    }
+
+    impl ScriptedMockProvider {
+        fn new(replies: Vec<Message>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                requests: Mutex::new(Vec::new()),
+                caps: ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedMockProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+            self.requests.lock().unwrap().push(req);
+            let message = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: "done".to_string(),
+                    }],
+                    tool_calls: None,
+                });
+            Ok(Box::pin(stream::iter(vec![StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                message,
+            }])))
+        }
+    }
+
+    fn assistant_text(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            tool_calls: None,
+        }
+    }
+
+    fn write_tool_turn(path: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![],
+            tool_calls: Some(vec![crate::core::types::ToolCall {
+                id: "call_write".to_string(),
+                name: "write".to_string(),
+                arguments: serde_json::json!({"path": path, "content": "hi\n"}),
+                raw_arguments: None,
+                thought_signature: None,
+            }]),
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_turbo_skips_approvals_for_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(32768);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedMockProvider::new(vec![
+            write_tool_turn("a.txt"),
+            assistant_text("written"),
+        ]));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let mut opts = test_options(dir.path().to_path_buf());
+        opts.mode = DriveMode::Stateless;
+        opts.turbo = true;
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"create a.txt\"}\n")
+            .await
+            .unwrap();
+        let mut saw_approval = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let line = tokio::time::timeout_at(deadline, lines.next_line())
+                .await
+                .expect("turn must finish in turbo mode")
+                .unwrap()
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if value["type"] == "approval" {
+                saw_approval = true;
+            }
+            if value["type"] == "turn_done" {
+                break;
+            }
+        }
+        assert!(!saw_approval, "turbo must never ask for approval");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "hi\n"
+        );
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_safe_asks_before_a_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(32768);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedMockProvider::new(vec![
+            write_tool_turn("b.txt"),
+            assistant_text("written"),
+        ]));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let mut opts = test_options(dir.path().to_path_buf());
+        opts.mode = DriveMode::Stateless;
+        opts.turbo = false;
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"create b.txt\"}\n")
+            .await
+            .unwrap();
+        let approval = read_until(&mut lines, |v| v["type"] == "approval")
+            .await
+            .expect("safe mode must ask before write");
+        let id = approval["id"].as_str().unwrap().to_string();
+        writer
+            .write_all(
+                format!("{{\"type\":\"approval\",\"id\":\"{id}\",\"allow\":true}}\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("turn finishes after approval");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+            "hi\n"
+        );
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_stateless_remembers_previous_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "let timeout = 5;\n").unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(65536);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let read_turn = Message {
+            role: Role::Assistant,
+            content: vec![],
+            tool_calls: Some(vec![crate::core::types::ToolCall {
+                id: "call_read".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+                raw_arguments: None,
+                thought_signature: None,
+            }]),
+        };
+        let provider = Arc::new(ScriptedMockProvider::new(vec![
+            read_turn,
+            assistant_text("the timeout lives in a.txt"),
+            assistant_text("raised the timeout"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let mut opts = test_options(dir.path().to_path_buf());
+        opts.mode = DriveMode::Stateless;
+        opts.turbo = true;
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider_dyn,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all("{\"type\":\"prompt\",\"text\":\"посмотри a.txt\"}\n".as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("turn 1 finishes");
+        writer
+            .write_all("{\"type\":\"prompt\",\"text\":\"поправь там таймаут\"}\n".as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("turn 2 finishes");
+
+        let packet = {
+            let requests = provider.requests.lock().unwrap();
+            requests
+                .last()
+                .expect("turn 2 request")
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert!(
+            packet.contains("посмотри a.txt"),
+            "turn 2 must remember turn 1: {packet}"
+        );
+        assert!(
+            packet.contains("## FileLines: a.txt"),
+            "turn 2 must keep the recent read: {packet}"
+        );
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_protocol_reports_turbo_epoch_context_and_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(16384);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedMockProvider::new(Vec::new()));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let mut opts = test_options(dir.path().to_path_buf());
+        opts.mode = DriveMode::Hybrid;
+        opts.turbo = false;
+        opts.epoch_percent = Some(80);
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"/turbo on\"}\n")
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turbo" && v["on"] == true)
+            .await
+            .expect("turbo turned on");
+
+        writer.write_all(b"{\"type\":\"turbo\"}\n").await.unwrap();
+        let turbo = read_until(&mut lines, |v| v["type"] == "turbo" && v["on"] == false)
+            .await
+            .expect("turbo toggle back to safe");
+        assert_eq!(turbo["on"], serde_json::json!(false));
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"/epoch 50\"}\n")
+            .await
+            .unwrap();
+        let profile = read_until(&mut lines, |v| {
+            v["type"] == "profile" && v["label"] == "hybrid (50%)"
+        })
+        .await
+        .expect("epoch override reflected in the profile label");
+        assert_eq!(profile["mode"], "hybrid");
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"/context\"}\n")
+            .await
+            .unwrap();
+        let context = read_until(&mut lines, |v| v["type"] == "context")
+            .await
+            .expect("context report");
+        let lines_text = context["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines_text.contains("mode: hybrid (50%)"), "{lines_text}");
+        assert!(lines_text.contains("safe (ask)"), "{lines_text}");
+        assert!(lines_text.contains("usage:"), "{lines_text}");
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"/handoff\"}\n")
+            .await
+            .unwrap();
+        let notice = read_until(&mut lines, |v| {
+            v["type"] == "notice"
+                && v["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("nothing to compact")
+        })
+        .await
+        .expect("handoff without state reports an empty ledger");
+
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+        let _ = notice;
+    }
+
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingMockProvider {
+        dropped: Arc<AtomicBool>,
+        caps: ProviderCapabilities,
+    }
+
+    impl HangingMockProvider {
+        fn new(dropped: Arc<AtomicBool>) -> Self {
+            Self {
+                dropped,
+                caps: ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for HangingMockProvider {
+        fn id(&self) -> &str {
+            "hanging"
+        }
+
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(&self, _req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+            let guard = DropGuard(self.dropped.clone());
+            let stream = stream::unfold(guard, |g| async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Some((StreamEvent::TextDelta(String::new()), g))
+            });
+            Ok(Box::pin(stream))
+        }
+    }
+
+    async fn read_until<F>(
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        mut pred: F,
+    ) -> Option<serde_json::Value>
+    where
+        F: FnMut(&serde_json::Value) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while let Ok(Ok(Some(line))) = tokio::time::timeout_at(deadline, lines.next_line()).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
+                && pred(&val)
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn drive_approval_roundtrip_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(16384);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(ApprovalMockProvider::new(sink.clone()));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let opts = test_options(dir.path().to_path_buf());
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"run 1\"}\n")
+            .await
+            .unwrap();
+        let approval = read_until(&mut lines, |v| v["type"] == "approval")
+            .await
+            .expect("expected approval event 1");
+        let id = approval["id"].as_str().unwrap().to_string();
+        let reply = format!("{{\"type\":\"approval\",\"id\":\"{id}\",\"allow\":true}}\n");
+        writer.write_all(reply.as_bytes()).await.unwrap();
+
+        let text = read_until(&mut lines, |v| v["type"] == "text")
+            .await
+            .expect("expected approved text");
+        assert_eq!(text["text"], "approved");
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("expected turn_done 1");
+
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"run 2\"}\n")
+            .await
+            .unwrap();
+        let approval = read_until(&mut lines, |v| v["type"] == "approval")
+            .await
+            .expect("expected approval event 2");
+        let id = approval["id"].as_str().unwrap().to_string();
+        let reply = format!("{{\"type\":\"approval\",\"id\":\"{id}\",\"allow\":false}}\n");
+        writer.write_all(reply.as_bytes()).await.unwrap();
+
+        let text = read_until(&mut lines, |v| v["type"] == "text")
+            .await
+            .expect("expected denied text");
+        assert_eq!(text["text"], "denied");
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("expected turn_done 2");
+
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_cancel_aborts_active_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(16384);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(HangingMockProvider::new(dropped.clone()));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let opts = test_options(dir.path().to_path_buf());
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"hang\"}\n")
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "session")
+            .await
+            .expect("expected session start");
+
+        writer.write_all(b"{\"type\":\"cancel\"}\n").await.unwrap();
+        let notice = read_until(&mut lines, |v| {
+            v["type"] == "notice" && v["text"] == "turn cancelled"
+        })
+        .await
+        .expect("expected turn cancelled notice");
+        assert_eq!(notice["level"], "info");
+        tokio::task::yield_now().await;
+        assert!(dropped.load(Ordering::SeqCst), "turn must be aborted");
+
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_eof_aborts_active_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(16384);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let provider: Arc<dyn LlmProvider> = Arc::new(HangingMockProvider::new(dropped.clone()));
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let opts = test_options(dir.path().to_path_buf());
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all(b"{\"type\":\"prompt\",\"text\":\"hang\"}\n")
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "session")
+            .await
+            .expect("expected session start");
+
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(3), loop_task)
+            .await
+            .expect("drive_loop must exit on EOF")
+            .unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "active turn must be aborted on EOF"
+        );
+    }
+}

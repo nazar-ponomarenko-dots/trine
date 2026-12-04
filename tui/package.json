@@ -1,0 +1,12 @@
+{
+  "name": "trine-tui",
+  "private": true,
+  "type": "module",
+  "module": "index.ts",
+  "dependencies": {
+    "@opentui/core": "^0.9.9"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.5"
+  }
+}

@@ -1,0 +1,63 @@
+[package]
+name = "trine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Compact Rust AI coding harness (Hybrid, Stateless + structured pipeline, Baseline)"
+
+[features]
+default = ["memory"]
+# Включается в Срезе 3 (тянет C-биндинги SQLite + Tree-sitter)
+memory = ["dep:rusqlite", "dep:tree-sitter", "dep:tree-sitter-rust"]
+
+[dependencies]
+# Async runtime & HTTP/SSE (Срез 1+)
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "process", "io-util", "io-std", "fs", "net"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+futures-util = "0.3"
+bytes = "1.12"
+async-trait = "0.1"
+
+# Сериализация, CLI и ошибки (Срез 1+)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tempfile = "3"
+similar = { version = "2", default-features = false, features = ["text"] }
+
+# Файлы, поиск и Hashline (Срез 1-2+)
+xxhash-rust = { version = "0.8.21", features = ["xxh3", "xxh32"] }
+ignore = "0.4.34"
+grep-searcher = "0.1.17"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+globset = "0.4"
+
+# Unix-группы процессов без зомби (см. refs/pty-exec.md)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Опциональные зависимости для Срезов 3-4
+[dependencies.rusqlite]
+version = "0.40"
+features = ["bundled"] # Включает FTS5
+optional = true
+
+[dependencies.tree-sitter]
+version = "0.26"
+optional = true
+
+# Грамматика Rust для tree-sitter 0.26 (зависит только от `tree-sitter-language`).
+[dependencies.tree-sitter-rust]
+version = "0.24"
+optional = true
+
+[dev-dependencies]
+# Для оффлайн mock-SSE тестов без сжигания реальных API
+tokio-test = "0.4"
