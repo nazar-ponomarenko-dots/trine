@@ -213,10 +213,15 @@ pub async fn run_basic_loop(
         };
         let _ = transcript.log("assistant", &text, usage);
         sink.emit(AgentEvent::StepCompleted);
+        // Per-step deltas: the TUI and bench add these up themselves.
+        // Emitting the cumulative total here made their counters grow
+        // quadratically across steps.
         sink.emit(AgentEvent::UsageUpdated {
-            uncached_in: total.input_tokens.saturating_sub(total.cached_input_tokens),
-            cached_in: total.cached_input_tokens,
-            output: total.output_tokens,
+            uncached_in: step_usage
+                .input_tokens
+                .saturating_sub(step_usage.cached_input_tokens),
+            cached_in: step_usage.cached_input_tokens,
+            output: step_usage.output_tokens,
         });
         messages.push(message.clone());
         if stop_reason == StopReason::ToolCalls {

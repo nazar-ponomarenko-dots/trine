@@ -59,6 +59,8 @@ import {
   addFormKeyInput,
   menuKeyInput,
   menuOpen,
+  settingsKeyInput,
+  settingsOpen,
   messageHistoryActive,
   messageKeyExtra,
   openMessageHistory,
@@ -580,6 +582,10 @@ function handleKey(key: KeyEvent): void {
   }
   if (addFormOpen()) {
     addFormKeyInput(key)
+    return
+  }
+  if (settingsOpen()) {
+    settingsKeyInput(key)
     return
   }
   if (menuOpen()) {

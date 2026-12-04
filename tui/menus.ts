@@ -860,12 +860,9 @@ function currentEpochPercent(): number {
   return match ? Number(match[1]) : 80
 }
 
-function settingsMenuItems(): MenuItem[] {
-  const items: MenuItem[] = []
+function settingsEngineItems(): MenuItem[] {
   const dot = (on: boolean) => (on ? "●" : "○")
-  const group = (name: string) => items.push({ name, description: "", header: true, run: () => {} })
-
-  group("ENGINE")
+  const items: MenuItem[] = []
   for (const value of ["basic", "stateless", "hybrid"] as const) {
     const desc =
       value === "basic"
@@ -879,7 +876,7 @@ function settingsMenuItems(): MenuItem[] {
       run: () => {
         status.mode = value
         send({ type: "prompt", text: `/mode ${value}` })
-        refreshSettingsMenu()
+        refreshSettings()
       },
     })
   }
@@ -894,94 +891,340 @@ function settingsMenuItems(): MenuItem[] {
     run: () => {
       status.plan = !status.plan
       send({ type: "prompt", text: "/plan" })
-      refreshSettingsMenu()
+      refreshSettings()
     },
   })
-
-  group("CONTEXT")
-  const epoch = currentEpochPercent()
-  const nextEpoch = EPOCH_PRESETS[(EPOCH_PRESETS.indexOf(epoch) + 1) % EPOCH_PRESETS.length]
-  items.push({
-    name: `◆ hybrid epoch threshold: ${epoch}%`,
-    description: `reset the warm epoch earlier · enter → ${nextEpoch}%`,
-    run: () => {
-      const label = status.profile || "hybrid"
-      status.profile = /\(\d+%\)/.test(label)
-        ? label.replace(/\(\d+%\)/, `(${nextEpoch}%)`)
-        : `hybrid (${nextEpoch}%)`
-      send({ type: "prompt", text: `/epoch ${nextEpoch}` })
-      refreshSettingsMenu()
-    },
-  })
-  items.push({
-    name: "◆ compact context now",
-    description: "handoff: keep the state ledger, drop ephemeral noise",
-    run: () => send({ type: "prompt", text: "/handoff" }),
-  })
-
-  group("APPROVALS")
-  items.push({
-    name: `${status.turbo ? "⚡" : "●"} approvals: ${status.turbo ? "turbo" : "safe"}`,
-    description: "safe asks before bash/write/edit · turbo never asks (shift+tab)",
-    run: () => {
-      status.turbo = !status.turbo
-      send({ type: "turbo" })
-      refreshSettingsMenu()
-    },
-  })
-
-  group("INTERFACE")
-  items.push({
-    name: `${dot(thinkingVisible.value)} thinking stream`,
-    description: "show the model's reasoning deltas in the chat",
-    run: () => {
-      thinkingVisible.value = !thinkingVisible.value
-      refreshSettingsMenu()
-    },
-  })
-  items.push({
-    name: `◆ tool activity: ${toolsMode.value}`,
-    description: "detail of tool lines · cycle detailed → concise → hidden",
-    run: () => {
-      const order: (typeof toolsMode.value)[] = ["detailed", "concise", "hidden"]
-      toolsMode.value = order[(order.indexOf(toolsMode.value) + 1) % order.length]
-      refreshSettingsMenu()
-    },
-  })
-
-  group("MODEL & PROVIDERS")
-  items.push({
-    name: "◆ providers & models…",
-    description: "switch provider/model, discovery, add custom provider",
-    run: () => openModelsMenu(),
-  })
-  items.push({
-    name: "◆ reload config.toml",
-    description: "re-read .trine/config.toml without restarting",
-    run: () => {
-      send({ type: "reload_config" })
-      renderNotice("info", "reloading config.toml…")
-    },
-  })
-
   return items
 }
 
-function refreshSettingsMenu(): void {
-  if (!menu || menu.title !== "settings") return
-  menu.items = settingsMenuItems()
-  renderMenu()
+function settingsContextItems(): MenuItem[] {
+  const epoch = currentEpochPercent()
+  const nextEpoch = EPOCH_PRESETS[(EPOCH_PRESETS.indexOf(epoch) + 1) % EPOCH_PRESETS.length]
+  return [
+    {
+      name: `◆ hybrid epoch threshold: ${epoch}%`,
+      description: `reset the warm epoch earlier · enter → ${nextEpoch}%`,
+      run: () => {
+        const label = status.profile || "hybrid"
+        status.profile = /\(\d+%\)/.test(label)
+          ? label.replace(/\(\d+%\)/, `(${nextEpoch}%)`)
+          : `hybrid (${nextEpoch}%)`
+        send({ type: "prompt", text: `/epoch ${nextEpoch}` })
+        refreshSettings()
+      },
+    },
+    {
+      name: "◆ compact context now",
+      description: "handoff: keep the state ledger, drop ephemeral noise",
+      run: () => send({ type: "prompt", text: "/handoff" }),
+    },
+  ]
+}
+
+function settingsApprovalsItems(): MenuItem[] {
+  return [
+    {
+      name: `${status.turbo ? "⚡" : "●"} approvals: ${status.turbo ? "turbo" : "safe"}`,
+      description: "safe asks before bash/write/edit · turbo never asks (shift+tab)",
+      run: () => {
+        status.turbo = !status.turbo
+        send({ type: "turbo" })
+        refreshSettings()
+      },
+    },
+  ]
+}
+
+function settingsInterfaceItems(): MenuItem[] {
+  return [
+    {
+      name: `${thinkingVisible.value ? "●" : "○"} thinking stream`,
+      description: "show the model's reasoning deltas in the chat",
+      run: () => {
+        thinkingVisible.value = !thinkingVisible.value
+        refreshSettings()
+      },
+    },
+    {
+      name: `◆ tool activity: ${toolsMode.value}`,
+      description: "detail of tool lines · cycle detailed → concise → hidden",
+      run: () => {
+        const order: (typeof toolsMode.value)[] = ["detailed", "concise", "hidden"]
+        toolsMode.value = order[(order.indexOf(toolsMode.value) + 1) % order.length]
+        refreshSettings()
+      },
+    },
+  ]
+}
+
+function settingsModelsItems(): MenuItem[] {
+  return [
+    {
+      name: "◆ providers & models…",
+      description: "switch provider/model, discovery, add custom provider",
+      run: () => {
+        closeSettings()
+        openModelsMenu()
+      },
+    },
+    {
+      name: "◆ reload config.toml",
+      description: "re-read .trine/config.toml without restarting",
+      run: () => {
+        send({ type: "reload_config" })
+        renderNotice("info", "reloading config.toml…")
+        closeSettings()
+      },
+    },
+  ]
+}
+
+const SETTINGS_TABS: { label: string; items: () => MenuItem[] }[] = [
+  { label: "engine", items: settingsEngineItems },
+  { label: "context", items: settingsContextItems },
+  { label: "approvals", items: settingsApprovalsItems },
+  { label: "interface", items: settingsInterfaceItems },
+  { label: "models", items: settingsModelsItems },
+]
+
+const SETTINGS_TABS_WIDTH = 15
+
+interface SettingsPane {
+  root: BoxRenderable
+  tabsBox: BoxRenderable
+  itemsBox: BoxRenderable
+  footerLine: TextRenderable
+  tab: number
+  highlight: number
+  offset: number
+  innerWidth: number
+  visibleRows: number
+}
+
+let settings: SettingsPane | null = null
+
+export function settingsOpen(): boolean {
+  return settings !== null
 }
 
 export function openSettingsMenu(): void {
-  if (menu && menu.title === "settings") {
-    refreshSettingsMenu()
+  if (settings) {
+    refreshSettings()
     return
   }
-  const m = openMenu("settings", "· enter applies · esc close", { width: 84, height: 26 })
-  m.sticky = true
-  m.items = settingsMenuItems()
-  renderMenu()
+  const renderer = views.renderer!
+  const root = new BoxRenderable(renderer, {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    width: 1,
+    height: 1,
+    backgroundColor: C.view,
+    zIndex: 90,
+    flexDirection: "column",
+    paddingLeft: 1,
+    paddingRight: 1,
+    overflow: "hidden",
+    minHeight: 0,
+  })
+  const titleLine = new TextRenderable(renderer, {
+    content: t`${fg(C.violet)(bold("settings"))} ${fg(C.dim)("· ←→ tabs · ↑↓ item · enter applies · esc close")}`,
+    height: 1,
+    wrapMode: "none",
+    truncate: true,
+  })
+  root.add(titleLine)
+  const bodyRow = new BoxRenderable(renderer, {
+    flexDirection: "row",
+    flexGrow: 1,
+    minHeight: 0,
+    overflow: "hidden",
+  })
+  const tabsBox = new BoxRenderable(renderer, {
+    width: SETTINGS_TABS_WIDTH,
+    flexDirection: "column",
+    flexShrink: 0,
+    overflow: "hidden",
+  })
+  const itemsBox = new BoxRenderable(renderer, {
+    flexDirection: "column",
+    flexGrow: 1,
+    minHeight: 0,
+    overflow: "hidden",
+  })
+  bodyRow.add(tabsBox)
+  bodyRow.add(itemsBox)
+  root.add(bodyRow)
+  const footerLine = new TextRenderable(renderer, {
+    content: "",
+    height: 1,
+    wrapMode: "none",
+    truncate: true,
+  })
+  root.add(footerLine)
+  renderer.root.add(root)
+  settings = {
+    root,
+    tabsBox,
+    itemsBox,
+    footerLine,
+    tab: 0,
+    highlight: 0,
+    offset: 0,
+    innerWidth: 80,
+    visibleRows: 12,
+  }
+  views.input?.blur()
+  applySettingsLayout()
+  renderSettings()
+}
+
+function applySettingsLayout(): void {
+  if (!settings) return
+  const { width, height } = termSize()
+  const size = clampOverlaySize({
+    termWidth: width,
+    termHeight: height,
+    desiredWidth: 84,
+    desiredHeight: 22,
+    chromeRows: 6,
+  })
+  settings.root.width = size.boxWidth
+  settings.root.height = size.boxHeight
+  settings.root.left = Math.max(0, Math.floor((width - size.boxWidth) / 2))
+  settings.root.top = Math.max(0, Math.floor((height - size.boxHeight) / 2))
+  settings.innerWidth = Math.max(20, size.boxWidth - 2 - SETTINGS_TABS_WIDTH - 2)
+  // title + footer + paddings eat a few rows; keep at least 4 item rows.
+  settings.visibleRows = Math.max(4, size.boxHeight - 6)
+}
+
+function renderSettings(): void {
+  if (!settings) return
+  const pane = settings
+  const items = SETTINGS_TABS[pane.tab].items()
+
+  for (const child of pane.tabsBox.getChildren()) pane.tabsBox.remove(child)
+  for (let index = 0; index < SETTINGS_TABS.length; index++) {
+    const tab = SETTINGS_TABS[index]
+    const active = index === pane.tab
+    const count = tab.items().length
+    const label = ` ${tab.label.padEnd(SETTINGS_TABS_WIDTH - 3)} `
+    const line = new TextRenderable(views.renderer!, {
+      content: active
+        ? t`${fg(C.bg)(bg(C.violet)(bold(label)))}`
+        : t`${fg(C.muted)(label)}${fg(C.dim)(String(count))}`,
+      height: 1,
+      wrapMode: "none",
+      truncate: true,
+    })
+    const tabIndex = index
+    line.onMouseDown = () => {
+      if (settings && settings.tab !== tabIndex) {
+        settings.tab = tabIndex
+        settings.highlight = 0
+        settings.offset = 0
+        renderSettings()
+      }
+    }
+    pane.tabsBox.add(line)
+  }
+
+  const view = computeViewport(items.length, pane.highlight, pane.visibleRows, pane.offset)
+  pane.highlight = view.selected
+  pane.offset = view.offset
+
+  for (const child of pane.itemsBox.getChildren()) pane.itemsBox.remove(child)
+  for (let index = view.offset; index < view.offset + view.visibleRows && index < items.length; index++) {
+    const item = items[index]
+    const selected = index === view.selected
+    const content = selected
+      ? t`${fg(C.bg)(bg(C.violet)(bold(` ${truncateLine(`${item.name} · ${item.description}`, Math.max(4, pane.innerWidth - 2))} `)))}`
+      : (() => {
+          const nameWidth = Math.max(8, Math.floor(pane.innerWidth * 0.55))
+          const name = truncateLine(item.name, nameWidth)
+          const desc = truncateLine(item.description, Math.max(4, pane.innerWidth - name.length - 3))
+          return t`${fg(C.text)(name)} ${fg(C.muted)(`· ${desc}`)}`
+        })()
+    pane.itemsBox.add(
+      new TextRenderable(views.renderer!, {
+        content,
+        height: 1,
+        wrapMode: "none",
+        truncate: true,
+      }),
+    )
+  }
+
+  const indicator = scrollIndicator(view.selected, view.total, view.offset, view.visibleRows)
+  pane.footerLine.content = t`${fg(C.dim)(indicator)}${fg(C.dim)(`  ${SETTINGS_TABS[pane.tab].label} · ${items.length} item(s)`)}`
+}
+
+function refreshSettings(): void {
+  if (!settings) return
+  renderSettings()
+}
+
+export function closeSettings(): void {
+  if (!settings) return
+  views.renderer!.root.remove(settings.root)
+  settings = null
+  views.input?.focus()
+}
+
+export function settingsKeyInput(key: {
+  name: string
+  sequence?: string
+  ctrl?: boolean
+  meta?: boolean
+}): void {
+  const pane = settings
+  if (!pane) return
+  const total = SETTINGS_TABS[pane.tab].items().length
+  if (key.name === "escape") {
+    closeSettings()
+    return
+  }
+  if (key.name === "left") {
+    pane.tab = (pane.tab + SETTINGS_TABS.length - 1) % SETTINGS_TABS.length
+    pane.highlight = 0
+    pane.offset = 0
+  } else if (key.name === "right" || key.name === "tab") {
+    pane.tab = (pane.tab + 1) % SETTINGS_TABS.length
+    pane.highlight = 0
+    pane.offset = 0
+  } else if (key.name === "up") {
+    pane.highlight = moveSelection(pane.highlight, total, -1)
+  } else if (key.name === "down") {
+    pane.highlight = moveSelection(pane.highlight, total, 1)
+  } else if (key.name === "home") {
+    pane.highlight = homeSelection(total)
+  } else if (key.name === "end") {
+    pane.highlight = endSelection(total)
+  } else if (key.name === "return" || key.name === "enter") {
+    const items = SETTINGS_TABS[pane.tab].items()
+    const chosen = items[pane.highlight]
+    if (chosen) {
+      chosen.run()
+      if (settings) renderSettings()
+      return
+    }
+  } else if (
+    key.sequence &&
+    key.sequence.length === 1 &&
+    key.sequence >= "a" &&
+    key.sequence <= "z" &&
+    !key.ctrl &&
+    !key.meta
+  ) {
+    // Jump to the first tab whose label starts with the typed letter.
+    const index = SETTINGS_TABS.findIndex((tab) => tab.label.startsWith(key.sequence!))
+    if (index >= 0) {
+      pane.tab = index
+      pane.highlight = 0
+      pane.offset = 0
+    }
+  }
+  renderSettings()
 }
 
 interface Approval {

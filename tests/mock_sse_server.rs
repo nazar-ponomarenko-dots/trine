@@ -575,10 +575,17 @@ struct RecordingSink {
     names: Mutex<Vec<String>>,
     text: Mutex<String>,
     tools: Mutex<Vec<String>>,
+    last_usage: Mutex<Option<(u64, u64)>>,
 }
 
 impl EventSink for RecordingSink {
     fn emit(&self, event: AgentEvent) {
+        if let AgentEvent::UsageUpdated {
+            uncached_in, output, ..
+        } = &event
+        {
+            *self.last_usage.lock().unwrap() = Some((*uncached_in, *output));
+        }
         let name = match &event {
             AgentEvent::SessionStarted { .. } => "SessionStarted",
             AgentEvent::TextDelta(_) => "TextDelta",
@@ -776,6 +783,15 @@ async fn test_slice1_e2e_read_edit_loop() {
         );
     }
     assert!(sink.text.lock().unwrap().contains("Fixed typo."));
+    // Usage events must be per-step deltas, not cumulative totals: the sink
+    // (TUI, bench) adds them up itself. Turn 1 reported 12/5, turn 2 — 9/3,
+    // so the last event must be the second step's 9/3, not the sum 21/8.
+    let (uncached_in, output) = sink.last_usage.lock().unwrap().expect("usage seen");
+    assert_eq!(
+        (uncached_in, output),
+        (9, 3),
+        "usage events must stay per-step, got cumulative {uncached_in}/{output}"
+    );
 }
 
 #[tokio::test]
