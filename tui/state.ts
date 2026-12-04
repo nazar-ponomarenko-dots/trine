@@ -45,6 +45,7 @@ export const status = {
   plan: false,
   busySince: 0,
   rate: 0,
+  budgetLevel: 0,
   showStats: false,
   turnIn: 0,
   turnOut: 0,
@@ -921,10 +922,16 @@ export function renderHeader(): void {
           : "loop"
     const queued = status.queued > 0 ? ` · queued ${status.queued}` : ""
     const plan = status.plan ? " · plan" : ""
+    // Budget degradation ladder (src/core/context.rs BUDGET_DEGRADE_PERCENT):
+    // level 0 = full budget; level 1+ means the model overflowed its context.
+    const budget =
+      status.budgetLevel > 0
+        ? ` · budget ${[100, 75, 50, 38, 25][Math.min(status.budgetLevel, 4)]}%`
+        : ""
     const turnIn = Math.max(0, status.totalIn - status.turnIn)
     const turnOut = Math.max(0, status.totalOut - status.turnOut)
     const extra = status.showStats ? ` · turn +${fmtTokens(turnIn)}/+${fmtTokens(turnOut)}` : ""
-    stats.content = t`${fg(C.violet)(detail)}${fg(C.dim)(" · ")}${fg(C.muted)(`step +${fmtTokens(status.stepIn)}/+${fmtTokens(status.stepOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`total ${fmtTokens(status.totalIn)}/${fmtTokens(status.totalOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`cached ${fmtTokens(status.totalCached)}`)}${queued ? fg(C.yellow)(queued) : ""}${plan ? fg(C.violet)(plan) : ""}${extra ? fg(C.dim)(extra) : ""}`
+    stats.content = t`${fg(C.violet)(detail)}${budget ? fg(C.yellow)(budget) : ""}${fg(C.dim)(" · ")}${fg(C.muted)(`step +${fmtTokens(status.stepIn)}/+${fmtTokens(status.stepOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`total ${fmtTokens(status.totalIn)}/${fmtTokens(status.totalOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`cached ${fmtTokens(status.totalCached)}`)}${queued ? fg(C.yellow)(queued) : ""}${plan ? fg(C.violet)(plan) : ""}${extra ? fg(C.dim)(extra) : ""}`
   }
 }
 

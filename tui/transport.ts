@@ -117,6 +117,7 @@ const handlers: Record<string, Handler> = {
     status.mode = String(event.mode ?? status.mode)
     status.route = String(event.model ?? "")
     status.handshaken = true
+    status.budgetLevel = 0
     renderStatus()
     renderComposerStatus()
   },
@@ -136,6 +137,10 @@ const handlers: Record<string, Handler> = {
   context(event) {
     const lines = (event.lines ?? []).map(String)
     renderContextPanel(lines)
+  },
+  context_stats(event) {
+    status.budgetLevel = Number(event.budget_level ?? 0)
+    renderStatus()
   },
   epoch_compacted(event) {
     renderEpochCompacted(Number(event.epoch ?? 0), String(event.reason ?? ""))
