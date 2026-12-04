@@ -166,6 +166,13 @@ impl Epoch {
     }
 }
 
+/// Replay budget scaled to the active model window: ~1/16 of the window in
+/// chars, clamped so tiny local models keep at least 2k and huge remote
+/// windows do not balloon past 32k. Matches the previous 8k default at 128k.
+fn replay_budget_chars(window: usize) -> usize {
+    (window / 16).clamp(2_000, 32_000)
+}
+
 pub async fn run_hybrid_loop(
     provider: &dyn LlmProvider,
     registry: &ToolRegistry,
@@ -181,9 +188,19 @@ pub async fn run_hybrid_loop(
         mode: "hybrid".to_string(),
         model: config.model.clone(),
     });
+    // Resolve the model profile/window first so the replay budget follows it:
+    // a 128k remote model gets a generous tail of prior dialogue, a 16k local
+    // model gets only a thin one.
+    let profile = crate::core::model_profiles::resolve_model_profile(
+        &config.model,
+        Some(provider.capabilities().max_context_tokens),
+        provider.is_local(),
+        &config.model_profiles,
+    );
+    let window = config.effective_window(&profile);
     let history = crate::core::transcript::replay_history(
         transcript.path(),
-        crate::core::transcript::REPLAY_BUDGET_CHARS,
+        replay_budget_chars(window),
     );
     let _ = transcript.log("user", prompt, None);
 
@@ -192,13 +209,6 @@ pub async fn run_hybrid_loop(
         .clone()
         .unwrap_or_else(|| default_hybrid_header(&config.workspace_root));
     let tools = registry.definitions();
-    let profile = crate::core::model_profiles::resolve_model_profile(
-        &config.model,
-        Some(provider.capabilities().max_context_tokens),
-        provider.is_local(),
-        &config.model_profiles,
-    );
-    let window = config.effective_window(&profile);
     // Degradation ladder: a context overflow shrinks the epoch threshold
     // (and forces a compaction) instead of blindly retrying the same tape.
     let mut overflow_level = 0usize;
@@ -1189,6 +1199,16 @@ mod tests {
         let local = HybridConfig::new("qwen2.5-coder:7b", "/tmp");
         let small = crate::core::model_profiles::builtin_profile("qwen2.5-coder:7b", true).unwrap();
         assert_eq!(local.effective_window(&small), small.context_window);
+    }
+
+    #[test]
+    fn replay_budget_scales_with_window_and_clamps() {
+        // 128k remote → the historical 8k default.
+        assert_eq!(replay_budget_chars(128_000), 8_000);
+        // Tiny local windows hit the 2k floor.
+        assert_eq!(replay_budget_chars(8_000), 2_000);
+        // Huge windows are capped at 32k.
+        assert_eq!(replay_budget_chars(1_000_000), 32_000);
     }
 
     #[test]
