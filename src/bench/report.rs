@@ -23,6 +23,15 @@ pub struct BenchResult {
     pub loops_detected: usize,
     pub provider_switches: usize,
     pub epoch_compactions: u32,
+    /// Mean assembled packet size in tokens (0 for runs without ContextStats).
+    #[serde(default)]
+    pub avg_packet_tokens: u64,
+    /// Largest assembled packet observed in the run.
+    #[serde(default)]
+    pub peak_packet_tokens: u64,
+    /// Steps that ran on a degraded (sub-peak) packet budget.
+    #[serde(default)]
+    pub budget_degraded_steps: u32,
     pub error: Option<String>,
 }
 
@@ -45,6 +54,9 @@ impl From<&BenchRunRow> for BenchResult {
             loops_detected: row.loops_detected,
             provider_switches: 0,
             epoch_compactions: row.epoch_compactions,
+            avg_packet_tokens: 0,
+            peak_packet_tokens: 0,
+            budget_degraded_steps: 0,
             error: None,
         }
     }
@@ -71,8 +83,8 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
     }
 
     let mut out = String::from(
-        "| Scenario | Model | Mode | Runs | Pass% | Avg Time (ms) | Uncached In | Cached In | Out | Cost $ | Steps | Loops | Epoch↺ |\n\
-         |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Scenario | Model | Mode | Runs | Pass% | Avg Time (ms) | Uncached In | Cached In | Out | Cost $ | Steps | Loops | Epoch↺ | Ctx avg/peak | Degraded |\n\
+         |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for ((scene, model, mode), rows) in groups {
         let count = rows.len() as f64;
@@ -86,8 +98,19 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
         let steps: usize = rows.iter().map(|r| r.steps).sum();
         let loops: usize = rows.iter().map(|r| r.loops_detected).sum();
         let epochs: u32 = rows.iter().map(|r| r.epoch_compactions).sum();
+        let packet_sum: u64 = rows.iter().map(|r| r.avg_packet_tokens).sum();
+        let packet_runs: u64 = rows
+            .iter()
+            .map(|r| u64::from(r.peak_packet_tokens > 0))
+            .sum();
+        let peak = rows.iter().map(|r| r.peak_packet_tokens).max().unwrap_or(0);
+        let ctx = packet_sum
+            .checked_div(packet_runs)
+            .map(|avg| format!("~{avg}/{peak}"))
+            .unwrap_or_else(|| "—".to_string());
+        let degraded: u32 = rows.iter().map(|r| r.budget_degraded_steps).sum();
         out.push_str(&format!(
-            "| {scene} | {model} | {mode} | {} | {pass_pct:.1}% | {avg_ms:.0} | {uncached} | {cached} | {output} | {cost:.4} | {steps} | {loops} | {epochs} |\n",
+            "| {scene} | {model} | {mode} | {} | {pass_pct:.1}% | {avg_ms:.0} | {uncached} | {cached} | {output} | {cost:.4} | {steps} | {loops} | {epochs} | {ctx} | {degraded} |\n",
             rows.len()
         ));
     }
@@ -96,11 +119,11 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
 
 pub fn render_csv(results: &[BenchResult]) -> String {
     let mut out = String::from(
-        "run_id,task_id,mode,model_preset,passed,wall_clock_ms,uncached_in,cached_in,output_tokens,cost_usd,steps,tool_calls,failed_edits,loops_detected,provider_switches,epoch_compactions\n",
+        "run_id,task_id,mode,model_preset,passed,wall_clock_ms,uncached_in,cached_in,output_tokens,cost_usd,steps,tool_calls,failed_edits,loops_detected,provider_switches,epoch_compactions,avg_packet_tokens,peak_packet_tokens,budget_degraded_steps\n",
     );
     for r in results {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{:.6},{},{},{},{},{},{},{},{},{}\n",
             csv_cell(&r.run_id),
             csv_cell(&r.task_id),
             csv_cell(&r.mode),
@@ -117,6 +140,9 @@ pub fn render_csv(results: &[BenchResult]) -> String {
             r.loops_detected,
             r.provider_switches,
             r.epoch_compactions,
+            r.avg_packet_tokens,
+            r.peak_packet_tokens,
+            r.budget_degraded_steps,
         ));
     }
     out
@@ -172,6 +198,9 @@ mod tests {
             loops_detected: 0,
             provider_switches: 0,
             epoch_compactions: 0,
+            avg_packet_tokens: 0,
+            peak_packet_tokens: 0,
+            budget_degraded_steps: 0,
             error: None,
         }
     }

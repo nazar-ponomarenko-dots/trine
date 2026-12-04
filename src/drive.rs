@@ -71,6 +71,7 @@ pub struct DriveSink {
     usage: Mutex<(u64, u64, u64)>,
     steps_total: AtomicU64,
     epoch_steps: AtomicU64,
+    context_stats: Mutex<Option<crate::core::context::ContextStats>>,
 }
 
 impl DriveSink {
@@ -87,6 +88,7 @@ impl DriveSink {
                 usage: Mutex::new((0, 0, 0)),
                 steps_total: AtomicU64::new(0),
                 epoch_steps: AtomicU64::new(0),
+                context_stats: Mutex::new(None),
             }),
             rx,
         )
@@ -135,6 +137,13 @@ impl DriveSink {
 
     fn reset_epoch_steps(&self) {
         self.epoch_steps.store(0, Ordering::Relaxed);
+    }
+
+    fn last_context_stats(&self) -> Option<crate::core::context::ContextStats> {
+        self.context_stats
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 }
 
@@ -232,6 +241,20 @@ impl EventSink for DriveSink {
                 self.steps_total.fetch_add(1, Ordering::Relaxed);
                 self.epoch_steps.fetch_add(1, Ordering::Relaxed);
                 return;
+            }
+            AgentEvent::ContextStats(stats) => {
+                if let Ok(mut slot) = self.context_stats.lock() {
+                    *slot = Some(stats.clone());
+                }
+                json!({
+                    "type": "context_stats",
+                    "step": stats.step,
+                    "window_tokens": stats.window_tokens,
+                    "packet_budget": stats.packet_budget,
+                    "packet_used_tokens": stats.packet_used_tokens,
+                    "budget_level": stats.budget_level,
+                    "slices": stats.slices,
+                })
             }
             AgentEvent::TurnFinished => {
                 self.committed.store(true, Ordering::SeqCst);
@@ -1647,8 +1670,21 @@ fn context_report(
     } else {
         "safe (ask)"
     };
-    let lines = vec![
+    let profile = crate::core::model_profiles::resolve_model_profile(
+        model,
+        Some(provider.capabilities().max_context_tokens),
+        provider.is_local(),
+        &Config::load().model_profiles,
+    );
+    let mut lines = vec![
         format!("mode: {label} · {approval}"),
+        format!(
+            "model: {model} · window {} · max out {} · tools {} · cache {}",
+            profile.context_window,
+            profile.max_output_tokens,
+            if profile.supports_tools { "yes" } else { "no" },
+            if profile.supports_prompt_cache { "yes" } else { "no" },
+        ),
         format!(
             "ledger: ~{tokens} tokens ({chars} chars) · recent reads: {}",
             recent_reads
@@ -1664,6 +1700,21 @@ fn context_report(
             "usage: uncached {uncached} · cached {cached} · output {output} · cost {cost_text}"
         ),
     ];
+    if let Some(stats) = sink.last_context_stats() {
+        let tiers = stats
+            .slices
+            .iter()
+            .map(|tier| format!("{}={}×{}", tier.tier, tier.count, tier.tokens))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "last packet: step {} · budget {} · used ~{} tokens · level {}",
+            stats.step, stats.packet_budget, stats.packet_used_tokens, stats.budget_level,
+        ));
+        if !tiers.is_empty() {
+            lines.push(format!("tiers: {tiers}"));
+        }
+    }
     json!({"type": "context", "lines": lines, "label": label})
 }
 

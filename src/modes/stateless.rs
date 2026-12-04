@@ -377,6 +377,9 @@ pub async fn run_stateless_loop_with_memory(
                     &directive,
                     budget,
                 );
+                sink.emit(AgentEvent::ContextStats(
+                    packet.context_stats(step_id, window_tokens, budget_level),
+                ));
                 let mut request = packet.into_provider_request(
                     config.model.clone(),
                     tools.clone(),

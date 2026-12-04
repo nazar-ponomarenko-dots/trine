@@ -172,6 +172,9 @@ async fn run_single(task: &BenchTask, mode: BenchMode, model: &BenchModelSpec) -
                 loops_detected: 0,
                 provider_switches: 0,
                 epoch_compactions: 0,
+                avg_packet_tokens: 0,
+                peak_packet_tokens: 0,
+                budget_degraded_steps: 0,
                 error: Some(format!("sandbox setup failed: {e}")),
             };
         }
@@ -199,6 +202,9 @@ async fn run_single(task: &BenchTask, mode: BenchMode, model: &BenchModelSpec) -
                 loops_detected: 0,
                 provider_switches: 0,
                 epoch_compactions: 0,
+                avg_packet_tokens: 0,
+                peak_packet_tokens: 0,
+                budget_degraded_steps: 0,
                 error: Some(format!("transcript failed: {e}")),
             };
         }
@@ -323,6 +329,13 @@ async fn run_single(task: &BenchTask, mode: BenchMode, model: &BenchModelSpec) -
         loops_detected: metrics.loops_detected,
         provider_switches: metrics.provider_switches,
         epoch_compactions: metrics.epoch_compactions,
+        avg_packet_tokens: if metrics.packet_samples > 0 {
+            metrics.packet_tokens_sum / u64::from(metrics.packet_samples)
+        } else {
+            0
+        },
+        peak_packet_tokens: metrics.peak_packet_tokens,
+        budget_degraded_steps: metrics.budget_degraded_steps,
         error: run_err,
     }
 }

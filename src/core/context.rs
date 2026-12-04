@@ -498,6 +498,72 @@ pub struct StepPacket {
     pub token_budget: usize,
 }
 
+/// Per-step breakdown of the assembled context packet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextStats {
+    pub step: u32,
+    pub window_tokens: usize,
+    pub packet_budget: usize,
+    pub packet_used_tokens: usize,
+    /// Index into the degradation ladder: 0 = peak budget.
+    pub budget_level: usize,
+    pub header_tokens: usize,
+    pub ledger_tokens: usize,
+    pub directive_tokens: usize,
+    pub slice_count: usize,
+    pub slices: Vec<SliceTierStat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SliceTierStat {
+    pub tier: String,
+    pub count: usize,
+    pub tokens: usize,
+}
+
+impl StepPacket {
+    pub fn context_stats(&self, step: u32, window_tokens: usize, budget_level: usize) -> ContextStats {
+        let header_tokens = estimate_tokens(&self.static_header);
+        let ledger_tokens = estimate_tokens(&self.ledger.render_compact());
+        let directive_tokens = estimate_tokens(&self.step_directive);
+        let mut tiers: Vec<SliceTierStat> = ContextTier::ALL
+            .iter()
+            .map(|tier| SliceTierStat {
+                tier: tier.label().to_string(),
+                count: 0,
+                tokens: 0,
+            })
+            .collect();
+        let mut slice_tokens = 0usize;
+        for slice in &self.slices {
+            let tokens = estimate_tokens(&slice.render());
+            slice_tokens += tokens;
+            if let Some(stat) = tiers
+                .iter_mut()
+                .find(|stat| stat.tier == slice.tier().label())
+            {
+                stat.count += 1;
+                stat.tokens += tokens;
+            }
+        }
+        ContextStats {
+            step,
+            window_tokens,
+            packet_budget: self.token_budget,
+            packet_used_tokens: header_tokens
+                + ledger_tokens
+                + directive_tokens
+                + slice_tokens,
+            budget_level,
+            header_tokens,
+            ledger_tokens,
+            directive_tokens,
+            slice_count: self.slices.len(),
+            slices: tiers.into_iter().filter(|stat| stat.count > 0).collect(),
+        }
+    }
+}
+
 impl StepPacket {
     pub fn render_user_message(&self) -> String {
         let mut out = String::new();
@@ -796,6 +862,43 @@ mod tests {
             packet.slices.last(),
             Some(ContextSlice::RagNote { .. })
         ));
+    }
+
+    #[test]
+    fn context_stats_break_down_tiers_and_totals() {
+        let ledger = StateLedger::new("t", "fix foo");
+        let slices = vec![
+            file_slice("src/lib.rs", "fn a() {}"),
+            ContextSlice::CommandTail {
+                command: "cargo test".into(),
+                exit_code: 1,
+                tail: "boom".into(),
+                artifact_path: None,
+            },
+            ContextSlice::RagNote {
+                source: "memory".into(),
+                relevance: 0.5,
+                text: "note".into(),
+            },
+        ];
+        let packet = ContextAssembler::new(BudgetProfile::Balanced)
+            .assemble("HEADER", &ledger, slices, "go");
+        let stats = packet.context_stats(7, 128_000, 2);
+        assert_eq!(stats.step, 7);
+        assert_eq!(stats.window_tokens, 128_000);
+        assert_eq!(stats.budget_level, 2);
+        assert_eq!(stats.packet_budget, packet.token_budget);
+        assert_eq!(stats.slice_count, 3);
+        assert!(stats.packet_used_tokens > 0);
+        for stat in &stats.slices {
+            assert!(stat.count > 0);
+            assert!(stat.tokens > 0);
+        }
+        let tier_tokens: usize = stats.slices.iter().map(|s| s.tokens).sum();
+        assert_eq!(
+            tier_tokens + stats.header_tokens + stats.ledger_tokens + stats.directive_tokens,
+            stats.packet_used_tokens
+        );
     }
 
     #[test]

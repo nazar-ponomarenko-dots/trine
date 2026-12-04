@@ -59,6 +59,7 @@ pub enum AgentEvent {
         reason: String,
     },
     StepCompleted,
+    ContextStats(crate::core::context::ContextStats),
 }
 
 pub trait EventSink: Send + Sync {
@@ -238,6 +239,7 @@ impl EventSink for CliEventSink {
                 eprintln!("[epoch {epoch}] compacted ({reason})");
             }
             AgentEvent::StepCompleted => {}
+            AgentEvent::ContextStats(_) => {}
             AgentEvent::TurnFinished => {
                 self.close_open_line();
                 println!("[turn finished]");

@@ -17,6 +17,13 @@ pub struct RunMetrics {
     pub loops_detected: usize,
     pub provider_switches: usize,
     pub epoch_compactions: u32,
+    /// Sum of per-step assembled packet tokens (for the average).
+    pub packet_tokens_sum: u64,
+    pub packet_samples: u32,
+    /// Largest assembled packet observed.
+    pub peak_packet_tokens: u64,
+    /// Steps that ran on a degraded (sub-peak) packet budget.
+    pub budget_degraded_steps: u32,
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +139,15 @@ impl EventSink for MetricsEventSink {
                 }
                 AgentEvent::EpochCompacted { .. } => {
                     st.metrics.epoch_compactions += 1;
+                }
+                AgentEvent::ContextStats(stats) => {
+                    st.metrics.packet_samples += 1;
+                    st.metrics.packet_tokens_sum += stats.packet_used_tokens as u64;
+                    st.metrics.peak_packet_tokens =
+                        st.metrics.peak_packet_tokens.max(stats.packet_used_tokens as u64);
+                    if stats.budget_level > 0 {
+                        st.metrics.budget_degraded_steps += 1;
+                    }
                 }
                 _ => {}
             }
@@ -251,6 +267,28 @@ mod tests {
         let local = ModelPricing::builtin_for_model("ollama/nemotron-3.5-bolt:e4b")
             .expect("ollama is priced as free");
         assert_eq!(local.estimate_cost_usd(5_000, 5_000, 5_000), 0.0);
+    }
+
+    #[test]
+    fn metrics_sink_tracks_context_stats() {
+        use crate::core::context::{ContextStats, SliceTierStat};
+        let sink = MetricsEventSink::new(false);
+        for (used, level) in [(1_000usize, 0usize), (2_000, 0), (800, 1)] {
+            sink.emit(AgentEvent::ContextStats(ContextStats {
+                packet_used_tokens: used,
+                budget_level: level,
+                slices: vec![SliceTierStat {
+                    tier: "recent".into(),
+                    count: 1,
+                    tokens: used,
+                }],
+                ..ContextStats::default()
+            }));
+        }
+        let m = sink.snapshot();
+        assert_eq!(m.packet_samples, 3);
+        assert_eq!(m.peak_packet_tokens, 2_000);
+        assert_eq!(m.budget_degraded_steps, 1);
     }
 
     #[test]

@@ -594,6 +594,7 @@ impl EventSink for RecordingSink {
             AgentEvent::TodosUpdated { .. } => "TodosUpdated",
             AgentEvent::EpochCompacted { .. } => "EpochCompacted",
             AgentEvent::StepCompleted => "StepCompleted",
+            AgentEvent::ContextStats(_) => "ContextStats",
             AgentEvent::TurnFinished => "TurnFinished",
         };
         self.names.lock().unwrap().push(name.to_string());
