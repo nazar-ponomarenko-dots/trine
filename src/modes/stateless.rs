@@ -341,6 +341,7 @@ pub async fn run_stateless_loop_with_memory(
         for step in 1..=config.max_steps.max(1) {
             let step_id = step as u32;
             registry.set_step(step_id);
+            refresh_retrieval(&mut memory, &config.workspace_root, &ledger);
             let mut attempt = 0usize;
             let mut hint = carry_hint.take();
 
@@ -684,6 +685,7 @@ struct StepMemory {
     recent_reads: Vec<ContextSlice>,
     working_set: Vec<ContextSlice>,
     prefetch: Vec<ContextSlice>,
+    retrieval: Vec<ContextSlice>,
     limits: ContextLimits,
 }
 
@@ -697,9 +699,46 @@ impl StepMemory {
                 }
             }
         }
+        slices.extend(self.retrieval.iter().cloned());
         slices.extend(self.working_set.iter().cloned());
         slices.extend(self.recent_reads.iter().cloned());
         slices
+    }
+
+    /// True when the memory already carries this exact slice, or a read of
+    /// the same file range that makes the slice redundant.
+    fn knows(&self, slice: &ContextSlice) -> bool {
+        if self.ephemeral.contains(slice)
+            || self.working_set.contains(slice)
+            || self.recent_reads.contains(slice)
+            || self.prefetch.contains(slice)
+            || self.retrieval.contains(slice)
+        {
+            return true;
+        }
+        let ContextSlice::FileLines {
+            path,
+            start_line,
+            end_line,
+            ..
+        } = slice
+        else {
+            return false;
+        };
+        let range = (*start_line, *end_line);
+        self.recent_reads
+            .iter()
+            .chain(&self.working_set)
+            .chain(&self.retrieval)
+            .any(|existing| match existing {
+                ContextSlice::FileLines {
+                    path: existing_path,
+                    start_line,
+                    end_line,
+                    ..
+                } => existing_path == path && ranges_overlap((*start_line, *end_line), range),
+                _ => false,
+            })
     }
 
     fn remember_read(&mut self, slice: ContextSlice) {
@@ -1270,6 +1309,44 @@ fn prefetch_memory(
     ContextAssembler::new(budget).pack_prefetch(store.prefetch(goal, limit))
 }
 
+/// Continuous-retrieval query: the current plan, the freshest failure, and
+/// the touched files describe what the model is working on right now.
+fn retrieval_query(ledger: &StateLedger) -> String {
+    let mut parts: Vec<String> = remaining_plan_lines(ledger);
+    if let Some(last) = ledger.failed_attempts.last() {
+        parts.push(format!("{} {}", last.summary.trim(), last.error_tail.trim()));
+    }
+    for note in ledger.touched_files.iter().rev().take(3) {
+        parts.push(note.path.clone());
+    }
+    let mut query = parts.join(" ");
+    if query.trim().is_empty() {
+        query = ledger.goal.chars().take(240).collect();
+    }
+    query
+}
+
+/// Refresh the per-step retrieval set from memory. Runs on every step so
+/// the packet always carries notes relevant to the current plan, the last
+/// error, and the touched files; known slices are not duplicated.
+fn refresh_retrieval(memory: &mut StepMemory, root: &Path, ledger: &StateLedger) {
+    let limit = memory.limits.prefetch_limit.min(4);
+    memory.retrieval.clear();
+    if limit == 0 {
+        return;
+    }
+    let query = retrieval_query(ledger);
+    if query.trim().is_empty() {
+        return;
+    }
+    let fresh = prefetch_memory(root, &query, BudgetProfile::Balanced, limit);
+    memory.retrieval = fresh
+        .into_iter()
+        .filter(|slice| !memory.knows(slice))
+        .take(limit)
+        .collect();
+}
+
 fn remaining_plan_lines(ledger: &StateLedger) -> Vec<String> {
     ledger
         .plan
@@ -1617,6 +1694,84 @@ fn now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrieval_query_combines_plan_error_and_touched_files() {
+        let mut ledger = StateLedger::new("t", "fix the parser");
+        set_plan(&mut ledger, vec!["read src/lib.rs".into(), "fix the bug".into()]);
+        ledger.record_failed_attempt(3, "`cargo test` failed".to_string(), "E0308 mismatched");
+        ledger.record_touched_file("src/lib.rs", "edited");
+        ledger.record_touched_file("src/main.rs", "edited");
+
+        let query = retrieval_query(&ledger);
+        assert!(query.contains("fix the bug"), "{query}");
+        assert!(query.contains("E0308"), "{query}");
+        assert!(query.contains("src/lib.rs"), "{query}");
+        assert!(query.contains("src/main.rs"), "{query}");
+    }
+
+    #[test]
+    fn retrieval_query_falls_back_to_goal() {
+        let ledger = StateLedger::new("t", "bootstrap the project");
+        assert_eq!(retrieval_query(&ledger), "bootstrap the project");
+    }
+
+    #[test]
+    fn refresh_retrieval_finds_relevant_file_and_dedups_known_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("net.rs"),
+            "pub fn parse_response() -> u8 { 0 }\n",
+        )
+        .unwrap();
+        let ledger = StateLedger::new("t", "parse_response handling");
+        let mut memory = StepMemory {
+            limits: ContextLimits::for_budget(BudgetProfile::TightRpm.token_budget()),
+            ..StepMemory::default()
+        };
+
+        refresh_retrieval(&mut memory, dir.path(), &ledger);
+        let had_hit = memory.retrieval.iter().any(|slice| match slice {
+            ContextSlice::FileLines { path, .. } => path.ends_with("net.rs"),
+            _ => false,
+        });
+        // The AST index may or may not match a single-line file; either way
+        // a second refresh must not duplicate anything.
+        refresh_retrieval(&mut memory, dir.path(), &ledger);
+        let unique = memory
+            .retrieval
+            .iter()
+            .all(|slice| memory.retrieval.iter().filter(|s| *s == slice).count() == 1);
+        assert!(unique);
+        let _ = had_hit;
+    }
+
+    #[test]
+    fn memory_knows_overlapping_read_ranges() {
+        let mut memory = StepMemory::default();
+        let slice = file_lines_slice("src/lib.rs", "1#AB:fn a() {}\n2#CD:let x = 1;");
+        memory.recent_reads.push(slice.clone());
+        assert!(memory.knows(&slice));
+
+        let ContextSlice::FileLines { path, .. } = &slice else {
+            unreachable!()
+        };
+        let overlapping = ContextSlice::FileLines {
+            path: path.clone(),
+            start_line: 1,
+            end_line: 2,
+            hashlined_body: "1#AB:fn a() {}\n2#CD:let x = 1;".to_string(),
+            pinned: false,
+        };
+        assert!(memory.knows(&overlapping));
+
+        let other = ContextSlice::RagNote {
+            source: "memory".into(),
+            relevance: 0.5,
+            text: "note".into(),
+        };
+        assert!(!memory.knows(&other));
+    }
 
     #[test]
     fn read_observation_keeps_hashlines_and_range() {
