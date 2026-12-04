@@ -160,12 +160,15 @@ pub fn build_provider_with_key(
         .clone()
         .unwrap_or_else(|| cfg.kind.default_base_url().to_string());
     let idle_timeout = Duration::from_secs(cfg.timeout_idle_secs.max(1));
+    let context_model = cfg.model.as_deref().unwrap_or(&cfg.default_model);
+    let max_context_tokens = cfg.context_tokens_for(context_model);
     let provider: Arc<dyn LlmProvider> = match cfg.kind {
         crate::core::types::ProviderKind::OpenAiCompat => Arc::new(
             OpenAiProvider::with_config(OpenAiConfig {
                 base_url,
                 api_key,
                 idle_timeout,
+                max_context_tokens,
                 rpm_limit: cfg.rpm_limit,
                 tpm_limit: cfg.tpm_limit,
                 ..OpenAiConfig::default()
@@ -177,6 +180,7 @@ pub fn build_provider_with_key(
                 base_url,
                 api_key,
                 idle_timeout,
+                max_context_tokens,
                 rpm_limit: cfg.rpm_limit,
                 tpm_limit: cfg.tpm_limit,
                 ..GeminiConfig::default()
@@ -189,6 +193,7 @@ pub fn build_provider_with_key(
                 api_key,
                 beta: cfg.anthropic_beta.clone(),
                 idle_timeout,
+                max_context_tokens,
                 rpm_limit: cfg.rpm_limit,
                 tpm_limit: cfg.tpm_limit,
                 ..AnthropicConfig::default()

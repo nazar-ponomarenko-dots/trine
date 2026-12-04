@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -266,6 +267,8 @@ struct Settings {
     tpm_limit: Option<u32>,
     anthropic_beta: Option<String>,
     models: Vec<String>,
+    max_context_tokens: Option<usize>,
+    model_context_tokens: HashMap<String, usize>,
 }
 
 impl Settings {
@@ -282,6 +285,8 @@ impl Settings {
             anthropic_beta: self.anthropic_beta.clone(),
             model: Some(self.model.clone()),
             models: self.models.clone(),
+            max_context_tokens: self.max_context_tokens,
+            model_context_tokens: self.model_context_tokens.clone(),
         }
     }
 }
@@ -741,6 +746,8 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 oracle,
                 temperature: None,
                 num_ctx: None,
+                max_packet_tokens: cfg.modes.stateless.max_packet_tokens,
+                reserve_output_tokens: cfg.modes.stateless.reserve_output_tokens,
             };
             run_stateless_loop(
                 provider.as_ref(),
@@ -789,6 +796,8 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
     let mut tpm_limit = None;
     let mut anthropic_beta = None;
     let mut models = Vec::new();
+    let mut max_context_tokens = None;
+    let mut model_context_tokens = HashMap::new();
 
     let provider_name = args.provider.clone().or_else(|| {
         if cfg.default_provider.is_empty() {
@@ -816,6 +825,8 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
                 tpm_limit = provider.tpm_limit;
                 anthropic_beta = provider.anthropic_beta.clone();
                 models = provider.models.clone();
+                max_context_tokens = provider.max_context_tokens;
+                model_context_tokens = provider.model_context_tokens.clone();
             }
             None if args.provider.is_some() => {
                 return Err(format!("provider `{name}` is not configured"));
@@ -858,6 +869,8 @@ fn resolve(args: &RunArgs) -> Result<(Resolved, Config), String> {
         tpm_limit,
         anthropic_beta,
         models,
+        max_context_tokens,
+        model_context_tokens,
     };
     Ok((
         Resolved {

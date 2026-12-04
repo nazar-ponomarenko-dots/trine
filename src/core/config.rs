@@ -24,6 +24,8 @@ pub struct ProviderConfig {
     pub anthropic_beta: Option<String>,
     pub model: Option<String>,
     pub models: Vec<String>,
+    pub max_context_tokens: Option<usize>,
+    pub model_context_tokens: HashMap<String, usize>,
 }
 
 impl ProviderConfig {
@@ -46,7 +48,21 @@ impl ProviderConfig {
             anthropic_beta: None,
             model: None,
             models: Vec::new(),
+            max_context_tokens: None,
+            model_context_tokens: HashMap::new(),
         }
+    }
+
+    /// Context window for a concrete model: per-model override, then the
+    /// provider override, then an automatic default for the provider kind.
+    pub fn context_tokens_for(&self, model: &str) -> usize {
+        self.model_context_tokens
+            .get(model)
+            .copied()
+            .or(self.max_context_tokens)
+            .unwrap_or_else(|| {
+                default_context_tokens(self.kind, self.base_url.as_deref().unwrap_or_default())
+            })
     }
 
     pub fn api_key(&self) -> Option<String> {
@@ -63,6 +79,29 @@ impl ProviderConfig {
                     .ok()
                     .filter(|key| !key.trim().is_empty())
             })
+    }
+}
+
+pub fn is_local_base_url(base_url: &str) -> bool {
+    let url = base_url.to_ascii_lowercase();
+    url.contains("localhost")
+        || url.contains("127.0.0.1")
+        || url.contains("[::1]")
+        || url.contains("0.0.0.0")
+        || url.contains("ollama")
+        || url.contains(":11434")
+}
+
+/// Sensible starting windows when the user has not configured one.
+pub fn default_context_tokens(kind: ProviderKind, base_url: &str) -> usize {
+    if is_local_base_url(base_url) {
+        8_192
+    } else {
+        match kind {
+            ProviderKind::Gemini => 1_000_000,
+            ProviderKind::Anthropic => 200_000,
+            ProviderKind::OpenAiCompat => 128_000,
+        }
     }
 }
 
@@ -199,9 +238,21 @@ pub struct ModeSettings {
     pub stateless: StatelessModeConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatelessModeConfig {
     pub auto_model_switch: bool,
+    pub max_packet_tokens: Option<usize>,
+    pub reserve_output_tokens: usize,
+}
+
+impl Default for StatelessModeConfig {
+    fn default() -> Self {
+        Self {
+            auto_model_switch: false,
+            max_packet_tokens: None,
+            reserve_output_tokens: 4_096,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -220,6 +271,9 @@ struct TomlProvider {
     #[serde(default)]
     tpm_limit: u32,
     anthropic_beta: Option<String>,
+    max_context_tokens: Option<usize>,
+    #[serde(default)]
+    model_context_tokens: HashMap<String, usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -262,6 +316,8 @@ struct TomlStateless {
     auto_model_switch: Option<bool>,
     #[serde(default, alias = "auto_switch_models", alias = "auto_switch")]
     auto_switch: Option<bool>,
+    max_packet_tokens: Option<usize>,
+    reserve_output_tokens: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -315,6 +371,8 @@ impl Config {
                 anthropic_beta: None,
                 model: Some(OLLAMA_DEFAULT_MODEL.to_string()),
                 models: Vec::new(),
+                max_context_tokens: None,
+                model_context_tokens: HashMap::new(),
             },
         );
         for path in [
@@ -361,6 +419,8 @@ impl Config {
                             anthropic_beta: p.anthropic_beta,
                             model: p.model.clone(),
                             models: p.models.clone().unwrap_or_default(),
+                            max_context_tokens: p.max_context_tokens,
+                            model_context_tokens: p.model_context_tokens,
                         },
                     );
                 }
@@ -411,6 +471,14 @@ impl ModeSettings {
                     .auto_model_switch
                     .or(toml.stateless.auto_switch)
                     .unwrap_or(false),
+                max_packet_tokens: toml
+                    .stateless
+                    .max_packet_tokens
+                    .filter(|tokens| *tokens >= crate::core::context::MIN_PACKET_TOKENS),
+                reserve_output_tokens: toml
+                    .stateless
+                    .reserve_output_tokens
+                    .unwrap_or(4_096),
             },
         }
     }

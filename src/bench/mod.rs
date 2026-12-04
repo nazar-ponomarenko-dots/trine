@@ -248,6 +248,8 @@ async fn run_single(task: &BenchTask, mode: BenchMode, model: &BenchModelSpec) -
                 oracle: None,
                 temperature,
                 num_ctx: model.num_ctx,
+                max_packet_tokens: None,
+                reserve_output_tokens: 4_096,
             };
             run_stateless_loop(
                 model.provider.as_ref(),

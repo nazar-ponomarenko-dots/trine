@@ -1052,6 +1052,8 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                     anthropic_beta: None,
                     model: Some(model_custom.clone()),
                     models: models_list.clone(),
+                    max_context_tokens: None,
+                    model_context_tokens: Default::default(),
                 };
                 match build_provider_with_key(&name, &cfg, None) {
                     Ok(next) => {

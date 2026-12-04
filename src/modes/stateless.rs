@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::core::context::{BudgetProfile, ContextAssembler, ContextSlice};
+use crate::core::context::{
+    BUDGET_DEGRADE_PERCENT, BudgetProfile, ContextAssembler, ContextSlice, degrade_budget,
+    packet_budget_from_window,
+};
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
 use crate::core::transcript::JsonlTranscript;
@@ -152,6 +155,8 @@ pub struct StatelessConfig {
     pub oracle: Option<Arc<OracleClient>>,
     pub temperature: Option<f32>,
     pub num_ctx: Option<u32>,
+    pub max_packet_tokens: Option<usize>,
+    pub reserve_output_tokens: usize,
 }
 
 impl StatelessConfig {
@@ -171,6 +176,8 @@ impl StatelessConfig {
             oracle: None,
             temperature: None,
             num_ctx: None,
+            max_packet_tokens: None,
+            reserve_output_tokens: 4_096,
         }
     }
 }
@@ -243,6 +250,19 @@ pub async fn run_stateless_loop_with_memory(
         .clone()
         .unwrap_or_else(|| default_stateless_header(&config.workspace_root, config.schemaless));
     let tools = registry.definitions();
+    let tools_json = serde_json::to_string(&tools).unwrap_or_default();
+    let tools_tokens = crate::core::context::estimate_tokens(&tools_json);
+    let window_tokens = config
+        .num_ctx
+        .map(|tokens| tokens as usize)
+        .unwrap_or_else(|| provider.capabilities().max_context_tokens);
+    let peak_budget = packet_budget_from_window(
+        window_tokens,
+        tools_tokens,
+        config.reserve_output_tokens,
+        config.max_packet_tokens,
+    );
+    let mut budget_level = 0usize;
     let parser = TextActionParser::new();
     registry.set_goal(prompt);
     let carried = session.and_then(|slot| {
@@ -295,9 +315,9 @@ pub async fn run_stateless_loop_with_memory(
             let decision = loop {
                 let directive = build_directive(step, config, hint.as_deref(), &ledger);
                 let budget = if config.budget_locked {
-                    config.budget
+                    config.budget.token_budget()
                 } else {
-                    provider.budget_hint().unwrap_or(config.budget)
+                    degrade_budget(peak_budget, budget_level)
                 };
                 let mut slices = memory.slices_for(step);
                 if let Some(diff) = current_git_diff(&config.workspace_root, &ledger) {
@@ -309,8 +329,13 @@ pub async fn run_stateless_loop_with_memory(
                 if recent_prompts.len() > 1 {
                     slices.push(recent_prompts_note(&recent_prompts));
                 }
-                let packet =
-                    ContextAssembler::new(budget).assemble(&header, &ledger, slices, &directive);
+                let packet = ContextAssembler::new(config.budget).assemble_with_tokens(
+                    &header,
+                    &ledger,
+                    slices,
+                    &directive,
+                    budget,
+                );
                 let mut request = packet.into_provider_request(
                     config.model.clone(),
                     tools.clone(),
@@ -383,6 +408,22 @@ pub async fn run_stateless_loop_with_memory(
                         });
                         let _ = transcript.log("error", &error.to_string(), None);
                         let _ = registry.rollback_step(step_id);
+                        if is_context_overflow(&error)
+                            && !config.budget_locked
+                            && budget_level + 1 < BUDGET_DEGRADE_PERCENT.len()
+                        {
+                            budget_level += 1;
+                            let next_budget = degrade_budget(peak_budget, budget_level);
+                            sink.emit(AgentEvent::StepError {
+                                message: format!(
+                                    "context window exceeded; reducing the next request budget to ~{next_budget} tokens"
+                                ),
+                            });
+                            hint = Some(format!(
+                                "The previous request exceeded the model context window. Retry with the reduced budget (~{next_budget} tokens)."
+                            ));
+                            continue;
+                        }
                         if attempt < config.max_step_retries {
                             attempt += 1;
                             hint = Some(format!(
@@ -1207,6 +1248,26 @@ async fn run_verify_gate(
 
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+pub fn is_context_overflow(error: &ProviderError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    [
+        "context length",
+        "context_length_exceeded",
+        "context window",
+        "maximum context",
+        "too many tokens",
+        "prompt is too long",
+        "input is too long",
+        "reduce the length",
+        "exceeds the model",
+        "request too large",
+        "max_tokens",
+        "token limit",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn compact_tail(text: &str) -> String {
@@ -2146,5 +2207,19 @@ mod tests {
             1,
             "a question turn must not be nudged to run checks"
         );
+    }
+
+    #[test]
+    fn detects_context_overflow_messages() {
+        let overflow = ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            "HTTP 400: maximum context length is 128000 tokens",
+        );
+        assert!(is_context_overflow(&overflow));
+        let other = ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            "invalid tool schema: missing parameters",
+        );
+        assert!(!is_context_overflow(&other));
     }
 }

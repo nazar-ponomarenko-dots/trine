@@ -356,7 +356,23 @@ impl ContextAssembler {
         slices: Vec<ContextSlice>,
         step_directive: &str,
     ) -> StepPacket {
-        let budget = self.token_budget();
+        self.assemble_with_tokens(
+            static_header,
+            ledger,
+            slices,
+            step_directive,
+            self.token_budget(),
+        )
+    }
+
+    pub fn assemble_with_tokens(
+        &self,
+        static_header: &str,
+        ledger: &StateLedger,
+        slices: Vec<ContextSlice>,
+        step_directive: &str,
+        budget: usize,
+    ) -> StepPacket {
         let mut used = estimate_tokens(static_header)
             + estimate_tokens(&ledger.render_compact())
             + estimate_tokens(step_directive);
@@ -390,6 +406,37 @@ impl ContextAssembler {
             token_budget: budget,
         }
     }
+}
+
+/// Fallback ladder for a request that exceeded the model context window.
+/// Level 0 is the full peak budget, then 75%, 50%, 38% and 25% of it.
+pub const BUDGET_DEGRADE_PERCENT: [u32; 5] = [100, 75, 50, 38, 25];
+pub const MIN_PACKET_TOKENS: usize = 512;
+
+pub fn degrade_budget(peak_tokens: usize, level: usize) -> usize {
+    let percent = BUDGET_DEGRADE_PERCENT
+        .get(level)
+        .copied()
+        .unwrap_or(*BUDGET_DEGRADE_PERCENT.last().unwrap());
+    (peak_tokens.saturating_mul(percent as usize) / 100).max(MIN_PACKET_TOKENS)
+}
+
+/// Peak input budget for a provider window. Output and tool schemas are
+/// reserved first; `max_packet_tokens` can only lower the result.
+pub fn packet_budget_from_window(
+    window_tokens: usize,
+    tools_tokens: usize,
+    reserve_output_tokens: usize,
+    max_packet_tokens: Option<usize>,
+) -> usize {
+    let usable = window_tokens
+        .saturating_sub(reserve_output_tokens)
+        .saturating_sub(tools_tokens)
+        .max(MIN_PACKET_TOKENS);
+    max_packet_tokens
+        .map(|cap| cap.min(usable))
+        .unwrap_or(usable)
+        .max(MIN_PACKET_TOKENS)
 }
 
 fn relevance(slice: &ContextSlice) -> f32 {
@@ -548,5 +595,40 @@ mod tests {
         let text_mode = packet.into_provider_request("m", tools, true);
         assert_eq!(text_mode.messages.len(), 1);
         assert!(text_mode.tools.is_empty());
+    }
+
+    #[test]
+    fn budget_ladder_matches_quarter_steps() {
+        assert_eq!(degrade_budget(128_000, 0), 128_000);
+        assert_eq!(degrade_budget(128_000, 1), 96_000);
+        assert_eq!(degrade_budget(128_000, 2), 64_000);
+        assert_eq!(degrade_budget(128_000, 3), 48_640);
+        assert_eq!(degrade_budget(128_000, 9), 32_000);
+    }
+
+    #[test]
+    fn window_budget_reserves_output_and_tools() {
+        let budget = packet_budget_from_window(128_000, 2_000, 4_000, None);
+        assert_eq!(budget, 122_000);
+        let capped = packet_budget_from_window(128_000, 2_000, 4_000, Some(64_000));
+        assert_eq!(capped, 64_000);
+        let local = packet_budget_from_window(8_192, 1_500, 2_000, None);
+        assert_eq!(local, 4_692);
+    }
+
+    #[test]
+    fn assemble_with_tokens_uses_explicit_budget() {
+        let ledger = StateLedger::new("t", "g");
+        let big = "x".repeat(40_000);
+        let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble_with_tokens(
+            "H",
+            &ledger,
+            vec![file_slice("big.rs", &big)],
+            "go",
+            1_000,
+        );
+        assert_eq!(packet.token_budget, 1_000);
+        assert!(packet.slices.len() <= 1);
+        assert!(estimate_tokens(&packet.render_user_message()) < 1_200);
     }
 }
