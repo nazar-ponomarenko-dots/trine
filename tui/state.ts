@@ -116,6 +116,8 @@ export async function restoreDraft(): Promise<void> {
 
 export const INPUT_MIN_HEIGHT = 3
 export const INPUT_MAX_HEIGHT = 8
+/// Visible text rows before the input stops growing and starts scrolling.
+export const INPUT_MAX_LINES = 5
 
 export function inputText(): string {
   return views.input?.plainText ?? ""
@@ -136,8 +138,18 @@ export function growInput(): void {
   const input = views.input
   if (!input) return
   const rows = Math.max(1, input.virtualLineCount || 1)
-  const height = Math.min(INPUT_MAX_HEIGHT - 2, rows)
+  const height = Math.min(INPUT_MAX_LINES, rows)
   if (input.height !== height) input.height = height
+  const hint = views.scrollHint
+  if (!hint) return
+  const hidden = Math.max(0, rows - height)
+  if (hidden > 0) {
+    hint.content = t`${fg(C.dim)(`↕ ${hidden} more line${hidden === 1 ? "" : "s"} · scroll with ↑/↓`)}`
+    hint.height = 1
+  } else {
+    hint.content = ""
+    hint.height = 0
+  }
 }
 
 export const views: {
@@ -163,6 +175,7 @@ export const views: {
   noticeText: TextRenderable | null
   jumpHint: TextRenderable | null
   composerStatus: TextRenderable | null
+  scrollHint: TextRenderable | null
   hint: TextRenderable | null
   ledgerText: TextRenderable | null
   ledgerBox: BoxRenderable | null
@@ -184,6 +197,7 @@ export const views: {
   noticeText: null,
   jumpHint: null,
   composerStatus: null,
+  scrollHint: null,
   hint: null,
   ledgerText: null,
   ledgerBox: null,

@@ -271,7 +271,9 @@ export function buildUi(renderer: CliRenderer): void {
       { name: "j", ctrl: true, action: "newline" },
     ],
   })
+  const scrollHint = new TextRenderable(renderer, { height: 0, content: "" })
   inputFrame.add(input)
+  inputFrame.add(scrollHint)
 
   const accentBar = new BoxRenderable(renderer, {
     width: 1,
@@ -339,6 +341,7 @@ export function buildUi(renderer: CliRenderer): void {
   views.ledgerBox = cardBox
   views.accentBar = accentBar
   views.input = input
+  views.scrollHint = scrollHint
   // Selection + copy on every persistent surface, not just chat messages.
   wireCopyOnMouseUp(brandText)
   wireCopyOnMouseUp(headerSpacer)
