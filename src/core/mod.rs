@@ -2,8 +2,6 @@ pub mod config;
 pub mod context;
 pub mod events;
 pub mod git;
-#[cfg(test)]
-mod git_probe;
 pub mod ledger;
 pub mod model_profiles;
 pub mod preferences;

@@ -108,7 +108,6 @@ pub fn default_context_tokens(kind: ProviderKind, base_url: &str) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridModeConfig {
     pub epoch_percent: u8,
-    pub preserve_prefix: bool,
     pub max_context_tokens: usize,
 }
 
@@ -116,7 +115,6 @@ impl Default for HybridModeConfig {
     fn default() -> Self {
         Self {
             epoch_percent: 80,
-            preserve_prefix: true,
             max_context_tokens: 128_000,
         }
     }
@@ -178,15 +176,26 @@ impl OracleConfig {
         cfg
     }
 
+    /// `mode` is optional when the backend is obvious from the other keys:
+    /// a bridge URL means bridge, a relay dir means relay. This keeps a
+    /// half-filled `[oracle]` section usable instead of "not configured".
+    pub fn effective_mode(&self) -> Option<&'static str> {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "bridge" => Some("bridge"),
+            "relay" => Some("relay"),
+            "" if self.bridge_url.is_some() => Some("bridge"),
+            "" if self.relay_dir.is_some() => Some("relay"),
+            _ => None,
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
-        matches!(self.mode.as_str(), "bridge" | "relay")
+        self.effective_mode().is_some()
     }
 
     pub fn backend(&self, workspace_root: &std::path::Path) -> Option<OracleBackend> {
-        if !self.is_enabled() {
-            return None;
-        }
-        match self.mode.as_str() {
+        let mode = self.effective_mode()?;
+        match mode {
             "bridge" => Some(OracleBackend::Bridge(BridgeConfig {
                 url: self
                     .bridge_url
@@ -244,6 +253,8 @@ pub struct StatelessModeConfig {
     pub auto_model_switch: bool,
     pub max_packet_tokens: Option<usize>,
     pub reserve_output_tokens: usize,
+    /// Retries of one step after a provider error or malformed reply.
+    pub max_step_retries: usize,
 }
 
 impl Default for StatelessModeConfig {
@@ -252,6 +263,7 @@ impl Default for StatelessModeConfig {
             auto_model_switch: false,
             max_packet_tokens: None,
             reserve_output_tokens: 4_096,
+            max_step_retries: 3,
         }
     }
 }
@@ -299,7 +311,6 @@ struct TomlOracle {
 struct TomlHybrid {
     #[serde(alias = "epoch_compaction_percent", alias = "epoch_percent")]
     epoch_percent: Option<u8>,
-    preserve_prefix: Option<bool>,
     max_context_tokens: Option<usize>,
 }
 
@@ -317,8 +328,10 @@ struct TomlStateless {
     auto_model_switch: Option<bool>,
     #[serde(default, alias = "auto_switch_models", alias = "auto_switch")]
     auto_switch: Option<bool>,
+    #[serde(alias = "target_packet_tokens")]
     max_packet_tokens: Option<usize>,
     reserve_output_tokens: Option<usize>,
+    max_step_retries: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -466,7 +479,6 @@ impl ModeSettings {
                     .epoch_percent
                     .unwrap_or(defaults.epoch_percent)
                     .clamp(1, 95),
-                preserve_prefix: toml.hybrid.preserve_prefix.unwrap_or(true),
                 max_context_tokens: toml
                     .hybrid
                     .max_context_tokens
@@ -491,6 +503,11 @@ impl ModeSettings {
                     .stateless
                     .reserve_output_tokens
                     .unwrap_or(4_096),
+                max_step_retries: toml
+                    .stateless
+                    .max_step_retries
+                    .unwrap_or(3)
+                    .clamp(1, 10),
             },
         }
     }
@@ -618,6 +635,10 @@ mod tests {
             epoch_compaction_percent = 20
             max_context_tokens = 1000
 
+            [modes.stateless]
+            target_packet_tokens = 2048
+            max_step_retries = 5
+
             [modes.stateless.structured]
             verify_cmd = "cargo test"
             max_verify_repairs = 2
@@ -631,6 +652,12 @@ mod tests {
         let modes = ModeSettings::from_toml(&parsed.modes);
         assert_eq!(modes.hybrid.epoch_percent, 20);
         assert_eq!(modes.hybrid.max_context_tokens, 1_000);
+        assert_eq!(
+            modes.stateless.max_packet_tokens,
+            Some(2_048),
+            "target_packet_tokens is an alias of max_packet_tokens"
+        );
+        assert_eq!(modes.stateless.max_step_retries, 5);
         assert_eq!(modes.structured.verify_cmd.as_deref(), Some("cargo test"));
         assert_eq!(modes.structured.max_verify_repairs, 2);
 

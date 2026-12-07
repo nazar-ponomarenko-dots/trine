@@ -521,6 +521,7 @@ mod tests {
                 max_context_tokens: 1_000,
                 rpm_limit: None,
                 tpm_limit: None,
+                is_local: false,
                 supports_native_tools: true,
                 supports_prompt_cache: true,
                 reasoning_dialect: ReasoningDialect::None,

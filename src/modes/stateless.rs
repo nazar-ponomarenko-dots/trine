@@ -14,7 +14,9 @@ use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
 use crate::core::model_profiles::{ModelProfile, resolve_model_profile};
 use crate::core::transcript::JsonlTranscript;
-use crate::core::types::{Message, ProviderError, ProviderErrorKind, ToolCall, Usage};
+use crate::core::types::{
+    Message, ProviderError, ProviderErrorKind, StopReason, ToolCall, Usage,
+};
 use crate::memory::MemoryStore;
 use crate::modes::loop_basic::{default_system_prompt, prepare_arguments, summarize};
 use crate::modes::outcome::RunOutcome;
@@ -25,7 +27,7 @@ use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
 use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 use crate::tools::exec::{self, ExecOptions};
 
-pub const DEFAULT_MAX_STEPS: usize = 25;
+pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
 pub const DEFAULT_MAX_STEP_RETRIES: usize = 3;
 pub const DEFAULT_MAX_VERIFY_REPAIRS: usize = 3;
 
@@ -56,6 +58,7 @@ impl StepBudget {
             Some(provider.capabilities().max_context_tokens),
             provider.is_local(),
             &config.model_profiles,
+            config.model_class,
         );
         // Models without native tool support get the text protocol.
         let schemaless = config.schemaless || !profile.supports_tools;
@@ -104,6 +107,10 @@ const MAX_WORKING_FILES: usize = 6;
 const REREAD_CONTEXT_LINES: usize = 30;
 const REREAD_MAX_LINES: usize = 400;
 const ORACLE_ESCALATE_AFTER: usize = 2;
+/// Consecutive steps with the exact same call and the exact same result
+/// before the model is warned / the turn is stopped as stuck.
+const NO_PROGRESS_WARN_AFTER: usize = 1;
+const NO_PROGRESS_ABORT_AFTER: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatelessProfile {
@@ -134,18 +141,47 @@ impl StatelessProfile {
     }
 }
 
-pub fn auto_stateless_policy(
-    provider: &str,
-    model: &str,
-    supports_native_tools: bool,
-) -> StatelessProfile {
-    if !supports_native_tools {
+/// Everything the auto policy may look at. Explicit signals (a real
+/// `is_local` flag, the provider window, prompt-cache support) beat guessing
+/// from the provider name, which used to be the only input.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoPolicySignals<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub supports_native_tools: bool,
+    pub is_local: bool,
+    pub supports_prompt_cache: bool,
+    pub context_window: usize,
+    pub model_class: Option<crate::core::model_profiles::ModelClass>,
+}
+
+pub fn auto_stateless_policy(signals: AutoPolicySignals<'_>) -> StatelessProfile {
+    use crate::core::model_profiles::ModelClass;
+    if !signals.supports_native_tools {
         return StatelessProfile::Text;
     }
-    if is_local_model(provider, model) {
+    // The user's class choice is the strongest signal available.
+    match signals.model_class {
+        Some(ModelClass::Weak) => return StatelessProfile::Guided,
+        Some(ModelClass::Strong | ModelClass::Frontier)
+            if signals.context_window >= 64_000 =>
+        {
+            return StatelessProfile::Free;
+        }
+        _ => {}
+    }
+    let local = signals.is_local || is_local_model(signals.provider, signals.model);
+    if local || is_small_model(signals.model) {
         return StatelessProfile::Guided;
     }
-    if is_small_model(model) {
+    // A narrow window needs the guided pipeline (prefetch, plan, packed
+    // observations) regardless of how capable the model is.
+    if signals.context_window > 0 && signals.context_window < 64_000 {
+        return StatelessProfile::Guided;
+    }
+    // Without prompt caching every step re-sends the whole context; keep the
+    // packet tight and the loop guided rather than letting it grow freely.
+    if !signals.supports_prompt_cache && signals.context_window < 128_000 {
         return StatelessProfile::Guided;
     }
     StatelessProfile::Free
@@ -224,6 +260,9 @@ pub struct StatelessConfig {
     pub max_packet_tokens: Option<usize>,
     pub reserve_output_tokens: usize,
     pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
+    /// User-picked capability class; fills profile fields when no explicit
+    /// override matches.
+    pub model_class: Option<crate::core::model_profiles::ModelClass>,
 }
 
 impl StatelessConfig {
@@ -246,6 +285,7 @@ impl StatelessConfig {
             max_packet_tokens: None,
             reserve_output_tokens: 4_096,
             model_profiles: HashMap::new(),
+            model_class: None,
         }
     }
 }
@@ -376,6 +416,8 @@ pub async fn run_stateless_loop_with_memory(
     let mut oracle_asked = 0usize;
     let mut oracle_note: Option<ContextSlice> = None;
     let mut mutated_this_turn = false;
+    let mut last_step_signature: Option<u64> = None;
+    let mut no_progress_strikes = 0usize;
 
     let outcome: Result<RunOutcome, ProviderError> = 'run: {
         for step in 1..=config.max_steps.max(1) {
@@ -399,6 +441,7 @@ pub async fn run_stateless_loop_with_memory(
             }
             refresh_retrieval(&mut memory, &config.workspace_root, &ledger);
             let mut attempt = 0usize;
+            let mut continuations = 0usize;
             let mut hint = carry_hint.take();
 
             let injected_note = oracle_note.take();
@@ -512,6 +555,34 @@ pub async fn run_stateless_loop_with_memory(
                                 };
                             }
                             Reply::Finished(text) => break StepDecision::Finished(text),
+                            Reply::Incomplete => {
+                                if continuations < crate::modes::MAX_CONTINUATIONS {
+                                    continuations += 1;
+                                    hint = Some(crate::modes::continuation_hint(
+                                        reply.stop_reason,
+                                        &reply.text,
+                                        continuations,
+                                    ));
+                                    sink.emit(AgentEvent::StepError {
+                                        message: format!(
+                                            "model reply was truncated or empty; asking it to \
+                                             continue ({continuations}/{})",
+                                            crate::modes::MAX_CONTINUATIONS
+                                        ),
+                                    });
+                                    continue;
+                                }
+                                sink.emit(AgentEvent::StepError {
+                                    message: "model kept returning truncated or empty replies; \
+                                              abandoning the turn"
+                                        .to_string(),
+                                });
+                                break StepDecision::Abort(
+                                    "the model reply stayed truncated or empty after \
+                                     continuation attempts"
+                                        .to_string(),
+                                );
+                            }
                             Reply::Malformed => {
                                 let _ = registry.rollback_step(step_id);
                                 if attempt < config.max_step_retries {
@@ -532,7 +603,9 @@ pub async fn run_stateless_loop_with_memory(
                                     message: "malformed model output; abandoning the step"
                                         .to_string(),
                                 });
-                                break StepDecision::Abort;
+                                break StepDecision::Abort(
+                                    "malformed model output; the step was abandoned".to_string(),
+                                );
                             }
                         }
                     }
@@ -702,11 +775,9 @@ pub async fn run_stateless_loop_with_memory(
                     sink.emit(AgentEvent::TurnFinished);
                     break 'run Ok(RunOutcome::Completed);
                 }
-                StepDecision::Abort => {
+                StepDecision::Abort(reason) => {
                     sink.emit(AgentEvent::TurnFinished);
-                    break 'run Ok(RunOutcome::Aborted {
-                        reason: "malformed model output; the step was abandoned".to_string(),
-                    });
+                    break 'run Ok(RunOutcome::Aborted { reason });
                 }
                 StepDecision::Calls { calls, text } => {
                     if config.structured && ledger.plan.is_empty() {
@@ -717,23 +788,73 @@ pub async fn run_stateless_loop_with_memory(
                     }
                     memory.ephemeral.clear();
                     let mut mutated = false;
-                    for call in calls {
-                        let outcome = execute_tool(sink, transcript, registry, &call).await;
-                        if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
-                            mutated = true;
-                            mutated_this_turn = true;
+                    let mut step_hasher = std::collections::hash_map::DefaultHasher::new();
+                    let mut step_tools: Vec<String> = Vec::new();
+                    {
+                        use std::hash::Hash;
+                        for call in &calls {
+                            let outcome = execute_tool(sink, transcript, registry, call).await;
+                            if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
+                                mutated = true;
+                                mutated_this_turn = true;
+                            }
+                            step_tools.push(call.name.clone());
+                            call.name.hash(&mut step_hasher);
+                            call.arguments.to_string().hash(&mut step_hasher);
+                            outcome.is_error.hash(&mut step_hasher);
+                            progress_digest(&outcome.content).hash(&mut step_hasher);
+                            update_state(
+                                &mut ledger,
+                                &mut memory,
+                                &config.workspace_root,
+                                step_id,
+                                call,
+                                &outcome,
+                            );
                         }
-                        update_state(
-                            &mut ledger,
-                            &mut memory,
-                            &config.workspace_root,
-                            step_id,
-                            &call,
-                            &outcome,
-                        );
                     }
                     if config.structured && mutated {
                         advance_plan(&mut ledger);
+                    }
+                    // No-progress guard: a model that keeps issuing the same
+                    // call and gets the same result is stuck. A mutation (or
+                    // any different call/result) resets the strikes.
+                    if mutated {
+                        last_step_signature = None;
+                        no_progress_strikes = 0;
+                    } else {
+                        use std::hash::Hasher;
+                        let signature = step_hasher.finish();
+                        if last_step_signature == Some(signature) {
+                            no_progress_strikes += 1;
+                        } else {
+                            last_step_signature = Some(signature);
+                            no_progress_strikes = 0;
+                        }
+                        if no_progress_strikes >= NO_PROGRESS_ABORT_AFTER {
+                            let tools = step_tools.join(", ");
+                            sink.emit(AgentEvent::StepError {
+                                message: format!(
+                                    "no progress: `{tools}` kept returning the same result; \
+                                     stopping the turn"
+                                ),
+                            });
+                            sink.emit(AgentEvent::TurnFinished);
+                            break 'run Ok(RunOutcome::Aborted {
+                                reason: format!(
+                                    "no progress: `{tools}` was repeated with identical results \
+                                     {NO_PROGRESS_ABORT_AFTER} times in a row"
+                                ),
+                            });
+                        }
+                        if no_progress_strikes >= NO_PROGRESS_WARN_AFTER {
+                            carry_hint = Some(format!(
+                                "The previous steps repeated the same call (`{}`) and got the \
+                                 same result. Do not repeat it: change the approach, use a \
+                                 different tool, or finish with an explicit result.",
+                                step_tools.join(", ")
+                            ));
+                        }
                     }
                     ledger.set_phase(format!("step_{}", step + 1));
                     sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
@@ -976,6 +1097,22 @@ fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
+/// Hash of a tool result that ignores volatile bits such as the `123ms`
+/// duration in bash status lines, so a stuck model repeating the same call
+/// is detected even though its timing differs every time.
+fn progress_digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for token in text.split_whitespace() {
+        let is_duration = token.ends_with("ms")
+            && token[..token.len() - 2]
+                .chars()
+                .all(|c| c.is_ascii_digit());
+        if is_duration { "<ms>" } else { token }.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn recent_reads_tokens(slices: &[ContextSlice]) -> usize {
     slices
         .iter()
@@ -986,12 +1123,15 @@ fn recent_reads_tokens(slices: &[ContextSlice]) -> usize {
 enum StepDecision {
     Calls { calls: Vec<ToolCall>, text: String },
     Finished(String),
-    Abort,
+    Abort(String),
 }
 
 enum Reply {
     Calls(Vec<ToolCall>),
     Finished(String),
+    /// The reply was cut off by the output limit or came back empty: the model
+    /// did not actually finish, so the turn must not end here.
+    Incomplete,
     Malformed,
 }
 
@@ -999,11 +1139,12 @@ struct StepReply {
     message: Message,
     text: String,
     usage: Usage,
+    stop_reason: StopReason,
 }
 
 fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> Reply {
     if schemaless {
-        match parser.parse(&reply.text) {
+        return match parser.parse(&reply.text) {
             Ok(parsed) => {
                 let calls = parsed.tool_calls();
                 if calls.is_empty() {
@@ -1013,14 +1154,16 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
                 }
             }
             Err(TextParseError::MalformedOutput) => Reply::Malformed,
-        }
+        };
+    }
+    let calls = collect_tool_calls(&reply.message);
+    if !calls.is_empty() {
+        return Reply::Calls(calls);
+    }
+    if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
+        Reply::Incomplete
     } else {
-        let calls = collect_tool_calls(&reply.message);
-        if calls.is_empty() {
-            Reply::Finished(reply.text.clone())
-        } else {
-            Reply::Calls(calls)
-        }
+        Reply::Finished(reply.text.clone())
     }
 }
 
@@ -1032,7 +1175,7 @@ async fn stream_step(
     let mut stream = provider.stream(request).await?;
     let mut usage = Usage::default();
     let mut text = String::new();
-    let mut terminal: Option<Message> = None;
+    let mut terminal: Option<(StopReason, Message)> = None;
 
     while let Some(event) = stream.next().await {
         match event {
@@ -1043,15 +1186,18 @@ async fn stream_step(
             StreamEvent::ThinkingDelta(delta) => sink.emit(AgentEvent::ThinkingDelta(delta)),
             StreamEvent::ToolCallDelta { .. } => {}
             StreamEvent::Usage(step_usage) => usage = step_usage,
-            StreamEvent::Done { message, .. } => {
-                terminal = Some(message);
+            StreamEvent::Done {
+                stop_reason,
+                message,
+            } => {
+                terminal = Some((stop_reason, message));
                 break;
             }
             StreamEvent::Error(error) => return Err(error),
         }
     }
 
-    let Some(message) = terminal else {
+    let Some((stop_reason, message)) = terminal else {
         return Err(ProviderError::new(
             ProviderErrorKind::TransportBroken,
             "stateless provider stream ended without a terminal event",
@@ -1066,6 +1212,7 @@ async fn stream_step(
         message,
         text: final_text,
         usage,
+        stop_reason,
     })
 }
 
@@ -1233,7 +1380,27 @@ fn update_state(
                 memory.limits.observations,
             );
         }
-        _ => {}
+        _ => {
+            // Generic tools (subagent, ask_oracle, …) still have to leave a
+            // trace: their answer is the whole point of calling them, and the
+            // next step only sees what is in the packet.
+            let tail = compact_tail(&outcome.content);
+            if matches!(call.name.as_str(), "subagent" | "ask_oracle")
+                && let Some(first) = tail.lines().next()
+            {
+                ledger.record_confirmed_fact(format!("{}: {first}", call.name));
+            }
+            remember(
+                &mut memory.ephemeral,
+                ContextSlice::CommandTail {
+                    command: call.name.clone(),
+                    exit_code: 0,
+                    tail,
+                    artifact_path: None,
+                },
+                memory.limits.observations,
+            );
+        }
     }
 }
 
@@ -1841,6 +2008,48 @@ mod tests {
     }
 
     #[test]
+    fn subagent_result_is_kept_in_observations_and_facts() {
+        let mut ledger = StateLedger::new("t", "g");
+        let mut memory = StepMemory::default();
+        let call = ToolCall {
+            id: "c1".to_string(),
+            name: "subagent".to_string(),
+            arguments: serde_json::json!({}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        let outcome = ToolOutcome {
+            tool_call_id: "c1".to_string(),
+            name: "subagent".to_string(),
+            content: "[subagent mode=basic]\nparser lives in src/parser.rs".to_string(),
+            is_error: false,
+            file_diff: None,
+        };
+        update_state(
+            &mut ledger,
+            &mut memory,
+            std::path::Path::new("/nonexistent"),
+            1,
+            &call,
+            &outcome,
+        );
+        assert!(
+            memory
+                .ephemeral
+                .iter()
+                .any(|slice| slice.render().contains("parser lives in src/parser.rs")),
+            "the subagent report must survive into the next packet"
+        );
+        assert!(
+            ledger
+                .confirmed_facts
+                .iter()
+                .any(|fact| fact.contains("subagent")),
+            "the ledger must note the subagent call"
+        );
+    }
+
+    #[test]
     fn read_observation_keeps_hashlines_and_range() {
         let body = "--- foo.txt (lines 1-2 of 2) ---\n1#AB:helo world\n2#CD:bye";
         let slice = file_lines_slice("foo.txt", body);
@@ -2110,6 +2319,7 @@ mod tests {
     struct ScriptedProvider {
         requests: std::sync::Mutex<Vec<ProviderRequest>>,
         replies: std::sync::Mutex<Vec<Message>>,
+        stops: std::sync::Mutex<Vec<StopReason>>,
         caps: crate::providers::ProviderCapabilities,
     }
 
@@ -2118,8 +2328,15 @@ mod tests {
             Self {
                 requests: std::sync::Mutex::new(Vec::new()),
                 replies: std::sync::Mutex::new(replies),
+                stops: std::sync::Mutex::new(Vec::new()),
                 caps: crate::providers::ProviderCapabilities::default(),
             }
+        }
+
+        fn with_stops(replies: Vec<Message>, stops: Vec<StopReason>) -> Self {
+            let provider = Self::new(replies);
+            *provider.stops.lock().unwrap() = stops;
+            provider
         }
     }
 
@@ -2152,9 +2369,17 @@ mod tests {
                     replies.remove(0)
                 }
             };
+            let stop_reason = {
+                let mut stops = self.stops.lock().unwrap();
+                if stops.is_empty() {
+                    crate::core::types::StopReason::EndTurn
+                } else {
+                    stops.remove(0)
+                }
+            };
             Ok(Box::pin(futures_util::stream::iter(vec![
                 StreamEvent::Done {
-                    stop_reason: crate::core::types::StopReason::EndTurn,
+                    stop_reason,
                     message,
                 },
             ])))
@@ -2250,6 +2475,177 @@ mod tests {
         assert!(
             second.contains("## FileLines: a.txt"),
             "the tool call from the plan turn must have executed: {second}"
+        );
+    }
+
+    fn assistant_text(text: &str) -> Message {
+        Message {
+            role: crate::core::types::Role::Assistant,
+            content: vec![crate::core::types::ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            tool_calls: None,
+        }
+    }
+
+    fn packet_text(request: &ProviderRequest) -> String {
+        request.messages[0]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    }
+
+    #[tokio::test]
+    async fn truncated_reply_is_continued_instead_of_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::with_stops(
+            vec![
+                assistant_text("I will read the file and then"),
+                assistant_text("all done"),
+            ],
+            vec![StopReason::MaxTokens, StopReason::EndTurn],
+        );
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("truncated", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 5;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "fix it",
+        )
+        .await
+        .expect("loop must finish");
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a truncated reply must be re-driven, not treated as final"
+        );
+        let second = packet_text(&requests[1]);
+        assert!(
+            second.contains("cut off by the model's output limit"),
+            "the continuation hint must reach the model: {second}"
+        );
+        assert!(
+            second.contains("I will read the file and then"),
+            "the tail of the cut reply must be carried over: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_truncation_aborts_with_an_explicit_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::with_stops(
+            vec![
+                assistant_text("part one"),
+                assistant_text("part two"),
+                assistant_text("part three"),
+            ],
+            vec![
+                StopReason::MaxTokens,
+                StopReason::MaxTokens,
+                StopReason::MaxTokens,
+            ],
+        );
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("truncated", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 10;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "fix it",
+        )
+        .await
+        .expect("loop must return an outcome");
+        match outcome {
+            RunOutcome::Aborted { reason } => {
+                assert!(reason.contains("truncated"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn progress_digest_ignores_bash_timing() {
+        assert_eq!(
+            progress_digest("bash · exit 0 · 9ms"),
+            progress_digest("bash · exit 0 · 213ms")
+        );
+        assert_ne!(
+            progress_digest("bash · exit 0 · 9ms"),
+            progress_digest("bash · exit 1 · 9ms")
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_call_stops_with_no_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let repeated = || Message {
+            role: crate::core::types::Role::Assistant,
+            content: vec![],
+            tool_calls: Some(vec![read_call("call_same", "a.txt")]),
+        };
+        let provider = ScriptedProvider::new(vec![
+            repeated(),
+            repeated(),
+            repeated(),
+            repeated(),
+            repeated(),
+        ]);
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let mut transcript =
+            JsonlTranscript::new("no-progress", &dir.path().join(".trine/sessions")).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 10;
+
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "inspect a.txt",
+        )
+        .await
+        .expect("loop must return an outcome");
+        match outcome {
+            RunOutcome::Aborted { reason } => {
+                assert!(reason.contains("no progress"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            4,
+            "the guard must stop after the repeated step, not run to max_steps"
+        );
+        assert!(
+            packet_text(&requests[2]).contains("Do not repeat"),
+            "the model must be warned before the turn is dropped"
         );
     }
 
@@ -2495,36 +2891,76 @@ mod tests {
         );
     }
 
+    fn policy(provider: &str, model: &str, tools: bool) -> StatelessProfile {
+        auto_stateless_policy(AutoPolicySignals {
+            provider,
+            model,
+            supports_native_tools: tools,
+            is_local: matches!(provider, "ollama" | "local" | "lmstudio"),
+            supports_prompt_cache: true,
+            context_window: 128_000,
+            model_class: None,
+        })
+    }
+
     #[test]
     fn auto_policy_picks_free_guided_text() {
         use StatelessProfile::*;
-        assert_eq!(
-            auto_stateless_policy("deepseek", "deepseek-v4.1-flash", true),
-            Free
-        );
-        assert_eq!(
-            auto_stateless_policy("anthropic", "claude-sonnet-4", true),
-            Free
-        );
-        assert_eq!(auto_stateless_policy("openai", "gpt-4o-mini", true), Free);
-        assert_eq!(auto_stateless_policy("google", "gemini-3-pro", true), Free);
-        assert_eq!(
-            auto_stateless_policy("ollama", "nemotron-3.5-bolt:e4b", true),
-            Guided
-        );
-        assert_eq!(
-            auto_stateless_policy("local", "qwen2.5-coder:7b", true),
-            Guided
-        );
-        assert_eq!(auto_stateless_policy("lmstudio", "llama-3b", true), Guided);
-        assert_eq!(
-            auto_stateless_policy("weird-proxy", "claude-sonnet-4", false),
-            Text
-        );
+        assert_eq!(policy("deepseek", "deepseek-v4.1-flash", true), Free);
+        assert_eq!(policy("anthropic", "claude-sonnet-4", true), Free);
+        assert_eq!(policy("openai", "gpt-4o-mini", true), Free);
+        assert_eq!(policy("google", "gemini-3-pro", true), Free);
+        assert_eq!(policy("ollama", "nemotron-3.5-bolt:e4b", true), Guided);
+        assert_eq!(policy("local", "qwen2.5-coder:7b", true), Guided);
+        assert_eq!(policy("lmstudio", "llama-3b", true), Guided);
+        assert_eq!(policy("weird-proxy", "claude-sonnet-4", false), Text);
         assert!(Guided.structured());
         assert!(Text.schemaless());
         assert!(!Free.structured());
         assert_eq!(Free.label(), "auto: free");
+    }
+
+    #[test]
+    fn auto_policy_uses_window_and_cache_not_only_name() {
+        use StatelessProfile::*;
+        let signals = |is_local, supports_prompt_cache, context_window| AutoPolicySignals {
+            provider: "gateway",
+            model: "mystery-large-model",
+            supports_native_tools: true,
+            is_local,
+            supports_prompt_cache,
+            context_window,
+            model_class: None,
+        };
+        assert_eq!(auto_stateless_policy(signals(false, true, 200_000)), Free);
+        // A narrow window needs guided packing even for a strong model.
+        assert_eq!(
+            auto_stateless_policy(signals(false, true, 16_000)),
+            Guided
+        );
+        // No prompt cache means every step re-sends everything.
+        assert_eq!(
+            auto_stateless_policy(signals(false, false, 100_000)),
+            Guided
+        );
+        // A local runtime is guided even when the model name is big.
+        assert_eq!(auto_stateless_policy(signals(true, true, 128_000)), Guided);
+
+        let classed = |class, context_window| AutoPolicySignals {
+            provider: "gateway",
+            model: "mystery-large-model",
+            supports_native_tools: true,
+            is_local: false,
+            supports_prompt_cache: true,
+            context_window,
+            model_class: Some(class),
+        };
+        use crate::core::model_profiles::ModelClass;
+        assert_eq!(auto_stateless_policy(classed(ModelClass::Weak, 128_000)), Guided);
+        assert_eq!(auto_stateless_policy(classed(ModelClass::Strong, 128_000)), Free);
+        assert_eq!(auto_stateless_policy(classed(ModelClass::Frontier, 1_000_000)), Free);
+        // A strong model on a tiny window still needs guided packing.
+        assert_eq!(auto_stateless_policy(classed(ModelClass::Strong, 16_000)), Guided);
     }
 
     #[tokio::test]

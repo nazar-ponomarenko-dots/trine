@@ -47,6 +47,7 @@ Minimal, strict, and universal:
 | `bash` | Isolated Unix process groups (`setsid()`), timeout tree-kill, spill-to-disk logs. |
 | `todo` | Per-session task list. |
 | `ask_oracle` | Optional escalation to an external bridge/relay. |
+| `subagent` | Nested agent loop with its own context, mode (`basic`/`stateless`/`hybrid@x%`) and model (main model, oracle, or a model id); returns only its final report. |
 
 Plus per-step snapshots for atomic rollback (`/undo`).
 
@@ -63,13 +64,20 @@ Escalation for dead ends, via the `ask_oracle` tool and automatic escalation aft
 - **`bridge`** — single tool-less HTTP request (`anthropic` or `openai` format).
 - **`relay`** — writes a Markdown brief to the data dir, best-effort clipboard/notification, and polls for a reply (`trine oracle reply <job_id>`).
 
+The oracle model is configured separately from the main model (`[oracle] model`,
+`--oracle-model`, or `/oracle-model <name>` at runtime in the TUI; the choice is
+remembered). The `ask_oracle` brief takes a goal, the exact error, constraints,
+what was already tried, and code attached inline (`relevant_code`), by workspace
+path (`files`) or as the current diff (`include_diff`). The system prompt tells
+the agent when to escalate and what to put in the brief.
+
 ### Benchmark runner (`src/bench/`)
 
 Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the five core metrics (`pass_rate`, wall clock, split token usage, cost, loop efficiency). Supports chaos injection, deterministic temperature, and Markdown/JSON/CSV reports persisted to `bench_runs`.
 
 ### UI (`tui/`, `src/drive.rs`)
 
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/mode`, `/structured`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
 - **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
 
 ---
@@ -210,13 +218,12 @@ name = "google"
 kind = "gemini"
 
 [modes.hybrid]
-epoch_compaction_percent = 50
-preserve_prefix = true
-max_ephemeral_turns = 2
+epoch_compaction_percent = 50   # alias of epoch_percent
+max_context_tokens = 128000
 
 [modes.stateless]
-target_packet_tokens = 4500
-text_protocol_fallback = true
+max_packet_tokens = 4500       # alias: target_packet_tokens
+reserve_output_tokens = 4096
 max_step_retries = 4
 auto_model_switch = true   # fail over between models listed in provider's `models`
 

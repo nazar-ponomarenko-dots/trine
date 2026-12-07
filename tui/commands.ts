@@ -1,7 +1,7 @@
 import { readdirSync } from "node:fs"
 import { C, addLine, chatHistory, providers, renderNotice, resetChat, session, status, thinkingVisible, toolsMode, fg, t, ToolsMode, views } from "./state.ts"
 import { quitTrine, send } from "./transport.ts"
-import { openHotkeys, openModelsMenu, openPalette, openQueueMenu, openFindMenu, openSettingsMenu } from "./menus.ts"
+import { openHotkeys, openModelsMenu, openOracleModelMenu, openPalette, openQueueMenu, openFindMenu, openSettingsMenu } from "./menus.ts"
 import { truncateLine } from "./viewport.ts"
 
 export interface CommandSpec {
@@ -39,6 +39,28 @@ export const COMMANDS: CommandSpec[] = [
     args: "",
     desc: "providers & models menu (discovery, add provider with url test)",
     run: () => openModelsMenu(),
+  },
+  {
+    name: "/class",
+    args: " [weak|medium|strong|frontier]",
+    desc: "model capability class (drives window, output, cache and pricing)",
+    argValues: ["weak", "medium", "strong", "frontier"],
+    run: (arg) => send({ type: "prompt", text: `/class ${arg}`.trim() }),
+  },
+  {
+    name: "/oracle-model",
+    args: " [model]",
+    desc: "pick the oracle model (menu; or pass an id), separate from the main model",
+    run: (arg) => {
+      if (arg.trim()) send({ type: "prompt", text: `/oracle-model ${arg.trim()}` })
+      else openOracleModelMenu()
+    },
+  },
+  {
+    name: "/oracle",
+    args: "",
+    desc: "oracle status: backend and model",
+    run: () => send({ type: "prompt", text: "/oracle" }),
   },
   {
     name: "/provider",

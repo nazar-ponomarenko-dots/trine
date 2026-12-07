@@ -145,8 +145,9 @@ struct TuiArgs {
     #[arg(long = "hashline-legacy")]
     hashline_legacy: bool,
 
-    #[arg(long = "max-steps", default_value_t = 25)]
-    max_steps: usize,
+    /// Optional hard cap on agent steps. Unlimited by default.
+    #[arg(long = "max-steps")]
+    max_steps: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -235,8 +236,9 @@ struct RunArgs {
     #[arg(long, value_delimiter = ',')]
     fallback: Vec<String>,
 
-    #[arg(long = "max-steps", default_value_t = 25)]
-    max_steps: usize,
+    /// Optional hard cap on agent steps. Unlimited by default.
+    #[arg(long = "max-steps")]
+    max_steps: Option<usize>,
 
     #[arg(long)]
     workspace: Option<PathBuf>,
@@ -474,6 +476,7 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
         Some(path) => path,
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
+    let oracle = resolve_oracle(&run_args, &cfg, &workspace)?;
     let settings = resolved.settings;
     let mut primary_provider = build_provider_with_key(
         "primary",
@@ -507,8 +510,9 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
         provider: settings.provider_name.clone(),
         model: settings.model.clone(),
         workspace,
-        max_steps: run_args.max_steps.max(1),
+        max_steps: step_limit(run_args.max_steps),
         provider_config: settings.as_provider_config(),
+        oracle,
     };
     Ok((options, primary, fallbacks))
 }
@@ -773,8 +777,19 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
         .then(|| default_system_prompt_with(&workspace, true));
     let session_id = format!("sess-{}", now_millis());
     registry.set_session(&session_id);
+    registry.set_subagent(Arc::new(trine::modes::subagent::SubagentExecutor::new(
+        provider.clone(),
+        oracle.clone(),
+        workspace.clone(),
+        sink.clone(),
+        settings.model.clone(),
+        session_id.clone(),
+        false,
+        false,
+    )));
     let mut transcript = JsonlTranscript::new(&session_id, &sessions_dir)
         .map_err(|e| format!("cannot open transcript: {e}"))?;
+    let model_class = preferences.model_class(&settings.model);
 
     match mode {
         ModeArg::Basic => {
@@ -784,7 +799,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             let config = BasicLoopConfig {
                 model: settings.model,
                 workspace_root: workspace,
-                max_steps: args.max_steps.max(1),
+                max_steps: step_limit(args.max_steps),
                 system_prompt: legacy_prompt.clone(),
                 temperature: None,
                 num_ctx: None,
@@ -798,7 +813,6 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 &args.prompt,
             )
             .await
-            .map(|()| RunOutcome::Completed)
             .map_err(|e| e.to_string())
         }
         ModeArg::Stateless => {
@@ -814,10 +828,10 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             let config = StatelessConfig {
                 model: settings.model,
                 workspace_root: workspace,
-                max_steps: args.max_steps.max(1),
+                max_steps: step_limit(args.max_steps),
                 budget,
                 schemaless: args.schemaless,
-                max_step_retries: 3,
+                max_step_retries: cfg.modes.stateless.max_step_retries,
                 system_prompt: legacy_prompt.clone().map(|base| {
                     trine::modes::stateless::stateless_header_from_with(base, args.schemaless, true)
                 }),
@@ -831,6 +845,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 max_packet_tokens: cfg.modes.stateless.max_packet_tokens,
                 reserve_output_tokens: cfg.modes.stateless.reserve_output_tokens,
                 model_profiles: cfg.model_profiles.clone(),
+                model_class,
             };
             run_stateless_loop(
                 provider.as_ref(),
@@ -848,9 +863,10 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             let mut config = HybridConfig::new(settings.model, workspace)
                 .with_epoch_percent(args.epoch_percent.unwrap_or(hybrid.epoch_percent))
                 .with_max_context_tokens(hybrid.max_context_tokens);
-            config.max_steps = args.max_steps.max(1);
+            config.max_steps = step_limit(args.max_steps);
             config.verify_cmd = args.verify_cmd.clone();
             config.model_profiles = cfg.model_profiles.clone();
+            config.model_class = model_class;
             config.system_prompt =
                 legacy_prompt.map(|base| format!("{base}{}", trine::modes::hybrid::HYBRID_SUFFIX));
             run_hybrid_loop(
@@ -865,6 +881,15 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             .await
             .map_err(|e| e.to_string())
         }
+    }
+}
+
+/// `--max-steps` is opt-in: absent (or 0) means the agent runs until it
+/// finishes, the verify gate settles, an error aborts, or the user cancels.
+fn step_limit(max_steps: Option<usize>) -> usize {
+    match max_steps {
+        None | Some(0) => trine::modes::UNLIMITED_STEPS,
+        Some(steps) => steps,
     }
 }
 
@@ -1052,7 +1077,7 @@ async fn run_bench_command(args: BenchArgs) -> Result<(), String> {
                         base_url: None,
                         api_key_env: None,
                         fallback: Vec::new(),
-                        max_steps: 15,
+                        max_steps: None,
                         workspace: None,
                         auto_approve: true,
                         mode: Some(ModeArg::Basic),

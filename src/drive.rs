@@ -11,11 +11,12 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::config::{Config, ProviderConfig};
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::StateLedger;
+use crate::core::model_profiles::ModelClass;
 use crate::core::preferences::{PreferenceMode, Preferences};
 use crate::core::transcript::{JsonlTranscript, truncate_before_last_user};
 use crate::core::types::ProviderKind;
 use crate::modes::stateless::{
-    StatelessMemory, auto_stateless_policy, run_stateless_loop_with_memory,
+    AutoPolicySignals, StatelessMemory, auto_stateless_policy, run_stateless_loop_with_memory,
 };
 use crate::providers::{FallbackPool, LlmProvider, build_provider_with_key};
 use crate::tools::dispatcher::ToolRegistry;
@@ -59,6 +60,8 @@ pub struct DriveOptions {
     pub workspace: PathBuf,
     pub max_steps: usize,
     pub provider_config: ProviderConfig,
+    /// Shared oracle client (bridge or relay), if one is configured.
+    pub oracle: Option<Arc<crate::oracle::OracleClient>>,
 }
 
 pub struct DriveSink {
@@ -302,8 +305,17 @@ fn stateless_choice(
     model: &str,
     capabilities: &crate::providers::ProviderCapabilities,
     knobs: &TurnKnobs,
+    model_class: Option<ModelClass>,
 ) -> (bool, bool, String) {
-    let policy = auto_stateless_policy(provider_name, model, capabilities.supports_native_tools);
+    let policy = auto_stateless_policy(AutoPolicySignals {
+        provider: provider_name,
+        model,
+        supports_native_tools: capabilities.supports_native_tools,
+        is_local: capabilities.is_local,
+        supports_prompt_cache: capabilities.supports_prompt_cache,
+        context_window: capabilities.max_context_tokens,
+        model_class,
+    });
     let structured = knobs.structured.unwrap_or(policy.structured());
     let schemaless = knobs.schemaless.unwrap_or(policy.schemaless());
     let label = if knobs.structured.is_none() && knobs.schemaless.is_none() {
@@ -327,6 +339,7 @@ fn profile_label(
     model: &str,
     capabilities: &crate::providers::ProviderCapabilities,
     knobs: &TurnKnobs,
+    model_class: Option<ModelClass>,
 ) -> String {
     match mode {
         DriveMode::Basic => "basic".to_string(),
@@ -336,7 +349,9 @@ fn profile_label(
                 .epoch_percent
                 .unwrap_or(crate::modes::hybrid::DEFAULT_EPOCH_PERCENT)
         ),
-        DriveMode::Stateless => stateless_choice(provider_name, model, capabilities, knobs).2,
+        DriveMode::Stateless => {
+            stateless_choice(provider_name, model, capabilities, knobs, model_class).2
+        }
     }
 }
 
@@ -362,6 +377,17 @@ fn spawn_turn(
     let turn_text = text.to_string();
     let turn_session = session_id.to_string();
     tokio::spawn(async move {
+        let subagent: Arc<dyn crate::tools::dispatcher::SubagentRunner> =
+            Arc::new(crate::modes::subagent::SubagentExecutor::new(
+                turn_provider.clone(),
+                turn_options.oracle.clone(),
+                turn_options.workspace.clone(),
+                turn_sink.clone(),
+                turn_model.clone(),
+                turn_session.clone(),
+                !knobs.turbo,
+                knobs.plan,
+            ));
         let result = run_one_turn(
             &turn_options,
             &knobs,
@@ -373,12 +399,24 @@ fn spawn_turn(
             &shared_ledger,
             &stateless_memory,
             &turn_text,
+            Some(subagent),
         )
         .await;
         match result {
-            Ok(_) => {
+            Ok(outcome) => {
                 if let Ok(mut slot) = last_failed.lock() {
-                    *slot = None;
+                    *slot = (!outcome.is_success()).then(|| turn_text.clone());
+                }
+                if let Some(reason) = outcome.message() {
+                    // TurnFinished already told the UI to go idle; this makes
+                    // sure the user learns *why* the turn ended early instead
+                    // of seeing a silent "ready".
+                    turn_sink.send(json!({
+                        "type": "turn_result",
+                        "ok": false,
+                        "reason": reason,
+                    }));
+                    turn_sink.notice("error", &reason);
                 }
             }
             Err(error) => {
@@ -388,6 +426,41 @@ fn spawn_turn(
                 turn_sink.notice("error", &error);
             }
         }
+    })
+}
+
+/// Bridge backend for a provider/model picked in the oracle-model menu, so the
+/// user does not have to write an `[oracle]` section by hand.
+fn oracle_bridge_for(cfg: &ProviderConfig, model: &str) -> crate::oracle::OracleBackend {
+    use crate::oracle::{BridgeConfig, BridgeFormat, OracleBackend};
+    let base = cfg
+        .base_url
+        .clone()
+        .unwrap_or_else(|| cfg.kind.default_base_url().to_string());
+    let base = base.trim_end_matches('/');
+    let (url, format) = match cfg.kind {
+        ProviderKind::Anthropic => (
+            format!("{base}/messages"),
+            BridgeFormat::AnthropicMessages,
+        ),
+        ProviderKind::Gemini => (
+            format!("{base}/openai/chat/completions"),
+            BridgeFormat::OpenAiChat,
+        ),
+        ProviderKind::OpenAiCompat => {
+            let url = if base.ends_with("/v1") {
+                format!("{base}/chat/completions")
+            } else {
+                format!("{base}/v1/chat/completions")
+            };
+            (url, BridgeFormat::OpenAiChat)
+        }
+    };
+    OracleBackend::Bridge(BridgeConfig {
+        url,
+        model: Some(model.to_string()),
+        api_key_env: Some(cfg.api_key_env.clone()),
+        format,
     })
 }
 
@@ -433,7 +506,7 @@ fn load_last_choice(workspace: &std::path::Path) -> Option<(String, String)> {
 async fn drive_loop<R: AsyncRead + Unpin>(
     reader: BufReader<R>,
     sink: Arc<DriveSink>,
-    options: DriveOptions,
+    mut options: DriveOptions,
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<Arc<dyn LlmProvider>>,
 ) {
@@ -471,6 +544,11 @@ async fn drive_loop<R: AsyncRead + Unpin>(
     preferences.set_turbo(options.turbo);
     if let Err(error) = preferences.save_workspace(&options.workspace) {
         sink.notice("error", &error);
+    }
+    // Restore the oracle model independently of the main model.
+    if let (Some(client), Some(saved)) = (options.oracle.as_ref(), preferences.oracle_model.as_ref())
+    {
+        client.set_model(Some(saved.clone()));
     }
     let mut structured_override: Option<bool> = options.structured.then_some(true);
     let schemaless_override: Option<bool> = options.schemaless.then_some(true);
@@ -513,6 +591,13 @@ async fn drive_loop<R: AsyncRead + Unpin>(
         }
     }
     send_providers(&sink, &provider_name, &model, &book);
+    // Offer the remembered class on every open so it can be corrected.
+    sink.send(json!({
+        "type": "model_class_prompt",
+        "provider": provider_name,
+        "model": model,
+        "current": preferences.model_class(&model),
+    }));
     let mut lines = reader.lines();
     loop {
         let line = if let Some(handle) = turn.as_mut() {
@@ -982,7 +1067,92 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                     sink.notice("error", &error);
                 }
                 sink.notice("info", &format!("model -> {model} ({provider_name})"));
+                sink.send(json!({
+                    "type": "model_class_prompt",
+                    "provider": provider_name,
+                    "model": model,
+                    "current": preferences.model_class(&model),
+                }));
                 send_providers(&sink, &provider_name, &model, &book);
+            }
+            "set_oracle_model" => {
+                let value = command
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let requested_provider = command
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                // Picking a model is enough: if no oracle is configured yet,
+                // build a bridge from the provider that serves that model.
+                if options.oracle.is_none() && !value.is_empty() {
+                    let Some(cfg) = book.get(&requested_provider).cloned() else {
+                        sink.notice(
+                            "error",
+                            "no provider for that model — open /oracle-model and pick from the list",
+                        );
+                        continue;
+                    };
+                    options.oracle = Some(Arc::new(crate::oracle::OracleClient::new(
+                        oracle_bridge_for(&cfg, &value),
+                    )));
+                    sink.notice(
+                        "info",
+                        &format!("oracle configured from provider {requested_provider}"),
+                    );
+                }
+                match options.oracle.as_ref() {
+                    None => {
+                        preferences.set_oracle_model(None);
+                        sink.notice("info", "oracle model cleared (oracle is not configured)");
+                    }
+                    Some(client) if value.is_empty() => {
+                        client.set_model(None);
+                        preferences.set_oracle_model(None);
+                        sink.notice("info", "oracle model -> provider default");
+                    }
+                    Some(client) => {
+                        client.set_model(Some(value.clone()));
+                        preferences.set_oracle_model(Some(&value));
+                        sink.notice(
+                            "info",
+                            &format!("oracle model -> {value} (separate from the main model)"),
+                        );
+                    }
+                }
+                if let Err(error) = preferences.save_workspace(&options.workspace) {
+                    sink.notice("error", &error);
+                }
+            }
+            "set_model_class" => {
+                let Some(model_value) = command.get("model").and_then(|v| v.as_str()) else {
+                    sink.notice("error", "set_model_class without model");
+                    continue;
+                };
+                let class = command
+                    .get("class")
+                    .and_then(|v| v.as_str())
+                    .and_then(ModelClass::parse);
+                preferences.set_model_class(model_value, class);
+                if let Err(error) = preferences.save_workspace(&options.workspace) {
+                    sink.notice("error", &error);
+                }
+                sink.notice(
+                    "info",
+                    &match class {
+                        Some(class) => format!("model class {model_value} -> {}", class.as_str()),
+                        None => format!("model class {model_value} cleared"),
+                    },
+                );
+                sink.send(json!({
+                    "type": "model_class",
+                    "model": model_value,
+                    "class": class.map(|class| class.as_str()),
+                }));
             }
             "url_test" => {
                 let kind = command
@@ -1139,6 +1309,7 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                     false,
                                     epoch_percent_override,
                                 ),
+                                preferences.model_class(&model),
                             )
                             .0;
                             let effective = structured_override.unwrap_or(auto);
@@ -1300,6 +1471,7 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                 &knobs,
                                 ledger.as_ref(),
                                 recent_reads,
+                                preferences.model_class(&model),
                                 &sink,
                             ));
                         }
@@ -1308,6 +1480,91 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                             model = value.to_string();
                             save_last_choice(&options.workspace, &provider_name, &model);
                             sink.notice("info", &format!("model -> {model}"));
+                            sink.send(json!({
+                                "type": "model_class_prompt",
+                                "provider": provider_name,
+                                "model": model,
+                                "current": preferences.model_class(&model),
+                            }));
+                        }
+                        ("oracle-model", value) => match options.oracle.as_ref() {
+                            None => sink.notice(
+                                "error",
+                                "oracle is not configured ([oracle] in config.toml)",
+                            ),
+                            Some(client) => {
+                                let trimmed = value.trim();
+                                if trimmed.is_empty() {
+                                    sink.notice(
+                                        "info",
+                                        &format!(
+                                            "oracle model: {} (set with /oracle-model <name>)",
+                                            client
+                                                .model()
+                                                .unwrap_or_else(|| "(provider default)".to_string())
+                                        ),
+                                    );
+                                } else {
+                                    client.set_model(Some(trimmed.to_string()));
+                                    preferences.set_oracle_model(Some(trimmed));
+                                    if let Err(error) =
+                                        preferences.save_workspace(&options.workspace)
+                                    {
+                                        sink.notice("error", &error);
+                                    }
+                                    sink.notice(
+                                        "info",
+                                        &format!("oracle model -> {trimmed} (separate from the main model)"),
+                                    );
+                                }
+                            }
+                        },
+                        ("oracle", _) => match options.oracle.as_ref() {
+                            None => sink.notice(
+                                "error",
+                                "oracle is not configured ([oracle] in config.toml)",
+                            ),
+                            Some(client) => sink.notice(
+                                "info",
+                                &format!(
+                                    "oracle: {} · model {} · ask_oracle tool available",
+                                    client.mode_str(),
+                                    client
+                                        .model()
+                                        .unwrap_or_else(|| "(provider default)".to_string()),
+                                ),
+                            ),
+                        },
+                        ("class", value) => {
+                            let trimmed = value.trim();
+                            if trimmed.is_empty() {
+                                sink.notice(
+                                    "info",
+                                    &format!(
+                                        "model class: {} (weak|medium|strong)",
+                                        preferences
+                                            .model_class(&model)
+                                            .map(|class| class.as_str())
+                                            .unwrap_or("unset")
+                                    ),
+                                );
+                            } else if let Some(class) = ModelClass::parse(trimmed) {
+                                preferences.set_model_class(&model, Some(class));
+                                if let Err(error) = preferences.save_workspace(&options.workspace) {
+                                    sink.notice("error", &error);
+                                }
+                                sink.notice(
+                                    "info",
+                                    &format!("model class {model} -> {}", class.as_str()),
+                                );
+                                sink.send(json!({
+                                    "type": "model_class",
+                                    "model": model,
+                                    "class": class.as_str(),
+                                }));
+                            } else {
+                                sink.notice("error", "usage: /class weak|medium|strong");
+                            }
                         }
                         ("undo", _) => {
                             if turn.is_some() {
@@ -1536,7 +1793,8 @@ async fn run_one_turn(
     shared_ledger: &Arc<tokio::sync::Mutex<Option<StateLedger>>>,
     stateless_memory: &Arc<Mutex<StatelessMemory>>,
     prompt: &str,
-) -> Result<(), String> {
+    subagent: Option<Arc<dyn crate::tools::dispatcher::SubagentRunner>>,
+) -> Result<crate::modes::RunOutcome, String> {
     let sessions_dir = crate::core::config::data_dir().join("sessions");
     let mut transcript = JsonlTranscript::new(session_id, &sessions_dir)
         .map_err(|e| format!("cannot open transcript: {e}"))?;
@@ -1545,6 +1803,13 @@ async fn run_one_turn(
     registry.set_approvals(!knobs.turbo);
     registry.set_plan_mode(knobs.plan);
     registry.set_session(session_id);
+    if let Some(client) = options.oracle.clone() {
+        registry.set_oracle(client);
+    }
+    if let Some(runner) = subagent {
+        registry.set_subagent(runner);
+    }
+    let model_class = Preferences::load(&options.workspace).model_class(model);
     let sys = crate::modes::instructions::build_turn_prompt_with(
         &options.workspace,
         knobs.plan,
@@ -1557,6 +1822,7 @@ async fn run_one_turn(
         model,
         provider.capabilities(),
         knobs,
+        model_class,
     );
     sink.send(json!({
         "type": "profile",
@@ -1587,10 +1853,19 @@ async fn run_one_turn(
         }
         DriveMode::Stateless => {
             let (structured, schemaless, _) =
-                stateless_choice(provider_name, model, provider.capabilities(), knobs);
+                stateless_choice(
+                    provider_name,
+                    model,
+                    provider.capabilities(),
+                    knobs,
+                    model_class,
+                );
             let mut config =
                 crate::modes::stateless::StatelessConfig::new(model, &options.workspace);
             config.model_profiles = Config::load().model_profiles;
+            config.model_class = model_class;
+            config.oracle = options.oracle.clone();
+            config.max_step_retries = Config::load().modes.stateless.max_step_retries;
             config.max_steps = options.max_steps.max(1);
             config.schemaless = schemaless;
             config.structured = structured;
@@ -1609,13 +1884,13 @@ async fn run_one_turn(
                 Some(stateless_memory),
             )
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
         }
         DriveMode::Hybrid => {
             let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
                 .with_max_steps(options.max_steps.max(1));
             config.model_profiles = Config::load().model_profiles;
+            config.model_class = model_class;
             if let Some(percent) = knobs.epoch_percent {
                 config = config.with_epoch_percent(percent);
             }
@@ -1632,7 +1907,6 @@ async fn run_one_turn(
                 &mut guard,
             )
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
         }
     }
@@ -1646,6 +1920,7 @@ fn context_report(
     knobs: &TurnKnobs,
     ledger: Option<&StateLedger>,
     recent_reads: Option<usize>,
+    model_class: Option<ModelClass>,
     sink: &DriveSink,
 ) -> serde_json::Value {
     let label = profile_label(
@@ -1654,6 +1929,7 @@ fn context_report(
         model,
         provider.capabilities(),
         knobs,
+        model_class,
     );
     let rendered = ledger
         .map(|ledger| ledger.render_compact())
@@ -1689,6 +1965,7 @@ fn context_report(
         Some(provider.capabilities().max_context_tokens),
         provider.is_local(),
         &Config::load().model_profiles,
+        model_class,
     );
     let mut lines = vec![
         format!("mode: {label} · {approval}"),
@@ -2114,6 +2391,7 @@ mod tests {
                 "mock-model".to_string(),
                 5,
             ),
+            oracle: None,
         }
     }
 

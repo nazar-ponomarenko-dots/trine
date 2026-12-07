@@ -80,6 +80,7 @@ impl OpenAiProvider {
             max_context_tokens: config.max_context_tokens,
             rpm_limit: config.rpm_limit,
             tpm_limit: config.tpm_limit,
+            is_local: crate::core::config::is_local_base_url(&config.base_url),
             supports_native_tools: config.supports_native_tools,
             supports_prompt_cache: config.supports_prompt_cache,
             reasoning_dialect: config.reasoning_dialect,

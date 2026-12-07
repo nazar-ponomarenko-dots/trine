@@ -37,6 +37,90 @@ impl ModelPricing {
     }
 }
 
+/// Coarse capability class the user picks when selecting a model. It is the
+/// fallback source for every profile parameter when no explicit
+/// `[models.profiles]` entry matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelClass {
+    Weak,
+    Medium,
+    Strong,
+    Frontier,
+}
+
+impl ModelClass {
+    pub const ALL: [ModelClass; 4] = [
+        ModelClass::Weak,
+        ModelClass::Medium,
+        ModelClass::Strong,
+        ModelClass::Frontier,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Weak => "weak",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+            Self::Frontier => "frontier",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "weak" | "small" | "tiny" | "low" => Some(Self::Weak),
+            "medium" | "mid" | "normal" | "balanced" => Some(Self::Medium),
+            "strong" | "large" | "big" | "high" => Some(Self::Strong),
+            "frontier" | "huge" | "max" | "xl" => Some(Self::Frontier),
+            _ => None,
+        }
+    }
+
+    /// Base profile for this class. Explicit per-model overrides are applied
+    /// afterwards and win.
+    pub fn profile(self, is_local: bool) -> ModelProfile {
+        let (window, output) = match self {
+            Self::Weak => (16_384, 4_096),
+            Self::Medium => (131_072, 16_384),
+            Self::Strong => (200_000, 64_000),
+            Self::Frontier => (1_000_000, 64_000),
+        };
+        let pricing = if is_local {
+            ModelPricing::free()
+        } else {
+            match self {
+                Self::Weak => ModelPricing {
+                    input_per_1m: 0.10,
+                    cached_per_1m: 0.025,
+                    output_per_1m: 0.40,
+                },
+                Self::Medium => ModelPricing {
+                    input_per_1m: 1.0,
+                    cached_per_1m: 0.25,
+                    output_per_1m: 4.0,
+                },
+                Self::Strong => ModelPricing {
+                    input_per_1m: 3.0,
+                    cached_per_1m: 0.75,
+                    output_per_1m: 15.0,
+                },
+                Self::Frontier => ModelPricing {
+                    input_per_1m: 5.0,
+                    cached_per_1m: 1.25,
+                    output_per_1m: 25.0,
+                },
+            }
+        };
+        ModelProfile {
+            context_window: window,
+            max_output_tokens: output,
+            supports_tools: true,
+            supports_prompt_cache: !is_local,
+            pricing,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelProfile {
     pub context_window: usize,
@@ -237,9 +321,15 @@ pub fn resolve_model_profile(
     provider_window: Option<usize>,
     is_local: bool,
     overrides: &HashMap<String, ModelProfileOverride>,
+    class: Option<ModelClass>,
 ) -> ModelProfile {
-    let mut profile = builtin_profile(model, is_local)
-        .unwrap_or_else(|| generic_profile(provider_window, is_local));
+    // Priority: user's class choice -> built-in registry -> generic window.
+    // Explicit `[models.profiles]` entries are applied last and win over all.
+    let mut profile = match class {
+        Some(class) => class.profile(is_local),
+        None => builtin_profile(model, is_local)
+            .unwrap_or_else(|| generic_profile(provider_window, is_local)),
+    };
     if let Some(window) = provider_window {
         profile.context_window = profile.context_window.min(window);
     }
@@ -297,26 +387,89 @@ mod tests {
                 ..Default::default()
             },
         );
-        let profile = resolve_model_profile("ollama/qwen2.5-coder:14b", Some(16_384), true, &overrides);
+        let profile =
+            resolve_model_profile("ollama/qwen2.5-coder:14b", Some(16_384), true, &overrides, None);
         assert_eq!(profile.context_window, 8_192);
         assert_eq!(profile.max_output_tokens, 4_096);
     }
 
     #[test]
     fn provider_window_caps_remote_profiles() {
-        let profile = resolve_model_profile("gpt-4o", Some(32_768), false, &HashMap::new());
+        let profile = resolve_model_profile("gpt-4o", Some(32_768), false, &HashMap::new(), None);
         assert_eq!(profile.context_window, 32_768);
     }
 
     #[test]
     fn generic_falls_back_to_provider_window() {
-        let remote = resolve_model_profile("mystery/model", Some(131_072), false, &HashMap::new());
+        let remote =
+            resolve_model_profile("mystery/model", Some(131_072), false, &HashMap::new(), None);
         assert_eq!(remote.context_window, 131_072);
         assert_eq!(remote.max_output_tokens, 8_192);
 
-        let local = resolve_model_profile("mystery", Some(4_096), true, &HashMap::new());
+        let local = resolve_model_profile("mystery", Some(4_096), true, &HashMap::new(), None);
         assert_eq!(local.context_window, 4_096);
         assert!(!local.supports_prompt_cache);
+    }
+
+    #[test]
+    fn class_sets_parameters_and_explicit_overrides_still_win() {
+        let weak = resolve_model_profile(
+            "mystery",
+            Some(1_000_000),
+            false,
+            &HashMap::new(),
+            Some(ModelClass::Weak),
+        );
+        assert_eq!(weak.context_window, 16_384);
+        assert_eq!(weak.max_output_tokens, 4_096);
+        assert!(weak.supports_prompt_cache);
+
+        let strong = resolve_model_profile(
+            "mystery",
+            None,
+            false,
+            &HashMap::new(),
+            Some(ModelClass::Strong),
+        );
+        assert_eq!(strong.context_window, 200_000);
+        assert_eq!(strong.max_output_tokens, 64_000);
+
+        let frontier = resolve_model_profile(
+            "mystery",
+            None,
+            false,
+            &HashMap::new(),
+            Some(ModelClass::Frontier),
+        );
+        assert_eq!(frontier.context_window, 1_000_000);
+        assert_eq!(frontier.max_output_tokens, 64_000);
+
+        let local = resolve_model_profile(
+            "mystery",
+            None,
+            true,
+            &HashMap::new(),
+            Some(ModelClass::Medium),
+        );
+        assert!(!local.supports_prompt_cache);
+        assert_eq!(local.pricing.input_per_1m, 0.0);
+
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "mystery".to_string(),
+            ModelProfileOverride {
+                context_window: Some(8_192),
+                ..Default::default()
+            },
+        );
+        let capped = resolve_model_profile(
+            "mystery",
+            None,
+            false,
+            &overrides,
+            Some(ModelClass::Strong),
+        );
+        assert_eq!(capped.context_window, 8_192, "explicit override wins");
     }
 
     #[test]

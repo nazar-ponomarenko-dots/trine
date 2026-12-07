@@ -22,6 +22,15 @@ pub const PLAN_SUFFIX: &str = "\n\nPLAN MODE is ACTIVE: read-only. The `edit` an
      turns and stays in your context until completed. The user will switch out of plan mode to \
      execute it.";
 
+pub const ORACLE_GUIDE: &str = "\n\nORACLE (use only if the `ask_oracle` tool is available): an \
+     independent senior model with no tools and no access to this session — it knows only the \
+     brief you send. Call it when you are stuck (the same error keeps failing), before a risky \
+     design decision, or to review a pending diff. Give it: `goal` (one concrete question), \
+     `exact_error` (verbatim), `already_tried` (so it does not repeat you), `constraints`, and the \
+     relevant code via `relevant_code`, `files` (workspace paths) or `include_diff`. Keep the \
+     brief small and specific. Treat the answer as advice: check it against the workspace before \
+     acting, and never send secrets.";
+
 /// Collect project instructions from the workspace and its ancestors.
 ///
 /// At most one file per directory is used (first match in [`INSTRUCTION_FILES`]),
@@ -125,6 +134,7 @@ pub fn build_turn_prompt_with(
     if plan_mode {
         prompt.push_str(PLAN_SUFFIX);
     }
+    prompt.push_str(ORACLE_GUIDE);
     let todos = crate::tools::todo::read_todos(workspace, session);
     if crate::tools::todo::has_open(&todos) {
         prompt.push_str(&crate::tools::todo::render_prompt_block(&todos));

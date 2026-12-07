@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::core::model_profiles::ModelClass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +52,10 @@ pub struct Preferences {
     pub approvals: Option<ApprovalMode>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Remembered capability class per model id (weak/medium/strong).
+    pub model_classes: HashMap<String, ModelClass>,
+    /// Model used by the external Oracle, independent of the main model.
+    pub oracle_model: Option<String>,
 }
 
 impl Preferences {
@@ -80,6 +87,10 @@ impl Preferences {
         if next.model.is_some() {
             self.model = next.model;
         }
+        if next.oracle_model.is_some() {
+            self.oracle_model = next.oracle_model;
+        }
+        self.model_classes.extend(next.model_classes);
     }
 
     pub fn save(&self, _workspace: &Path) -> Result<PathBuf, String> {
@@ -114,6 +125,25 @@ impl Preferences {
     pub fn set_model(&mut self, provider: Option<&str>, model: &str) {
         self.provider = provider.map(str::to_string);
         self.model = Some(model.to_string());
+    }
+
+    pub fn model_class(&self, model: &str) -> Option<ModelClass> {
+        self.model_classes.get(model).copied()
+    }
+
+    pub fn set_model_class(&mut self, model: &str, class: Option<ModelClass>) {
+        match class {
+            Some(class) => {
+                self.model_classes.insert(model.to_string(), class);
+            }
+            None => {
+                self.model_classes.remove(model);
+            }
+        }
+    }
+
+    pub fn set_oracle_model(&mut self, model: Option<&str>) {
+        self.oracle_model = model.map(str::to_string);
     }
 
     pub fn recall(
@@ -179,6 +209,21 @@ mod tests {
         );
         assert_eq!(PreferenceMode::parse("invalid"), None);
         assert_eq!(Preferences::default().approvals, None);
+    }
+
+    #[test]
+    fn model_classes_and_oracle_model_persist() {
+        let mut prefs = Preferences::default();
+        prefs.set_model_class("model-a", Some(ModelClass::Strong));
+        prefs.set_oracle_model(Some("oracle-x"));
+        let text = toml::to_string_pretty(&prefs).unwrap();
+        let back: Preferences = toml::from_str(&text).unwrap();
+        assert_eq!(back.model_class("model-a"), Some(ModelClass::Strong));
+        assert_eq!(back.model_class("model-b"), None);
+        assert_eq!(back.oracle_model.as_deref(), Some("oracle-x"));
+        let mut back = back;
+        back.set_model_class("model-a", None);
+        assert_eq!(back.model_class("model-a"), None);
     }
 
     #[test]

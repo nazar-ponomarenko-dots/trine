@@ -1,10 +1,23 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn git(workspace: &Path, args: &[&str]) -> Option<String> {
+use crate::core::config::data_dir;
+
+/// Max checkpoints kept in the undo stack (older ones are dropped).
+const STACK_LIMIT: usize = 20;
+
+fn git_init(store: &Path) -> Option<()> {
     let out = Command::new("git")
-        .arg("-C")
-        .arg(workspace.to_str()?)
+        .args(["init", "-q", "--bare"])
+        .arg(store)
+        .output()
+        .ok()?;
+    out.status.success().then_some(())
+}
+fn git(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg(format!("--git-dir={}", git_dir.display()))
+        .arg(format!("--work-tree={}", work_tree.display()))
         .args(args)
         .output()
         .ok()?;
@@ -14,30 +27,10 @@ fn git(workspace: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
-fn add_history(workspace: &Path) -> Option<()> {
-    if workspace.join(".trine").try_exists().ok() != Some(true) {
-        return Some(());
-    }
-    git(workspace, &["add", "-f", "--", ".trine"]).map(|_| ())
-}
-
-fn git_commit(workspace: &Path, message: &str) -> Option<String> {
+fn git_commit(git_dir: &Path, work_tree: &Path, message: &str) -> Option<String> {
     if git(
-        workspace,
+        git_dir,
+        work_tree,
         &[
             "-c",
             "user.name=trine",
@@ -51,14 +44,41 @@ fn git_commit(workspace: &Path, message: &str) -> Option<String> {
     )
     .is_none()
     {
-        git(workspace, &["rev-parse", "--verify", "HEAD"])?;
+        git(git_dir, work_tree, &["rev-parse", "--verify", "HEAD"])?;
     }
-    git(workspace, &["rev-parse", "--short", "HEAD"])
+    git(git_dir, work_tree, &["rev-parse", "--short", "HEAD"])
 }
 
+fn has_changes(git_dir: &Path, work_tree: &Path) -> bool {
+    git(git_dir, work_tree, &["status", "--porcelain"])
+        .map(|status| !status.is_empty())
+        .unwrap_or(false)
+}
+
+/// Stable per-workspace folder name derived from the canonical path.
+fn workspace_key(workspace: &Path) -> String {
+    let canonical = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let bytes = canonical.to_string_lossy();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Turn checkpoints kept outside the user's repository: a private bare git
+/// store under the trine data dir, with the workspace as its work tree. The
+/// user's own `.git`, HEAD and index are never touched, so agent turns leave
+/// no commits in their history.
 pub struct GitCheckpoints {
     stack: Vec<String>,
     enabled: bool,
+    store: Option<PathBuf>,
+    #[cfg(test)]
+    store_root: Option<PathBuf>,
 }
 
 impl Default for GitCheckpoints {
@@ -72,41 +92,63 @@ impl GitCheckpoints {
         Self {
             stack: Vec::new(),
             enabled: true,
+            store: None,
+            #[cfg(test)]
+            store_root: None,
         }
     }
 
+    /// Tests point the shadow store at a temp dir instead of the data dir.
+    #[cfg(test)]
+    fn with_store_root(mut self, root: PathBuf) -> Self {
+        self.store_root = Some(root);
+        self
+    }
+
     pub fn ensure_repo(&mut self, workspace: &Path) -> Option<String> {
-        if workspace.join(".git").try_exists().ok() != Some(true) {
-            git(workspace, &["init", "-q"])?;
+        #[cfg(test)]
+        let root = self.store_root.clone().unwrap_or_else(data_dir);
+        #[cfg(not(test))]
+        let root = data_dir();
+        let store = root.join("checkpoints").join(workspace_key(workspace));
+        if !store.join("HEAD").try_exists().ok()? {
+            std::fs::create_dir_all(&store).ok()?;
+            git_init(&store)?;
+            // Keep trine's own state (sessions, memory, logs) out of snapshots.
+            let exclude = store.join("info").join("exclude");
+            let _ = std::fs::create_dir_all(exclude.parent()?);
+            let _ = std::fs::write(&exclude, ".trine/\n");
         }
-        if git(workspace, &["rev-parse", "--verify", "HEAD"]).is_none() {
-            git(workspace, &["add", "-A"])?;
-            add_history(workspace)?;
-            git_commit(workspace, "trine: initial checkpoint")?;
+        if !store.join("HEAD").try_exists().ok()? {
+            return None;
         }
+        self.store = Some(store);
         self.stack.clear();
         self.enabled = true;
-        git(workspace, &["rev-parse", "--short", "HEAD"])
+        let store = self.store.as_deref()?;
+        if git(store, workspace, &["rev-parse", "--verify", "HEAD"]).is_none() {
+            git(store, workspace, &["add", "-A"])?;
+            git_commit(store, workspace, "trine: initial checkpoint")?;
+        }
+        git(store, workspace, &["rev-parse", "--short", "HEAD"])
     }
 
     pub fn snapshot_before_turn(&mut self, workspace: &Path, label: &str) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        git(workspace, &["add", "-A"])?;
-        add_history(workspace)?;
-        if git(workspace, &["status", "--porcelain"])
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-        {
+        let store = self.store.as_deref()?.to_path_buf();
+        git(&store, workspace, &["add", "-A"])?;
+        if has_changes(&store, workspace) {
             git_commit(
+                &store,
                 workspace,
                 &format!("trine: checkpoint before turn — {label}"),
             )?;
         }
-        let hash = git(workspace, &["rev-parse", "--short", "HEAD"])?;
+        let hash = git(&store, workspace, &["rev-parse", "--short", "HEAD"])?;
         self.stack.push(hash.clone());
-        if self.stack.len() > 20 {
+        if self.stack.len() > STACK_LIMIT {
             self.stack.remove(0);
         }
         Some(hash)
@@ -116,13 +158,10 @@ impl GitCheckpoints {
         if !self.enabled {
             return None;
         }
-        git(workspace, &["add", "-A"])?;
-        add_history(workspace)?;
-        if git(workspace, &["status", "--porcelain"])
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-        {
-            git_commit(workspace, &format!("trine: turn done — {label}"))
+        let store = self.store.as_deref()?;
+        git(store, workspace, &["add", "-A"])?;
+        if has_changes(store, workspace) {
+            git_commit(store, workspace, &format!("trine: turn done — {label}"))
         } else {
             None
         }
@@ -133,16 +172,17 @@ impl GitCheckpoints {
         self.rollback_to(workspace, &hash)
     }
 
-    /// Recent trine checkpoint commits: (short hash, subject), newest first.
-    pub fn list(&self, workspace: &Path, limit: usize) -> Vec<(String, String)> {
+    /// Recent trine checkpoint commits in this workspace's store: (short hash,
+    /// subject), newest first.
+    pub fn list(&self, _workspace: &Path, limit: usize) -> Vec<(String, String)> {
+        let Some(store) = self.store.as_deref() else {
+            return Vec::new();
+        };
+        let work_tree = _workspace;
         git(
-            workspace,
-            &[
-                "log",
-                &format!("-n {limit}"),
-                "--format=%h%x1f%s",
-                "--grep=^trine:",
-            ],
+            store,
+            work_tree,
+            &["log", &format!("-n {limit}"), "--format=%h%x1f%s"],
         )
         .map(|out| {
             out.lines()
@@ -160,29 +200,10 @@ impl GitCheckpoints {
     }
 
     fn rollback_to(&self, workspace: &Path, hash: &str) -> Option<String> {
-        let trine = workspace.join(".trine");
-        let backup = std::env::temp_dir().join(format!(
-            "trine-rollback-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_nanos()
-        ));
-        let had_history = trine.try_exists().ok() == Some(true);
-        if had_history {
-            copy_dir(&trine, &backup).ok()?;
-        }
-        git(workspace, &["reset", "-q", "--hard", hash])?;
-        git(workspace, &["clean", "-qfd"])?;
-        if had_history {
-            let _ = std::fs::remove_dir_all(&trine);
-            copy_dir(&backup, &trine).ok()?;
-            let _ = std::fs::remove_dir_all(&backup);
-        }
-        git(workspace, &["add", "-A"])?;
-        add_history(workspace)?;
-        git_commit(workspace, &format!("trine: rollback to {hash}"))
+        let store = self.store.as_deref()?;
+        git(store, workspace, &["reset", "-q", "--hard", hash])?;
+        git(store, workspace, &["clean", "-qfd"])?;
+        Some(hash.to_string())
     }
 }
 
@@ -190,23 +211,43 @@ impl GitCheckpoints {
 mod tests {
     use super::*;
 
-    fn temp_workspace() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "trine-git-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempWorkspace {
+        dir: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "trine-git-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { dir }
+        }
+
+        fn checkpoints(&self) -> GitCheckpoints {
+            GitCheckpoints::new().with_store_root(self.dir.join("data"))
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     #[test]
-    fn checkpoint_cycle_commits_and_rolls_back() {
-        let ws = temp_workspace();
+    fn checkpoint_cycle_leaves_user_repo_alone() {
+        let temp = TempWorkspace::new("cycle");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("code.txt"), "v1").unwrap();
+        // A user repository that must stay untouched.
+        assert!(Command::new("git").arg("-C").arg(&ws).args(["init", "-q"]).status().unwrap().success());
 
-        let mut ck = GitCheckpoints::new();
+        let mut ck = temp.checkpoints();
         let head = ck.ensure_repo(&ws).expect("repo ready");
         assert!(!head.is_empty(), "initial checkpoint made");
 
@@ -231,14 +272,29 @@ mod tests {
         assert!(!ws.join("extra.txt").exists(), "turn leftovers cleaned");
         assert_eq!(head, before, "pre-turn snapshot is the initial HEAD");
 
-        let _ = std::fs::remove_dir_all(&ws);
+        // The user's repository saw none of it.
+        let user_log = Command::new("git")
+            .arg("-C")
+            .arg(&ws)
+            .args(["log", "--oneline"])
+            .output()
+            .unwrap();
+        assert!(
+            !user_log.status.success() || user_log.stdout.is_empty(),
+            "no commits in the user repository: {}",
+            String::from_utf8_lossy(&user_log.stdout)
+        );
+        let stored = temp.dir.join("data/checkpoints").join(workspace_key(&ws));
+        assert!(stored.exists(), "shadow store lives in the data dir");
     }
 
     #[test]
     fn rollback_all_returns_to_first_checkpoint() {
-        let ws = temp_workspace();
+        let temp = TempWorkspace::new("all");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("code.txt"), "v1").unwrap();
-        let mut ck = GitCheckpoints::new();
+        let mut ck = temp.checkpoints();
         let head = ck.ensure_repo(&ws).expect("repo ready");
 
         ck.snapshot_before_turn(&ws, "turn one").expect("snap1");
@@ -256,14 +312,15 @@ mod tests {
             ck.rollback_last(&ws).is_none(),
             "stack cleared — no further undo"
         );
-        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
     fn session_history_survives_rollback() {
-        let ws = temp_workspace();
+        let temp = TempWorkspace::new("session");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("code.txt"), "seed").unwrap();
-        let mut ck = GitCheckpoints::new();
+        let mut ck = temp.checkpoints();
         ck.ensure_repo(&ws).expect("repo ready");
         ck.snapshot_before_turn(&ws, "turn one").expect("snapshot");
 
@@ -283,6 +340,5 @@ mod tests {
             ws.join(".trine/sessions/s1.jsonl").exists(),
             "session history survives rollback"
         );
-        let _ = std::fs::remove_dir_all(&ws);
     }
 }

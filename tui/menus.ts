@@ -324,6 +324,60 @@ export function fillModelsMenu(): void {
   renderMenu()
 }
 
+export function openOracleModelMenu(): void {
+  openMenu("oracle model", "· enter select · esc close · same models as /models", {
+    width: 80,
+    height: 22,
+  })
+  fillOracleModelMenu()
+  send({ type: "providers_list" })
+  for (const provider of providers.cache) {
+    send({ type: "discover_models", name: provider.name })
+  }
+}
+
+export function fillOracleModelMenu(): void {
+  if (!menu || menu.title !== "oracle model") return
+  const seen = new Set<string>()
+  const items: MenuItem[] = []
+  for (const provider of providers.cache) {
+    const models = [...(providers.models[provider.name] ?? []), ...(provider.models ?? [])]
+    for (const model of models) {
+      if (!model || seen.has(model)) continue
+      seen.add(model)
+      items.push({
+        name: `  ↳ ${model}`,
+        description: `${provider.name} · use as the oracle model`,
+        run: () => send({ type: "set_oracle_model", provider: provider.name, model }),
+      })
+    }
+  }
+  items.push({
+    name: "↺ provider default",
+    description: "drop the override and use the model from config.toml",
+    run: () => send({ type: "set_oracle_model", model: "" }),
+  })
+  menu.items = items
+  renderMenu()
+}
+
+export function openClassMenu(provider: string, model: string, current?: string): void {
+  openMenu("model class", `· ${model} · enter save · esc keep`, { width: 66, height: 12 })
+  if (!menu) return
+  const rows = [
+    ["weak", "small / tiny / local: 16k window · 4k output · guided loop"],
+    ["medium", "balanced: 128k window · 16k output · normal packing"],
+    ["strong", "large: 200k window · 64k output · free-form loop"],
+    ["frontier", "frontier: 1M window · 64k output · free-form loop"],
+  ] as const
+  menu.items = rows.map(([name, description]) => ({
+    name: `${current === name ? "●" : "○"} ${name}`,
+    description,
+    run: () => send({ type: "set_model_class", provider, model, class: name }),
+  }))
+  renderMenu()
+}
+
 let messageMenuActive = false
 
 export function openMessageHistory(): void {
@@ -371,6 +425,7 @@ export function messageKeyExtra(key: { name: string; sequence?: string }): boole
 export function onModelsRefreshed(): void {
   if (!menu) return
   if (menu.title === "providers & models") fillModelsMenu()
+  if (menu.title === "oracle model") fillOracleModelMenu()
 }
 
 function formatSessionDate(seconds: number): string {

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -165,6 +165,23 @@ fn normalize_ops(value: Value) -> Result<Value, serde_json::Error> {
     }
 }
 
+/// What the main agent asks a subagent to do.
+#[derive(Debug, Clone)]
+pub struct SubagentSpec {
+    pub prompt: String,
+    pub mode: String,
+    pub epoch_percent: Option<u8>,
+    pub model: String,
+    pub max_steps: Option<usize>,
+}
+
+/// Runs a nested agent loop for the `subagent` tool. Implemented outside the
+/// dispatcher so tools stay independent from providers and modes.
+#[async_trait::async_trait]
+pub trait SubagentRunner: Send + Sync {
+    async fn run_subagent(&self, spec: SubagentSpec) -> Result<String, String>;
+}
+
 pub struct ToolRegistry {
     workspace_root: PathBuf,
     approvals: std::sync::atomic::AtomicBool,
@@ -177,6 +194,7 @@ pub struct ToolRegistry {
     goal: Mutex<String>,
     session: Mutex<String>,
     oracle: Option<Arc<OracleClient>>,
+    subagent: Option<Arc<dyn SubagentRunner>>,
     hashline_legacy: bool,
 }
 
@@ -203,6 +221,7 @@ impl ToolRegistry {
             goal: Mutex::new(String::new()),
             session: Mutex::new(String::new()),
             oracle: None,
+            subagent: None,
             hashline_legacy: false,
         }
     }
@@ -245,6 +264,14 @@ impl ToolRegistry {
 
     pub fn oracle(&self) -> Option<&Arc<OracleClient>> {
         self.oracle.as_ref()
+    }
+
+    pub fn set_subagent(&mut self, runner: Arc<dyn SubagentRunner>) {
+        self.subagent = Some(runner);
+        if !self.defs.contains_key("subagent") {
+            let def = subagent_definition();
+            self.defs.insert(def.name.clone(), def);
+        }
     }
 
     pub fn workspace_root(&self) -> &PathBuf {
@@ -560,8 +587,41 @@ impl ToolRegistry {
             "todo" => {
                 crate::tools::todo::set_todos(&self.workspace_root, &self.session_key(), args)
             }
+            "subagent" => {
+                let spec = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|prompt| !prompt.trim().is_empty())
+                    .map(|prompt| SubagentSpec {
+                        prompt: prompt.to_string(),
+                        mode: args
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or("stateless")
+                            .to_string(),
+                        epoch_percent: args
+                            .get("epoch_percent")
+                            .and_then(Value::as_u64)
+                            .map(|percent| percent.clamp(1, 95) as u8),
+                        model: args
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default")
+                            .to_string(),
+                        max_steps: args
+                            .get("max_steps")
+                            .and_then(Value::as_u64)
+                            .map(|steps| steps as usize),
+                    })
+                    .ok_or_else(|| "missing `prompt`".to_string());
+                match (spec, self.subagent.as_ref()) {
+                    (Ok(spec), Some(runner)) => runner.run_subagent(spec).await,
+                    (Ok(_), None) => Err("subagent is not configured".into()),
+                    (Err(error), _) => Err(error),
+                }
+            }
             "ask_oracle" => match self.oracle.as_deref() {
-                Some(client) => ask_oracle(client, args).await,
+                Some(client) => ask_oracle(client, args, self.workspace_root()).await,
                 None => Err("ask_oracle is not configured (run with --oracle bridge|relay)".into()),
             },
             other => Err(format!("unknown tool: {other}")),
@@ -616,27 +676,72 @@ impl ToolRegistry {
     }
 }
 
-fn oracle_definition() -> Option<ToolDefinition> {
-    Some(ToolDefinition {
-        name: "ask_oracle".into(),
-        description: "Escalate to the external Oracle when stuck: send a compact brief (goal,                       exact error, already tried) and get the single next action back."
+fn subagent_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "subagent".into(),
+        description: "Delegate a scoped, self-contained task to a fresh subagent with its own \
+                      context and tools. It does NOT see this conversation: put everything it \
+                      needs into `prompt` (goal, files, constraints, what to return). Choose its \
+                      `mode` (basic / stateless / hybrid with epoch_percent) and `model` \
+                      (default = the main model, oracle = the external oracle model). It returns \
+                      a final report; use it for parallel-ish exploration, a second opinion, or \
+                      to keep bulky work out of your context."
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["plan", "debug", "diff_review"], "default": "debug"},
-                "goal": {"type": "string"},
-                "constraints": {"type": "array", "items": {"type": "string"}},
-                "relevant_code": {"type": "string"},
-                "exact_error": {"type": "string"},
-                "already_tried": {"type": "array", "items": {"type": "string"}}
+                "prompt": {"type": "string", "description": "Complete task brief: goal, relevant paths, constraints, expected output"},
+                "mode": {"type": "string", "enum": ["basic", "stateless", "hybrid"], "default": "stateless"},
+                "epoch_percent": {"type": "integer", "minimum": 1, "maximum": 95, "description": "Hybrid epoch threshold (only for mode=hybrid)"},
+                "model": {"type": "string", "default": "default", "description": "'default' for the main model, 'oracle' for a single external-oracle request (mode is ignored), or a model id"},
+                "max_steps": {"type": "integer", "minimum": 1, "description": "Optional step cap for the subagent (default 12)"}
+            },
+            "required": ["prompt"]
+        }),
+    }
+}
+
+fn oracle_definition() -> Option<ToolDefinition> {
+    Some(ToolDefinition {
+        name: "ask_oracle".into(),
+        description: "Escalate to an independent external senior model when you are stuck or a \
+                      second opinion is worth it. It has no tools and cannot see this session: \
+                      everything it knows is what you put in the brief. It answers with one \
+                      concrete next action. Use it after a repeated failure, an ambiguous design \
+                      choice, or when reviewing a diff; do not use it for routine steps. Always \
+                      include the exact error, what you already tried, and only the relevant code."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["plan", "debug", "diff_review"],
+                    "default": "debug",
+                    "description": "plan = choose an approach; debug = explain/fix a failure; diff_review = review the pending change"
+                },
+                "goal": {"type": "string", "description": "One concrete question or objective for the oracle"},
+                "constraints": {"type": "array", "items": {"type": "string"}, "description": "Rules the answer must respect (no new deps, keep API, ...)"},
+                "relevant_code": {"type": "string", "description": "Code or diff to attach inline"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Workspace-relative paths to attach instead of pasting them"},
+                "include_diff": {"type": "boolean", "description": "Attach the current git diff of the workspace"},
+                "exact_error": {"type": "string", "description": "Verbatim compiler/test/runtime error"},
+                "already_tried": {"type": "array", "items": {"type": "string"}, "description": "Attempts that failed, so the oracle does not repeat them"}
             },
             "required": ["goal"]
         }),
     })
 }
 
-async fn ask_oracle(client: &OracleClient, args: &Value) -> Result<String, String> {
+const ORACLE_MAX_FILE_CHARS: usize = 16_000;
+const ORACLE_MAX_DIFF_CHARS: usize = 12_000;
+const ORACLE_MAX_CODE_CHARS: usize = 48_000;
+
+async fn ask_oracle(
+    client: &OracleClient,
+    args: &Value,
+    workspace: &Path,
+) -> Result<String, String> {
     let goal = args
         .get("goal")
         .and_then(Value::as_str)
@@ -659,14 +764,11 @@ async fn ask_oracle(client: &OracleClient, args: &Value) -> Result<String, Strin
             })
             .unwrap_or_default()
     };
+    let code = oracle_code(args, workspace);
     let mut brief = OracleBrief::new(mode, goal)
         .with_constraints(strings("constraints"))
         .with_tried(strings("already_tried"))
-        .with_code(
-            args.get("relevant_code")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
+        .with_code(code);
     if let Some(error) = args.get("exact_error").and_then(Value::as_str) {
         brief = brief.with_error(error);
     }
@@ -676,8 +778,67 @@ async fn ask_oracle(client: &OracleClient, args: &Value) -> Result<String, Strin
         .map_err(|e| e.to_string())?;
     Ok(ok_content(json!({
         "oracle_mode": client.mode_str(),
+        "oracle_model": client.model(),
         "answer": answer
     })))
+}
+
+/// Build the code/diff attachment for an oracle brief from inline code plus
+/// `files` (workspace-relative, sandboxed) and `include_diff`.
+fn oracle_code(args: &Value, workspace: &Path) -> String {
+    let mut code = args
+        .get("relevant_code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(files) = args.get("files").and_then(Value::as_array) {
+        for file in files.iter().filter_map(Value::as_str) {
+            if code.chars().count() >= ORACLE_MAX_CODE_CHARS {
+                break;
+            }
+            let path = match resolve_workspace_path(workspace, file) {
+                Ok(path) => path,
+                Err(error) => {
+                    code.push_str(&format!("\n--- {file} (unavailable: {error}) ---\n"));
+                    continue;
+                }
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let text: String = text.chars().take(ORACLE_MAX_FILE_CHARS).collect();
+                    code.push_str(&format!("\n--- {file} ---\n{text}\n"));
+                }
+                Err(error) => {
+                    code.push_str(&format!("\n--- {file} (unreadable: {error}) ---\n"));
+                }
+            }
+        }
+    }
+    if args
+        .get("include_diff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        match std::process::Command::new("git")
+            .arg("diff")
+            .current_dir(workspace)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let diff = String::from_utf8_lossy(&out.stdout);
+                let diff: String = diff.chars().take(ORACLE_MAX_DIFF_CHARS).collect();
+                if !diff.trim().is_empty() {
+                    code.push_str(&format!("\n--- git diff ---\n{diff}\n"));
+                }
+            }
+            Ok(out) => code.push_str(&format!(
+                "\n--- git diff failed (exit {}) ---\n",
+                out.status.code().unwrap_or(-1)
+            )),
+            Err(error) => code.push_str(&format!("\n--- git diff unavailable: {error} ---\n")),
+        }
+    }
+    code.chars().take(ORACLE_MAX_CODE_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -1097,6 +1258,76 @@ mod tests {
             .await;
         assert!(out.is_error, "relay without a reply must time out");
         assert!(out.content.contains("timed out"), "{}", out.content);
+    }
+
+    struct RecordingSubagent {
+        seen: Mutex<Vec<SubagentSpec>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SubagentRunner for RecordingSubagent {
+        async fn run_subagent(&self, spec: SubagentSpec) -> Result<String, String> {
+            self.seen.lock().unwrap().push(spec);
+            Ok("subagent report".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_tool_is_registered_only_when_configured_and_forwards_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new(dir.path());
+        assert!(!reg.definitions().iter().any(|def| def.name == "subagent"));
+        let out = reg.call("c0", "subagent", &json!({"prompt": "x"})).await;
+        assert!(out.is_error);
+
+        let runner = Arc::new(RecordingSubagent {
+            seen: Mutex::new(Vec::new()),
+        });
+        reg.set_subagent(runner.clone());
+        assert!(reg.definitions().iter().any(|def| def.name == "subagent"));
+        let out = reg
+            .call(
+                "c1",
+                "subagent",
+                &json!({
+                    "prompt": "map the parser",
+                    "mode": "hybrid",
+                    "epoch_percent": 50,
+                    "model": "oracle",
+                    "max_steps": 3
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "subagent report");
+        let seen = runner.seen.lock().unwrap();
+        assert_eq!(seen[0].prompt, "map the parser");
+        assert_eq!(seen[0].mode, "hybrid");
+        assert_eq!(seen[0].epoch_percent, Some(50));
+        assert_eq!(seen[0].model, "oracle");
+        assert_eq!(seen[0].max_steps, Some(3));
+    }
+
+    #[test]
+    fn oracle_code_attaches_workspace_files_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let code = oracle_code(
+            &json!({
+                "relevant_code": "inline snippet",
+                "files": ["src/a.rs", "../etc/passwd", "missing.rs"]
+            }),
+            dir.path(),
+        );
+        assert!(code.contains("inline snippet"));
+        assert!(code.contains("--- src/a.rs ---"));
+        assert!(code.contains("fn a() {}"));
+        assert!(
+            code.contains("../etc/passwd (unavailable"),
+            "paths outside the workspace must be refused: {code}"
+        );
+        assert!(code.contains("missing.rs (unreadable"), "{code}");
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use crate::core::types::{ContentBlock, Message, ProviderError, Role, StopReason,
 use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
 use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 
-pub const DEFAULT_MAX_STEPS: usize = 25;
+pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
 const PREVIEW_CHARS: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -103,7 +103,7 @@ pub async fn run_basic_loop(
     transcript: &mut JsonlTranscript,
     config: &BasicLoopConfig,
     prompt: &str,
-) -> Result<(), ProviderError> {
+) -> Result<crate::modes::outcome::RunOutcome, ProviderError> {
     let session_id = format!("sess-{}-{}", now_millis(), std::process::id());
     sink.emit(AgentEvent::SessionStarted {
         session_id: session_id.clone(),
@@ -135,6 +135,7 @@ pub async fn run_basic_loop(
     });
     let mut total = Usage::default();
     let mut cancelled = false;
+    let mut continuations = 0usize;
 
     for _step in 0..config.max_steps {
         let request = ProviderRequest {
@@ -293,13 +294,73 @@ pub async fn run_basic_loop(
                 if cancelled {
                     break;
                 }
+                continuations = 0;
             }
-            StopReason::EndTurn | StopReason::MaxTokens | StopReason::Cancelled => break,
+            StopReason::MaxTokens => {
+                if continuations < crate::modes::MAX_CONTINUATIONS {
+                    continuations += 1;
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::modes::continuation_hint(
+                                stop_reason,
+                                &text,
+                                continuations,
+                            ),
+                        }],
+                        tool_calls: None,
+                    });
+                    sink.emit(AgentEvent::StepError {
+                        message: format!(
+                            "model reply was truncated; asking it to continue \
+                             ({continuations}/{})",
+                            crate::modes::MAX_CONTINUATIONS
+                        ),
+                    });
+                    continue;
+                }
+                sink.emit(AgentEvent::StepError {
+                    message: "model kept hitting the output limit; abandoning the turn".to_string(),
+                });
+                sink.emit(AgentEvent::TurnFinished);
+                return Ok(crate::modes::outcome::RunOutcome::Aborted {
+                    reason: "the model reply stayed truncated after continuation attempts"
+                        .to_string(),
+                });
+            }
+            StopReason::EndTurn => {
+                if text.trim().is_empty() && continuations < crate::modes::MAX_CONTINUATIONS {
+                    continuations += 1;
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::modes::continuation_hint(
+                                stop_reason,
+                                &text,
+                                continuations,
+                            ),
+                        }],
+                        tool_calls: None,
+                    });
+                    sink.emit(AgentEvent::StepError {
+                        message: "model returned an empty reply; asking it to continue".to_string(),
+                    });
+                    continue;
+                }
+                break;
+            }
+            StopReason::Cancelled => break,
         }
     }
 
     sink.emit(AgentEvent::TurnFinished);
-    Ok(())
+    if cancelled {
+        Ok(crate::modes::outcome::RunOutcome::Aborted {
+            reason: "cancelled by user".to_string(),
+        })
+    } else {
+        Ok(crate::modes::outcome::RunOutcome::Completed)
+    }
 }
 
 fn record_tool_outcome(

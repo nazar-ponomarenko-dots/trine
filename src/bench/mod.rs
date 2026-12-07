@@ -257,6 +257,7 @@ async fn run_single(task: &BenchTask, mode: BenchMode, model: &BenchModelSpec) -
                 max_packet_tokens: None,
                 reserve_output_tokens: 4_096,
                 model_profiles: crate::core::config::Config::load().model_profiles,
+                model_class: None,
             };
             run_stateless_loop(
                 model.provider.as_ref(),

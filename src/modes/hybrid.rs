@@ -20,7 +20,7 @@ use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 use crate::tools::exec::{self, ExecOptions};
 
 pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
-pub const DEFAULT_MAX_STEPS: usize = 25;
+pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
 const EPOCH_DIFF_LINES: usize = 40;
 pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
 /// Floor for a degraded epoch threshold so tiny windows still fit the
@@ -51,6 +51,7 @@ pub struct HybridConfig {
     pub preserve_recent_reads_tokens: usize,
     pub start_new_epoch: bool,
     pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
+    pub model_class: Option<crate::core::model_profiles::ModelClass>,
 }
 
 impl HybridConfig {
@@ -68,6 +69,7 @@ impl HybridConfig {
             preserve_recent_reads_tokens: DEFAULT_PRESERVE_READS_TOKENS,
             start_new_epoch: false,
             model_profiles: HashMap::new(),
+            model_class: None,
         }
     }
 
@@ -141,6 +143,7 @@ struct StepReply {
     message: Message,
     text: String,
     usage: Usage,
+    stop_reason: StopReason,
 }
 
 struct Epoch {
@@ -196,6 +199,7 @@ pub async fn run_hybrid_loop(
         Some(provider.capabilities().max_context_tokens),
         provider.is_local(),
         &config.model_profiles,
+        config.model_class,
     );
     let window = config.effective_window(&profile);
     let history = crate::core::transcript::replay_history(
@@ -249,6 +253,7 @@ pub async fn run_hybrid_loop(
     let mut verify_repaired = false;
     let mut last_error: Option<ProviderError> = None;
     let mut fresh_epoch = true;
+    let mut continuations = 0usize;
 
     for step in 1..=config.max_steps.max(1) {
         let step_id = step as u32;
@@ -396,6 +401,41 @@ pub async fn run_hybrid_loop(
         if calls.is_empty() {
             epoch.push(message.clone());
 
+            if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
+                if continuations < crate::modes::MAX_CONTINUATIONS {
+                    continuations += 1;
+                    epoch.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::modes::continuation_hint(
+                                reply.stop_reason,
+                                &reply.text,
+                                continuations,
+                            ),
+                        }],
+                        tool_calls: None,
+                    });
+                    own_history = true;
+                    sink.emit(AgentEvent::StepError {
+                        message: format!(
+                            "model reply was truncated or empty; asking it to continue \
+                             ({continuations}/{})",
+                            crate::modes::MAX_CONTINUATIONS
+                        ),
+                    });
+                    continue;
+                }
+                sink.emit(AgentEvent::StepError {
+                    message: "model kept returning truncated or empty replies; abandoning the turn"
+                        .to_string(),
+                });
+                sink.emit(AgentEvent::TurnFinished);
+                return Ok(RunOutcome::Aborted {
+                    reason: "the model reply stayed truncated or empty after continuation attempts"
+                        .to_string(),
+                });
+            }
+
             if let Some(command) = config.verify_cmd.as_deref() {
                 let (exit_code, tail) = run_verify(command, &config.workspace_root).await;
                 sink.emit(AgentEvent::ToolStarted {
@@ -452,8 +492,12 @@ pub async fn run_hybrid_loop(
         }
 
         fresh_epoch = false;
+        continuations = 0;
 
         epoch.push(message.clone());
+        // The model needs the newest thinking block (with its signature) to
+        // accept the tool result, but older ones are pure dead weight.
+        drop_stale_thinking(&mut epoch);
         own_history = true;
         let mut results: Vec<ContentBlock> = Vec::with_capacity(calls.len());
         for call in &calls {
@@ -550,6 +594,27 @@ fn estimate_tools_tokens(tools: &[crate::core::types::ToolDefinition]) -> usize 
 /// a cliff-edge full compaction. Recent results and error tails stay
 /// untouched, and the message structure (tool_use ⇄ tool_result) remains
 /// valid for thinking-signature replay.
+/// Keep `thinking` blocks only on the newest assistant message. Providers
+/// require the latest signed block to continue a tool round, but replayed
+/// older reasoning is never useful; the ledger chronology keeps the summary.
+fn drop_stale_thinking(epoch: &mut Epoch) {
+    let Some(newest) = epoch
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+    else {
+        return;
+    };
+    for (index, message) in epoch.messages.iter_mut().enumerate() {
+        if index == newest {
+            continue;
+        }
+        message
+            .content
+            .retain(|block| !matches!(block, ContentBlock::Thinking { .. }));
+    }
+}
+
 fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
     let trim_start = threshold_tokens.saturating_mul(TRIM_START_PERCENT) / 100;
     if trim_start == 0 || epoch_tokens(&epoch.messages) < trim_start {
@@ -851,7 +916,7 @@ async fn stream_step(
         }
     }
 
-    let Some((_stop_reason, message)) = terminal else {
+    let Some((stop_reason, message)) = terminal else {
         return Err(ProviderError::new(
             ProviderErrorKind::TransportBroken,
             "hybrid provider stream ended without a terminal event",
@@ -866,6 +931,7 @@ async fn stream_step(
         message,
         text: final_text,
         usage,
+        stop_reason,
     })
 }
 
@@ -1199,6 +1265,47 @@ mod tests {
         let local = HybridConfig::new("qwen2.5-coder:7b", "/tmp");
         let small = crate::core::model_profiles::builtin_profile("qwen2.5-coder:7b", true).unwrap();
         assert_eq!(local.effective_window(&small), small.context_window);
+    }
+
+    #[test]
+    fn stale_thinking_blocks_are_dropped_but_the_newest_survives() {
+        let user = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "go".to_string(),
+            }],
+            tool_calls: None,
+        };
+        let thinking = |text: &str| Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: text.to_string(),
+                    signature: Some(format!("sig-{text}")),
+                },
+                ContentBlock::Text {
+                    text: format!("answer {text}"),
+                },
+            ],
+            tool_calls: None,
+        };
+        let mut epoch = Epoch::new(1, user);
+        epoch.messages.push(thinking("old"));
+        epoch.messages.push(thinking("new"));
+        drop_stale_thinking(&mut epoch);
+
+        let has_thinking = |message: &Message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Thinking { .. }))
+        };
+        assert!(!has_thinking(&epoch.messages[1]), "old thinking must go");
+        assert!(has_thinking(&epoch.messages[2]), "newest thinking must stay");
+        assert!(matches!(
+            &epoch.messages[1].content[0],
+            ContentBlock::Text { .. }
+        ));
     }
 
     #[test]

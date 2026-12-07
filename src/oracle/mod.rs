@@ -347,6 +347,9 @@ pub struct OracleClient {
     jobs: Mutex<HashMap<String, InFlight>>,
     finished: Mutex<HashMap<String, OracleAnswer>>,
     http: reqwest::Client,
+    /// Runtime override for the bridge model (`/oracle-model`), so the
+    /// oracle model can differ from both the main model and config.toml.
+    model_override: Mutex<Option<String>>,
 }
 
 impl OracleClient {
@@ -372,6 +375,27 @@ impl OracleClient {
             jobs: Mutex::new(HashMap::new()),
             finished: Mutex::new(HashMap::new()),
             http,
+            model_override: Mutex::new(None),
+        }
+    }
+
+    /// Change the model used for bridge requests at runtime.
+    pub fn set_model(&self, model: Option<String>) {
+        if let Ok(mut slot) = self.model_override.lock() {
+            *slot = model;
+        }
+    }
+
+    /// Effective oracle model: the runtime override, else the configured one.
+    pub fn model(&self) -> Option<String> {
+        if let Ok(slot) = self.model_override.lock()
+            && let Some(model) = slot.as_ref()
+        {
+            return Some(model.clone());
+        }
+        match &self.backend {
+            OracleBackend::Bridge(config) => config.model.clone(),
+            OracleBackend::Relay(_) => None,
         }
     }
 
@@ -560,10 +584,11 @@ impl OracleClient {
         let system = "You are an external senior engineer consulted by a coding agent that is stuck. \
                       Answer with the single best next action. No tools are available.";
         let user = brief.render_text();
+        let model = self.model();
         let body = match handler.format {
             BridgeFormat::AnthropicMessages => {
                 let mut body = Map::new();
-                if let Some(model) = config.model.as_deref() {
+                if let Some(model) = model.as_deref() {
                     body.insert("model".to_string(), json!(model));
                 }
                 body.insert("max_tokens".to_string(), json!(2_048));
@@ -577,7 +602,7 @@ impl OracleClient {
             }
             BridgeFormat::OpenAiChat => {
                 let mut body = Map::new();
-                if let Some(model) = config.model.as_deref() {
+                if let Some(model) = model.as_deref() {
                     body.insert("model".to_string(), json!(model));
                 }
                 body.insert("stream".to_string(), json!(false));
@@ -929,6 +954,33 @@ mod tests {
                 .unwrap()
                 .contains("E0521")
         );
+    }
+
+    #[tokio::test]
+    async fn bridge_model_override_wins_over_configured_model() {
+        let (addr, requests) = mock_http(
+            200,
+            json!({"content": [{"type": "text", "text": "ok"}]}).to_string(),
+        )
+        .await;
+        let client = OracleClient::new(OracleBackend::Bridge(BridgeConfig {
+            url: format!("http://{addr}/v1/messages"),
+            model: Some("configured-model".into()),
+            api_key_env: None,
+            format: BridgeFormat::AnthropicMessages,
+        }));
+        client.set_model(Some("oracle-model-x".into()));
+        assert_eq!(client.model().as_deref(), Some("oracle-model-x"));
+        client.ask_blocking(&brief()).await.expect("bridge answer");
+        let sent = requests.lock().unwrap().clone();
+        let body: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(body["model"], json!("oracle-model-x"));
+
+        client.set_model(None);
+        client.ask_blocking(&brief()).await.expect("bridge answer");
+        let sent = requests.lock().unwrap().clone();
+        let body: Value = serde_json::from_str(&sent[1]).unwrap();
+        assert_eq!(body["model"], json!("configured-model"));
     }
 
     #[tokio::test]

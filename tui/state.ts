@@ -1047,7 +1047,9 @@ export function renderToolFinished(evt: {
     line.tool = {
       name,
       body: bodyLines[0] || name,
-      detail: failed ? bodyLines.slice(1).filter(Boolean).slice(0, 5) : [],
+      // Keep the output for successful tools too: otherwise expanding the
+      // block shows nothing and the ▸ button looks broken.
+      detail: bodyLines.slice(1).filter(Boolean).slice(0, 12),
       failed,
       done: true,
     }
@@ -1059,10 +1061,8 @@ export function renderToolFinished(evt: {
     tool.failed = failed
     const bodyLines = preview.split("\n").map((l) => l.replace(/\s+$/, ""))
     tool.body = bodyLines[0] || tool.body
-    if (failed) {
-      tool.detail = bodyLines.slice(1).filter(Boolean).slice(0, 5)
-      target.expanded = true
-    }
+    tool.detail = bodyLines.slice(1).filter(Boolean).slice(0, 12)
+    if (failed) target.expanded = true
     refreshToolLine(target)
   }
   if (chatScroll.follow) rowsFromBottom = 0

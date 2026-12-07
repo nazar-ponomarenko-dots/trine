@@ -1,6 +1,6 @@
 import { C, addLine, addToolStart, addUsage, appendDelta, chat, finalizeDeltas, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
 import { fg, t } from "./state.ts"
-import { onApproval, onModelsRefreshed, onSessions, onUrlTest } from "./menus.ts"
+import { onApproval, onModelsRefreshed, onSessions, onUrlTest, openClassMenu } from "./menus.ts"
 import { refreshWorkspaceFiles } from "./commands.ts"
 
 export let socket: Awaited<ReturnType<typeof Bun.connect>> | null = null
@@ -214,6 +214,11 @@ const handlers: Record<string, Handler> = {
     finalizeDeltas()
     setBusy(false)
   },
+  turn_result(event) {
+    if (event.ok) return
+    const reason = String(event.reason ?? "turn ended early")
+    renderNotice("error", reason)
+  },
 notice(event) {
     const level = String(event.level ?? "info")
     const text = String(event.text ?? "")
@@ -256,6 +261,13 @@ notice(event) {
   },
   sessions(event) {
     onSessions(event.items ?? [])
+  },
+  model_class_prompt(event) {
+    openClassMenu(
+      String(event.provider ?? ""),
+      String(event.model ?? ""),
+      event.current ? String(event.current) : undefined,
+    )
   },
   welcome(event) {
     session.workspace = String(event.workspace ?? "")

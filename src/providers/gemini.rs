@@ -72,6 +72,7 @@ impl GeminiProvider {
             max_context_tokens: config.max_context_tokens,
             rpm_limit: config.rpm_limit,
             tpm_limit: config.tpm_limit,
+            is_local: false,
             supports_native_tools: true,
             supports_prompt_cache: true,
             reasoning_dialect: ReasoningDialect::GeminiThoughtSig,

@@ -40,6 +40,8 @@ pub struct ProviderCapabilities {
     pub max_context_tokens: usize,
     pub rpm_limit: Option<u32>,
     pub tpm_limit: Option<u32>,
+    /// True when the endpoint runs on this machine (Ollama, LM Studio, …).
+    pub is_local: bool,
     pub supports_native_tools: bool,
     pub supports_prompt_cache: bool,
     pub reasoning_dialect: ReasoningDialect,
@@ -52,6 +54,7 @@ impl Default for ProviderCapabilities {
             max_context_tokens: 128_000,
             rpm_limit: None,
             tpm_limit: None,
+            is_local: false,
             supports_native_tools: true,
             supports_prompt_cache: true,
             reasoning_dialect: ReasoningDialect::None,
