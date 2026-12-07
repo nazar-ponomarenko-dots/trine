@@ -1,4 +1,4 @@
-import { C, addLine, addToolStart, addUsage, appendDelta, chat, finalizeDeltas, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
+import { C, addLine, addToolStart, addUsage, appendDelta, chat, finalizeDeltas, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, renderUserMessage, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
 import { fg, t } from "./state.ts"
 import { onApproval, onModelsRefreshed, onSessions, onUrlTest, openClassMenu } from "./menus.ts"
 import { refreshWorkspaceFiles } from "./commands.ts"
@@ -206,6 +206,13 @@ const handlers: Record<string, Handler> = {
   },
   step_error(event) {
     addLine(t`${fg(C.red)(`[step error] ${event.message}`)}`)
+  },
+  turn_start(event) {
+    // A queued prompt begins after the previous turn_done: the UI has to go
+    // busy again and show it as a real user message.
+    const text = String(event.prompt ?? "")
+    if (event.queued && text) renderUserMessage(text)
+    setBusy(true)
   },
   turn_done() {
     resetSummaryFilter()

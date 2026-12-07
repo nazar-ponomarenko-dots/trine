@@ -600,6 +600,56 @@ async fn drive_loop<R: AsyncRead + Unpin>(
     }));
     let mut lines = reader.lines();
     loop {
+        // Start the next queued prompt as soon as no turn is running. Doing it
+        // here (instead of only when a handle completes) also covers /cancel.
+        if turn.is_none()
+            && let Some(next) = queue.pop_front()
+        {
+            let mut ckpt_note = String::new();
+            if git_ready
+                && let Some(hash) = checkpoints.snapshot_before_turn(&options.workspace, &next)
+            {
+                ckpt_note = format!(" · ckpt {hash}");
+            }
+            sink.send(json!({
+                "type": "dequeued",
+                "count": queue.len(),
+                "items": queue.iter().take(10).cloned().collect::<Vec<_>>(),
+            }));
+            sink.send(json!({
+                "type": "turn_start",
+                "prompt": next,
+                "queued": true,
+            }));
+            sink.notice(
+                "info",
+                &format!(
+                    "running queued prompt ({}{ckpt_note})",
+                    next.chars().take(24).collect::<String>(),
+                ),
+            );
+            turn = Some(spawn_turn(
+                &options,
+                TurnKnobs {
+                    mode,
+                    structured: structured_override,
+                    schemaless: schemaless_override,
+                    plan,
+                    turbo,
+                    handoff: std::mem::take(&mut handoff_pending),
+                    epoch_percent: epoch_percent_override,
+                },
+                &model,
+                &provider,
+                &provider_name,
+                &sink,
+                &session_id,
+                shared_ledger.clone(),
+                stateless_memory.clone(),
+                last_failed.clone(),
+                &next,
+            ));
+        }
         let line = if let Some(handle) = turn.as_mut() {
             tokio::select! {
                 line = lines.next_line() => match line {
@@ -610,51 +660,6 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                     turn = None;
                     if git_ready {
                         checkpoints.commit_after_turn(&options.workspace, "turn");
-                    }
-                    while turn.is_none() {
-                        let Some(next) = queue.pop_front() else {
-                            break;
-                        };
-                        let mut ckpt_note = String::new();
-                        if git_ready
-                            && let Some(hash) =
-                                checkpoints.snapshot_before_turn(&options.workspace, &next)
-                        {
-                            ckpt_note = format!(" · ckpt {hash}");
-                        }
-                        sink.send(json!({
-                            "type": "dequeued",
-                            "count": queue.len(),
-                            "items": queue.iter().take(10).cloned().collect::<Vec<_>>(),
-                        }));
-                        sink.notice(
-                            "info",
-                            &format!(
-                                "running queued prompt ({}{ckpt_note})",
-                                next.chars().take(24).collect::<String>(),
-                            ),
-                        );
-                        turn = Some(spawn_turn(
-                            &options,
-                            TurnKnobs {
-                                mode,
-                                structured: structured_override,
-                                schemaless: schemaless_override,
-                                plan,
-                                turbo,
-                                handoff: std::mem::take(&mut handoff_pending),
-                                epoch_percent: epoch_percent_override,
-                            },
-                            &model,
-                            &provider,
-                            &provider_name,
-                            &sink,
-                            &session_id,
-                            shared_ledger.clone(),
-                            stateless_memory.clone(),
-                            last_failed.clone(),
-                            &next,
-                        ));
                     }
                     continue;
                 }
