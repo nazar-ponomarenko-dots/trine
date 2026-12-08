@@ -796,6 +796,13 @@ export function appendDelta(
   kind: "answer" | "thinking",
 ): void {
   const before = allRows().length
+  // A new block of one kind ends the open block of the other kind: otherwise
+  // later deltas keep patching a line that now sits above intervening output
+  // and the text appears to jump to the bottom only on the next newline.
+  if (!slot.line) {
+    if (kind === "answer") chat.thinking = { buf: "", line: null }
+    else chat.answer = { buf: "", line: null }
+  }
   const startsBlock = slot.buf === ""
   slot.buf += text
   const parts = slot.buf.split("\n")
@@ -1045,6 +1052,10 @@ function refreshToolLine(line: LogicalLine): void {
 
 export function addToolStart(evt: { name?: string; summary?: string }): void {
   if (toolsMode.value === "hidden") return
+  // A tool call separates model messages: close the open text/thinking block
+  // so the next one starts at the bottom instead of patching an old line.
+  chat.answer = { buf: "", line: null }
+  chat.thinking = { buf: "", line: null }
   const name = String(evt.name ?? "tool")
   const summary = String(evt.summary ?? "").trim()
   const body = summary ? `${name}: ${summary}` : name
