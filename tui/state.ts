@@ -134,10 +134,23 @@ export function setInputText(text: string): void {
   growInput()
 }
 
+/// Rows the text occupies once wrapped to `width` cells. OpenTUI's
+/// `virtualLineCount` reports logical lines only, so wrapping is counted here
+/// with the same wrapper the chat uses.
+function wrappedRows(text: string, width: number): number {
+  const cells = Math.max(1, Math.floor(width))
+  let rows = 0
+  for (const line of text.split("\n")) {
+    rows += Math.max(1, wrapChunks([{ text: line }], cells).length)
+  }
+  return Math.max(1, rows)
+}
+
 export function growInput(): void {
   const input = views.input
   if (!input) return
-  const rows = Math.max(1, input.virtualLineCount || 1)
+  const width = input.width > 0 ? input.width : contentWidth()
+  const rows = wrappedRows(inputText(), width)
   const height = Math.min(INPUT_MAX_LINES, rows)
   if (input.height !== height) input.height = height
   const hint = views.scrollHint
