@@ -912,19 +912,22 @@ const EPOCH_PRESETS = [50, 65, 80, 95]
 
 function currentEpochPercent(): number {
   const match = /\((\d+)%\)/.exec(status.profile || "")
-  return match ? Number(match[1]) : 80
+  if (match) return Number(match[1])
+  return status.mode === "auto" ? 50 : 80
 }
 
 function settingsEngineItems(): MenuItem[] {
   const dot = (on: boolean) => (on ? "●" : "○")
   const items: MenuItem[] = []
-  for (const value of ["basic", "stateless", "hybrid"] as const) {
+  for (const value of ["basic", "stateless", "hybrid", "auto"] as const) {
     const desc =
       value === "basic"
         ? "baseline loop (reference mode)"
         : value === "stateless"
           ? "one-shot steps, structured pipeline"
-          : "warm transcript + epochs + compaction"
+          : value === "hybrid"
+            ? "warm transcript + epochs + compaction"
+            : "self-summarizing hybrid · delegates to subagents"
     items.push({
       name: `${dot(status.mode === value)} mode: ${value}`,
       description: desc,
@@ -957,7 +960,7 @@ function settingsContextItems(): MenuItem[] {
   const nextEpoch = EPOCH_PRESETS[(EPOCH_PRESETS.indexOf(epoch) + 1) % EPOCH_PRESETS.length]
   return [
     {
-      name: `◆ hybrid epoch threshold: ${epoch}%`,
+      name: `◆ epoch threshold: ${epoch}%`,
       description: `reset the warm epoch earlier · enter → ${nextEpoch}%`,
       run: () => {
         const label = status.profile || "hybrid"

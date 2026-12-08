@@ -11,6 +11,7 @@ pub enum PreferenceMode {
     Basic,
     Stateless,
     Hybrid,
+    Auto,
 }
 
 impl PreferenceMode {
@@ -19,6 +20,7 @@ impl PreferenceMode {
             Self::Basic => "basic",
             Self::Stateless => "stateless",
             Self::Hybrid => "hybrid",
+            Self::Auto => "auto",
         }
     }
 
@@ -27,6 +29,7 @@ impl PreferenceMode {
             "basic" | "baseline" => Some(Self::Basic),
             "stateless" => Some(Self::Stateless),
             "hybrid" => Some(Self::Hybrid),
+            "auto" => Some(Self::Auto),
             _ => None,
         }
     }

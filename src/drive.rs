@@ -26,6 +26,7 @@ pub enum DriveMode {
     Basic,
     Stateless,
     Hybrid,
+    Auto,
 }
 
 impl DriveMode {
@@ -34,6 +35,7 @@ impl DriveMode {
             "basic" => Some(Self::Basic),
             "stateless" => Some(Self::Stateless),
             "hybrid" => Some(Self::Hybrid),
+            "auto" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -43,7 +45,12 @@ impl DriveMode {
             Self::Basic => "basic",
             Self::Stateless => "stateless",
             Self::Hybrid => "hybrid",
+            Self::Auto => "auto",
         }
+    }
+
+    pub fn is_hybrid_family(self) -> bool {
+        matches!(self, Self::Hybrid | Self::Auto)
     }
 }
 
@@ -349,6 +356,7 @@ fn profile_label(
                 .epoch_percent
                 .unwrap_or(crate::modes::hybrid::DEFAULT_EPOCH_PERCENT)
         ),
+        DriveMode::Auto => format!("auto ({}%)", knobs.epoch_percent.unwrap_or(50)),
         DriveMode::Stateless => {
             stateless_choice(provider_name, model, capabilities, knobs, model_class).2
         }
@@ -1344,11 +1352,13 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                         ("epoch", value) => match value.trim().parse::<u8>() {
                             Ok(percent) => {
                                 epoch_percent_override = Some(percent.clamp(1, 95));
+                                let mode_name =
+                                    if mode == DriveMode::Auto { "auto" } else { "hybrid" };
                                 sink.send(json!({
                                     "type": "profile",
-                                    "mode": "hybrid",
+                                    "mode": mode_name,
                                     "label": format!(
-                                        "hybrid ({}%)",
+                                        "{mode_name} ({}%)",
                                         epoch_percent_override.unwrap_or(80)
                                     ),
                                     "turbo": turbo,
@@ -1356,7 +1366,7 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                 sink.notice(
                                     "info",
                                     &format!(
-                                        "hybrid epoch threshold -> {}%",
+                                        "{mode_name} epoch threshold -> {}%",
                                         epoch_percent_override.unwrap_or(80)
                                     ),
                                 );
@@ -1371,7 +1381,7 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                 );
                             } else {
                                 match mode {
-                                    DriveMode::Hybrid => {
+                                    DriveMode::Hybrid | DriveMode::Auto => {
                                         let has_state =
                                             shared_ledger.lock().await.as_ref().is_some_and(
                                                 |ledger| {
@@ -1444,7 +1454,9 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                         }
                         ("context", _) => {
                             let ledger = match mode {
-                                DriveMode::Hybrid => shared_ledger.lock().await.clone(),
+                                DriveMode::Hybrid | DriveMode::Auto => {
+                                    shared_ledger.lock().await.clone()
+                                }
                                 DriveMode::Stateless => stateless_memory
                                     .lock()
                                     .ok()
@@ -1891,15 +1903,21 @@ async fn run_one_turn(
             .await
             .map_err(|e| e.to_string())
         }
-        DriveMode::Hybrid => {
+        DriveMode::Hybrid | DriveMode::Auto => {
+            let auto = knobs.mode == DriveMode::Auto;
             let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
-                .with_max_steps(options.max_steps.max(1));
+                .with_max_steps(options.max_steps.max(1))
+                .with_auto(auto);
             config.model_profiles = Config::load().model_profiles;
             config.model_class = model_class;
-            if let Some(percent) = knobs.epoch_percent {
-                config = config.with_epoch_percent(percent);
-            }
-            config.system_prompt = Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
+            let percent = knobs.epoch_percent.unwrap_or(if auto {
+                50
+            } else {
+                crate::modes::hybrid::DEFAULT_EPOCH_PERCENT
+            });
+            config = config.with_epoch_percent(percent);
+            config.system_prompt =
+                Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
             config.start_new_epoch = knobs.handoff;
             let mut guard = shared_ledger.lock().await;
             crate::modes::hybrid::run_hybrid_loop(
@@ -2371,6 +2389,8 @@ mod tests {
     #[test]
     fn drive_mode_parses_known_values() {
         assert_eq!(DriveMode::parse("stateless"), Some(DriveMode::Stateless));
+        assert_eq!(DriveMode::parse("auto"), Some(DriveMode::Auto));
+        assert!(DriveMode::Auto.is_hybrid_family());
         assert_eq!(DriveMode::parse("nope"), None);
     }
 

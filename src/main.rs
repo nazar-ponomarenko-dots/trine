@@ -27,6 +27,7 @@ enum ModeArg {
     Basic,
     Hybrid,
     Stateless,
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -501,6 +502,7 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
             ModeArg::Basic => trine::drive::DriveMode::Basic,
             ModeArg::Hybrid => trine::drive::DriveMode::Hybrid,
             ModeArg::Stateless => trine::drive::DriveMode::Stateless,
+            ModeArg::Auto => trine::drive::DriveMode::Auto,
         },
         structured: run_args.structured,
         schemaless: run_args.schemaless,
@@ -708,13 +710,16 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
     if args.structured && mode != ModeArg::Stateless {
         return Err("--structured is only supported with --mode stateless".to_string());
     }
-    if args.verify_cmd.is_some() && !(args.structured || mode == ModeArg::Hybrid) {
+    if args.verify_cmd.is_some()
+        && !(args.structured || matches!(mode, ModeArg::Hybrid | ModeArg::Auto))
+    {
         return Err(
-            "--verify-cmd requires --mode stateless --structured or --mode hybrid".to_string(),
+            "--verify-cmd requires --mode stateless --structured, --mode hybrid or --mode auto"
+                .to_string(),
         );
     }
-    if args.epoch_percent.is_some() && mode != ModeArg::Hybrid {
-        return Err("--epoch-percent is only supported with --mode hybrid".to_string());
+    if args.epoch_percent.is_some() && !matches!(mode, ModeArg::Hybrid | ModeArg::Auto) {
+        return Err("--epoch-percent is only supported with --mode hybrid or auto".to_string());
     }
 
     let (resolved, cfg) = resolve(&args)?;
@@ -722,6 +727,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
         ModeArg::Basic => PreferenceMode::Basic,
         ModeArg::Stateless => PreferenceMode::Stateless,
         ModeArg::Hybrid => PreferenceMode::Hybrid,
+        ModeArg::Auto => PreferenceMode::Auto,
     };
     preferences.set_mode(pref_mode);
     preferences.set_model(args.provider.as_deref(), &resolved.settings.model);
@@ -858,11 +864,17 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             .await
             .map_err(|e| e.to_string())
         }
-        ModeArg::Hybrid => {
+        ModeArg::Hybrid | ModeArg::Auto => {
+            let auto = mode == ModeArg::Auto;
             let hybrid = cfg.modes.hybrid.clone();
             let mut config = HybridConfig::new(settings.model, workspace)
-                .with_epoch_percent(args.epoch_percent.unwrap_or(hybrid.epoch_percent))
-                .with_max_context_tokens(hybrid.max_context_tokens);
+                .with_epoch_percent(args.epoch_percent.unwrap_or(if auto {
+                    50
+                } else {
+                    hybrid.epoch_percent
+                }))
+                .with_max_context_tokens(hybrid.max_context_tokens)
+                .with_auto(auto);
             config.max_steps = step_limit(args.max_steps);
             config.verify_cmd = args.verify_cmd.clone();
             config.model_profiles = cfg.model_profiles.clone();

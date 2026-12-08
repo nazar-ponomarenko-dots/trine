@@ -907,7 +907,8 @@ function fmtTokens(value: number): string {
 
 function epochPercentLabel(): string {
   const match = /\((\d+)%\)/.exec(status.profile || "")
-  return match ? `${match[1]}%` : "80%"
+  if (match) return `${match[1]}%`
+  return status.mode === "auto" ? "50%" : "80%"
 }
 
 function statelessProfileLabel(): string {
@@ -939,7 +940,7 @@ export function renderHeader(): void {
     stats.height = 1
     const detail = !status.handshaken
       ? "…"
-      : status.mode === "hybrid"
+      : status.mode === "hybrid" || status.mode === "auto"
         ? `epoch ${status.epochs} · ${epochPercentLabel()}`
         : status.mode === "stateless"
           ? statelessProfileLabel()

@@ -687,7 +687,7 @@ function handleKey(key: KeyEvent): void {
       setInputText(accepted)
       updateAutocomplete(accepted)
     } else {
-      const order = ["basic", "stateless", "hybrid"]
+      const order = ["basic", "stateless", "hybrid", "auto"]
       const next = order[(order.indexOf(status.mode) + 1) % order.length]
       send({ type: "prompt", text: `/mode ${next}` })
     }

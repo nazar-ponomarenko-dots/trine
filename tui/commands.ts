@@ -77,9 +77,9 @@ export const COMMANDS: CommandSpec[] = [
   },
   {
     name: "/mode",
-    args: " <basic|stateless|hybrid>",
+    args: " <basic|stateless|hybrid|auto>",
     desc: "execution mode",
-    argValues: ["basic", "stateless", "hybrid"],
+    argValues: ["basic", "stateless", "hybrid", "auto"],
     run: (arg) => send({ type: "prompt", text: `/mode ${arg}`.trim() }),
   },
   {
@@ -170,7 +170,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "/epoch",
     args: " <n>",
-    desc: "hybrid epoch reset threshold percent (default 80)",
+    desc: "epoch reset threshold percent (hybrid 80 · auto 50)",
     argValues: ["50", "65", "80", "95"],
     run: (arg) => {
       if (!arg.trim()) {

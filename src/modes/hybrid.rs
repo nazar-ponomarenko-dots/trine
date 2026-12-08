@@ -21,6 +21,13 @@ use crate::tools::exec::{self, ExecOptions};
 
 pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
 pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
+/// AUTO mode compacts the epoch every N steps even below the threshold.
+const AUTO_COMPACT_EVERY: usize = 6;
+/// AUTO keeps only this many head/tail lines from a tool result.
+const AUTO_TOOL_HEAD_LINES: usize = 12;
+const AUTO_TOOL_TAIL_LINES: usize = 12;
+/// AUTO rewrites older assistant text longer than this into its summary.
+const AUTO_TEXT_KEEP_CHARS: usize = 400;
 const EPOCH_DIFF_LINES: usize = 40;
 pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
 /// Floor for a degraded epoch threshold so tiny windows still fit the
@@ -52,6 +59,8 @@ pub struct HybridConfig {
     pub start_new_epoch: bool,
     pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
     pub model_class: Option<crate::core::model_profiles::ModelClass>,
+    /// AUTO: aggressively self-summarize and keep the epoch tiny.
+    pub auto: bool,
 }
 
 impl HybridConfig {
@@ -70,7 +79,13 @@ impl HybridConfig {
             start_new_epoch: false,
             model_profiles: HashMap::new(),
             model_class: None,
+            auto: false,
         }
+    }
+
+    pub fn with_auto(mut self, auto: bool) -> Self {
+        self.auto = auto;
+        self
     }
 
     /// Effective context window: the model profile wins unless the user
@@ -124,6 +139,18 @@ pub const HYBRID_SUFFIX: &str = "\n\nHYBRID MODE: you keep a warm multi-turn dia
          and append-only; trust them. When the harness starts a new epoch you receive a compact STATE \
          LEDGER summary instead of the old dialogue: continue from it, do not re-read files whose \
          content is already summarized.";
+
+/// Extra system-prompt block for AUTO mode: short thoughts, one summary per
+/// step, and near-mandatory delegation so the main context stays portable
+/// between models.
+pub const AUTO_SUFFIX: &str = "\n\nAUTO MODE: keep YOUR OWN context tiny and portable. \
+     After every step write exactly one line `SUMMARY: <what you learned or did, <= 160 chars>`. \
+     Never paste tool output back — quote at most a few lines. Delegate almost everything to the \
+     `subagent` tool: exploration, reading many files, running long commands, and any bulky \
+     investigation. Use mode basic/stateless/hybrid as appropriate, model default (or oracle for \
+     a second opinion), and keep only the returned report. Prefer several small subagent tasks \
+     over one huge task in your own context. You are the coordinator: plan, delegate, verify, \
+     summarize.";
 
 pub fn default_hybrid_header(workspace_root: &Path) -> String {
     default_hybrid_header_with(workspace_root, false)
@@ -212,6 +239,11 @@ pub async fn run_hybrid_loop(
         .system_prompt
         .clone()
         .unwrap_or_else(|| default_hybrid_header(&config.workspace_root));
+    let header = if config.auto {
+        format!("{header}{AUTO_SUFFIX}")
+    } else {
+        header
+    };
     let tools = registry.definitions();
     // Degradation ladder: a context overflow shrinks the epoch threshold
     // (and forces a compaction) instead of blindly retrying the same tape.
@@ -254,6 +286,7 @@ pub async fn run_hybrid_loop(
     let mut last_error: Option<ProviderError> = None;
     let mut fresh_epoch = true;
     let mut continuations = 0usize;
+    let mut summary_nudges = 0usize;
 
     for step in 1..=config.max_steps.max(1) {
         let step_id = step as u32;
@@ -370,9 +403,14 @@ pub async fn run_hybrid_loop(
         }
         let usage = (reply.usage != Usage::default()).then(|| reply.usage.clone());
         let _ = transcript.log("assistant", &reply.text, usage);
-        if let Some(summary) = crate::modes::instructions::extract_summary(&reply.text) {
-            ledger.record_chronology(&summary);
+        let summary = crate::modes::instructions::extract_summary(&reply.text);
+        if let Some(summary) = &summary {
+            ledger.record_chronology(summary);
         }
+        // Only prose without a summary is worth nudging; a pure tool call has
+        // nothing to summarize and its result is compressed by the harness.
+        let missing_summary =
+            config.auto && summary.is_none() && !reply.text.trim().is_empty();
 
         let message = reply.message;
         let calls = message.tool_calls.clone().unwrap_or_else(|| {
@@ -505,11 +543,43 @@ pub async fn run_hybrid_loop(
             update_ledger(ledger, step_id, call, &outcome);
             results.push(outcome.to_block());
         }
+        if config.auto {
+            results = results.into_iter().map(shrink_tool_block).collect();
+        }
         epoch.push(Message {
             role: Role::Tool,
             content: results,
             tool_calls: None,
         });
+        if config.auto {
+            // Ask once (twice at most) for the missing SUMMARY line.
+            if missing_summary && summary_nudges < 2 {
+                summary_nudges += 1;
+                epoch.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "AUTO: the last step had no `SUMMARY:` line. End every step with \
+                               exactly one short SUMMARY line and do not repeat tool output."
+                            .to_string(),
+                    }],
+                    tool_calls: None,
+                });
+            }
+            auto_compress_history(&mut epoch);
+            // Periodic checkpoint: the epoch never gets to grow large.
+            if step % AUTO_COMPACT_EVERY == 0 {
+                compact_epoch(
+                    &mut epoch,
+                    ledger,
+                    sink,
+                    config,
+                    window,
+                    "AUTO checkpoint: old dialogue replaced by its summary",
+                );
+                own_history = false;
+                fresh_epoch = true;
+            }
+        }
         trim_epoch_tape(&mut epoch, epoch_threshold(overflow_level));
         ledger.set_phase(format!("step_{}", step + 1));
         sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
@@ -661,15 +731,77 @@ fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
 }
 
 fn trim_tool_content(content: &str) -> String {
+    trim_tool_content_with(content, TRIM_KEEP_HEAD_LINES, TRIM_KEEP_TAIL_LINES)
+}
+
+fn trim_tool_content_with(content: &str, head_lines: usize, tail_lines: usize) -> String {
     let lines: Vec<&str> = content.lines().collect();
-    let keep = TRIM_KEEP_HEAD_LINES + TRIM_KEEP_TAIL_LINES;
+    let keep = head_lines + tail_lines;
     if lines.len() <= keep {
         return content.to_string();
     }
-    let head = lines[..TRIM_KEEP_HEAD_LINES].join("\n");
-    let tail = lines[lines.len() - TRIM_KEEP_TAIL_LINES..].join("\n");
+    let head = lines[..head_lines].join("\n");
+    let tail = lines[lines.len() - tail_lines..].join("\n");
     let dropped = lines.len() - keep;
     format!("{head}\n… [{dropped} lines trimmed to fit the epoch]…\n{tail}")
+}
+
+/// AUTO trims a fresh tool result immediately instead of waiting for the
+/// epoch to reach the trim threshold.
+fn shrink_tool_block(block: ContentBlock) -> ContentBlock {
+    match block {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            name,
+            content,
+            is_error,
+        } if !is_error && content.chars().count() > 800 => ContentBlock::ToolResult {
+            tool_call_id,
+            name,
+            content: trim_tool_content_with(&content, AUTO_TOOL_HEAD_LINES, AUTO_TOOL_TAIL_LINES),
+            is_error,
+        },
+        other => other,
+    }
+}
+
+/// AUTO rewrites old assistant text into its own `<summary>` (or a short
+/// prefix) and re-trims old tool results, so the epoch stays portable between
+/// models. The newest assistant message is left intact for the tool round.
+fn auto_compress_history(epoch: &mut Epoch) {
+    let Some(newest) = epoch
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+    else {
+        return;
+    };
+    for (index, message) in epoch.messages.iter_mut().enumerate() {
+        if index == newest {
+            continue;
+        }
+        for block in &mut message.content {
+            match block {
+                ContentBlock::Text { text } if text.chars().count() > AUTO_TEXT_KEEP_CHARS => {
+                    let compressed = crate::modes::instructions::extract_summary(text)
+                        .unwrap_or_else(|| text.chars().take(AUTO_TEXT_KEEP_CHARS).collect());
+                    *text = format!("[auto summary] {compressed}");
+                }
+                ContentBlock::ToolResult {
+                    content,
+                    is_error: false,
+                    ..
+                } if content.chars().count() > 800 => {
+                    *content = trim_tool_content_with(
+                        content,
+                        AUTO_TOOL_HEAD_LINES,
+                        AUTO_TOOL_TAIL_LINES,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn compact_epoch(
@@ -1265,6 +1397,45 @@ mod tests {
         let local = HybridConfig::new("qwen2.5-coder:7b", "/tmp");
         let small = crate::core::model_profiles::builtin_profile("qwen2.5-coder:7b", true).unwrap();
         assert_eq!(local.effective_window(&small), small.context_window);
+    }
+
+    #[test]
+    fn auto_compress_history_summarizes_old_text_and_keeps_newest() {
+        let user = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "go".to_string(),
+            }],
+            tool_calls: None,
+        };
+        let long = "x".repeat(900);
+        let old = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: format!("doing work {long} <summary>read the parser</summary>"),
+            }],
+            tool_calls: None,
+        };
+        let newest = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: format!("still working {long}"),
+            }],
+            tool_calls: None,
+        };
+        let mut epoch = Epoch::new(1, user);
+        epoch.messages.push(old);
+        epoch.messages.push(newest);
+        auto_compress_history(&mut epoch);
+
+        let ContentBlock::Text { text } = &epoch.messages[1].content[0] else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "[auto summary] read the parser");
+        let ContentBlock::Text { text } = &epoch.messages[2].content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.starts_with("still working"), "newest stays intact");
     }
 
     #[test]
