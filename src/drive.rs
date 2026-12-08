@@ -189,8 +189,9 @@ impl EventSink for DriveSink {
                 name,
                 is_error,
                 preview,
+                detail,
             } => {
-                json!({"type": "tool_finished", "call_id": call_id, "name": *name, "is_error": is_error, "preview": preview})
+                json!({"type": "tool_finished", "call_id": call_id, "name": *name, "is_error": is_error, "preview": preview, "detail": detail})
             }
             AgentEvent::ProviderSwitched { from, to, reason } => {
                 json!({"type": "provider", "from": from, "to": to, "reason": reason})

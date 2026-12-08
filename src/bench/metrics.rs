@@ -112,6 +112,7 @@ impl EventSink for MetricsEventSink {
                     name,
                     is_error,
                     preview,
+                    ..
                 } => {
                     st.in_flight.remove(call_id);
                     if *is_error {
@@ -192,6 +193,7 @@ mod tests {
                 name: "edit".to_string(),
                 is_error: true,
                 preview: "hash mismatch".to_string(),
+                detail: "hash mismatch".to_string(),
             });
         }
         sink.emit(AgentEvent::ProviderSwitched {

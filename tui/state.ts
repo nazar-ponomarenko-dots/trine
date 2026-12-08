@@ -1057,10 +1057,19 @@ export function addToolStart(evt: { name?: string; summary?: string }): void {
   rebuildWindow()
 }
 
+function toolDetailLines(bodyLines: string[], rawDetail: string): string[] {
+  const raw = rawDetail.trim()
+  const lines = (raw ? raw.split("\n") : bodyLines.slice(1)).map((l) => l.replace(/\s+$/, ""))
+  const filtered = lines.filter(Boolean)
+  if (filtered[0] && bodyLines[0] && filtered[0] === bodyLines[0]) filtered.shift()
+  return filtered.slice(0, 40)
+}
+
 export function renderToolFinished(evt: {
   name?: string
   is_error?: boolean
   preview?: string
+  detail?: string
 }): void {
   if (toolsMode.value === "hidden") return
   const name = String(evt.name ?? "")
@@ -1075,9 +1084,9 @@ export function renderToolFinished(evt: {
     line.tool = {
       name,
       body: bodyLines[0] || name,
-      // Keep the output for successful tools too: otherwise expanding the
-      // block shows nothing and the ▸ button looks broken.
-      detail: bodyLines.slice(1).filter(Boolean).slice(0, 12),
+      // The engine sends the full output separately from the one-line
+      // status, so expanding a successful block shows the real content.
+      detail: toolDetailLines(bodyLines, String(evt.detail ?? "")),
       failed,
       done: true,
     }
@@ -1089,7 +1098,7 @@ export function renderToolFinished(evt: {
     tool.failed = failed
     const bodyLines = preview.split("\n").map((l) => l.replace(/\s+$/, ""))
     tool.body = bodyLines[0] || tool.body
-    tool.detail = bodyLines.slice(1).filter(Boolean).slice(0, 12)
+    tool.detail = toolDetailLines(bodyLines, String(evt.detail ?? ""))
     if (failed) target.expanded = true
     refreshToolLine(target)
   }

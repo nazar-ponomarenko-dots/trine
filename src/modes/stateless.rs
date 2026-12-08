@@ -679,6 +679,7 @@ pub async fn run_stateless_loop_with_memory(
                             name: "verify".to_string(),
                             is_error: exit_code != 0,
                             preview: format!("`{command}` exited {exit_code}"),
+                            detail: tail.clone(),
                         });
 
                         if exit_code == 0 {
@@ -1267,6 +1268,7 @@ fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: 
         name: outcome.name.clone(),
         is_error: outcome.is_error,
         preview: crate::modes::loop_basic::tool_preview(&outcome.name, &outcome.content),
+        detail: crate::modes::loop_basic::tool_detail(&outcome.name, &outcome.content),
     });
     crate::tools::dispatcher::emit_outcome_extras(sink, outcome);
 }

@@ -375,6 +375,7 @@ fn record_tool_outcome(
         name: outcome.name.clone(),
         is_error: outcome.is_error,
         preview: tool_preview(&outcome.name, &outcome.content),
+        detail: tool_detail(&outcome.name, &outcome.content),
     });
     crate::tools::dispatcher::emit_outcome_extras(sink, &outcome);
     messages.push(Message {
@@ -468,6 +469,31 @@ pub(crate) fn summarize(name: &str, args: &Value) -> String {
         .and_then(|key| args.get(key).and_then(Value::as_str))
         .map(preview)
         .unwrap_or_default()
+}
+
+const DETAIL_CHARS: usize = 16_000;
+
+/// Full output attached to `ToolFinished` for the TUI's expandable blocks.
+/// For bash only stdout/stderr are shown, not the JSON envelope.
+pub(crate) fn tool_detail(name: &str, content: &str) -> String {
+    let text = if name == "bash" {
+        match serde_json::from_str::<Value>(content) {
+            Ok(value) => {
+                let stdout = value.get("stdout").and_then(Value::as_str).unwrap_or("");
+                let stderr = value.get("stderr").and_then(Value::as_str).unwrap_or("");
+                if stderr.trim().is_empty() {
+                    stdout.to_string()
+                } else {
+                    format!("{stdout}\n[stderr]\n{stderr}")
+                }
+            }
+            Err(_) => content.to_string(),
+        }
+    } else {
+        content.to_string()
+    };
+    let text = if text.trim().is_empty() { content } else { text.trim_end() };
+    text.chars().take(DETAIL_CHARS).collect()
 }
 
 pub(crate) fn preview(text: &str) -> String {

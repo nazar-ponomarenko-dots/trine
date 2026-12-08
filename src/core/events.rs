@@ -23,7 +23,10 @@ pub enum AgentEvent {
         call_id: String,
         name: String,
         is_error: bool,
+        /// One-line status shown in the collapsed tool block.
         preview: String,
+        /// Full tool output, shown when the block is expanded in the TUI.
+        detail: String,
     },
     FileChanged {
         path: String,
@@ -216,6 +219,7 @@ impl EventSink for CliEventSink {
                 name,
                 is_error,
                 preview,
+                ..
             } => {
                 let status = if is_error { "error" } else { "ok" };
                 println!("[tool {call_id}] {name} {status}: {preview}");
@@ -307,6 +311,7 @@ mod tests {
             name: "read".to_string(),
             is_error: false,
             preview: "ok".to_string(),
+            detail: "ok".to_string(),
         });
         sink.emit(AgentEvent::ProviderSwitched {
             from: "a".to_string(),
