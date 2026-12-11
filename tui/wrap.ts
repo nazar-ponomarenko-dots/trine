@@ -71,6 +71,36 @@ export function displayWidth(text: string): number {
   return width
 }
 
+/**
+ * Draw terminal controls as text instead of letting them act on the terminal.
+ * A carriage return would overwrite the line from column 0 and an ESC would
+ * start an escape sequence, both of which visibly tear the screen apart.
+ * `\n` and `\t` are layout, not control, and are kept.
+ */
+export function sanitizeControl(text: string): string {
+  if (!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(text)) return text
+  let out = ""
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]
+    if (char === "\n" || char === "\t") {
+      out += char
+      continue
+    }
+    if (char === "\r") {
+      // CRLF is just a Windows line ending; a lone CR is an overwrite.
+      if (text[index + 1] !== "\n") out += "�"
+      continue
+    }
+    const code = text.charCodeAt(index)
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+      out += "�"
+      continue
+    }
+    out += char
+  }
+  return out
+}
+
 interface Cell {
   ch: string
   w: number
@@ -88,7 +118,7 @@ function toLogicalLines(chunks: readonly WrapChunk[]): Cell[][] {
   }
   for (const chunk of chunks) {
     if (!chunk || typeof chunk.text !== "string") continue
-    for (const ch of Array.from(chunk.text)) {
+    for (const ch of Array.from(sanitizeControl(chunk.text))) {
       if (ch === "\n") {
         out.push(row)
         row = []

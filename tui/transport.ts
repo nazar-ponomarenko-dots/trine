@@ -1,7 +1,10 @@
-import { C, addLine, addToolStart, addUsage, appendDelta, chat, finalizeDeltas, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, renderUserMessage, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
+import { C, addLine, addToolStart, addUsage, appendDelta, applyBlockSummary, chat, finalizeDeltas, finishTurn, loadPromptHistory, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, removeQueuedLine, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, renderUserMessage, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
 import { fg, t } from "./state.ts"
-import { onApproval, onModelsRefreshed, onSessions, onUrlTest, openClassMenu } from "./menus.ts"
+import { onApproval, onModelsRefreshed, onSessions, openClassMenu } from "./menus.ts"
+import { onClipboardText, onUrlTest } from "./provider_form.ts"
+import { promptOpen, promptPaste } from "./text_prompt.ts"
 import { refreshWorkspaceFiles } from "./commands.ts"
+import { createSummaryFilter } from "./summary.ts"
 
 export let socket: Awaited<ReturnType<typeof Bun.connect>> | null = null
 
@@ -31,84 +34,8 @@ export function send(value: Record<string, unknown>): void {
   socket?.write(JSON.stringify(value) + "\n")
 }
 
-let summaryBuffer = ""
-let inSummary = false
-let currentCloseTag = "</summary>"
-
-const SUMMARY_OPEN_TAGS = ["<summary>", "<trine_summary>"]
-const SUMMARY_CLOSE_TAGS: Record<string, string> = {
-  "<summary>": "</summary>",
-  "<trine_summary>": "</trine_summary>",
-}
-
-function findOpenTag(buffer: string): { index: number; tag: string } | null {
-  let best: { index: number; tag: string } | null = null
-  for (const tag of SUMMARY_OPEN_TAGS) {
-    const index = buffer.indexOf(tag)
-    if (index >= 0 && (!best || index < best.index)) best = { index, tag }
-  }
-  return best
-}
-
-function partialOpenSuffix(buffer: string): string {
-  let longest = 0
-  for (const tag of SUMMARY_OPEN_TAGS) {
-    for (let len = Math.min(tag.length - 1, buffer.length); len > 0; len--) {
-      if (buffer.endsWith(tag.slice(0, len))) {
-        longest = Math.max(longest, len)
-        break
-      }
-    }
-  }
-  return buffer.slice(buffer.length - longest)
-}
-
-function partialCloseSuffix(buffer: string): string {
-  let longest = 0
-  for (let len = Math.min(currentCloseTag.length - 1, buffer.length); len > 0; len--) {
-    if (buffer.endsWith(currentCloseTag.slice(0, len))) {
-      longest = len
-      break
-    }
-  }
-  return buffer.slice(buffer.length - longest)
-}
-
-function consumeSummaryDelta(input: string): string {
-  summaryBuffer += input
-  let out = ""
-  while (summaryBuffer.length > 0) {
-    if (!inSummary) {
-      const found = findOpenTag(summaryBuffer)
-      if (!found) {
-        const keep = partialOpenSuffix(summaryBuffer)
-        const emitLen = summaryBuffer.length - keep.length
-        out += summaryBuffer.slice(0, emitLen)
-        summaryBuffer = keep
-        break
-      }
-      out += summaryBuffer.slice(0, found.index)
-      summaryBuffer = summaryBuffer.slice(found.index)
-      inSummary = true
-      currentCloseTag = SUMMARY_CLOSE_TAGS[found.tag]
-    } else {
-      const closeIdx = summaryBuffer.indexOf(currentCloseTag)
-      if (closeIdx < 0) {
-        summaryBuffer = partialCloseSuffix(summaryBuffer)
-        break
-      }
-      summaryBuffer = summaryBuffer.slice(closeIdx + currentCloseTag.length)
-      inSummary = false
-    }
-  }
-  return out
-}
-
-function resetSummaryFilter(): void {
-  summaryBuffer = ""
-  inSummary = false
-  currentCloseTag = "</summary>"
-}
+// The summary is not chat text: it titles the current process block.
+const summaryFilter = createSummaryFilter((text) => applyBlockSummary(text))
 
 type Handler = (event: Record<string, any>) => void
 
@@ -146,8 +73,10 @@ const handlers: Record<string, Handler> = {
     renderEpochCompacted(Number(event.epoch ?? 0), String(event.reason ?? ""))
   },
   text(event) {
-    if (!chat.answer.buf && !chat.answer.line) resetSummaryFilter()
-    const filtered = consumeSummaryDelta(String(event.text ?? ""))
+    // Keep a summary that spans several text events: only reset when no
+    // summary is being collected and no answer block is open.
+    if (!summaryFilter.collecting && !chat.answer.buf && !chat.answer.line) summaryFilter.reset()
+    const filtered = summaryFilter.feed(String(event.text ?? ""))
     if (filtered) appendDelta(chat.answer, filtered, C.text, "answer")
   },
   thinking(event) {
@@ -163,6 +92,11 @@ const handlers: Record<string, Handler> = {
   url_test(event) {
     onUrlTest(Boolean(event.ok), String(event.detail ?? ""), (event.models ?? []).map(String))
   },
+  clipboard(event) {
+    const text = String(event.text ?? "")
+    if (promptOpen()) promptPaste(text)
+    else onClipboardText(text)
+  },
   queued(event) {
     status.queued = Number(event.count ?? 0)
     status.queueItems = (event.items ?? []).map(String)
@@ -176,14 +110,14 @@ const handlers: Record<string, Handler> = {
     renderComposerStatus()
   },
   rolled_back(event) {
-    resetSummaryFilter()
+    summaryFilter.reset()
     rolledBack(String(event.hash ?? "") || undefined)
   },
   reverted_all(event) {
     addLine(
       t`${fg(C.yellow)("↩ reverted all session changes")}${fg(C.dim)(event.hash ? ` → ${event.hash}` : "")}`,
     )
-    renderNotice("info", "all changes reverted — type a new prompt to redo")
+    renderNotice("info", "all changes reverted — /redo re-applies them")
   },
   rewound_last(event) {
     if (!event.hash && !Number(event.removed)) {
@@ -211,14 +145,19 @@ const handlers: Record<string, Handler> = {
     // A queued prompt begins after the previous turn_done: the UI has to go
     // busy again and show it as a real user message.
     const text = String(event.prompt ?? "")
-    if (event.queued && text) renderUserMessage(text)
+    if (event.queued && text) {
+      // The queued line is replaced by the real user message.
+      removeQueuedLine(text)
+      renderUserMessage(text)
+    }
     setBusy(true)
   },
   turn_done() {
-    resetSummaryFilter()
+    summaryFilter.reset()
     restyleAnswerFences()
     renderTurnFooter()
     finalizeDeltas()
+    finishTurn()
     setBusy(false)
   },
   turn_result(event) {
@@ -281,6 +220,7 @@ notice(event) {
     status.route = String(event.model ?? "")
     renderStatus()
     refreshWorkspaceFiles()
+    loadPromptHistory()
     void restoreDraft()
   },
 

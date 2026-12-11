@@ -149,6 +149,12 @@ describe("truncate: жёсткий клипинг", () => {
     expect(path).toContain("…")
   })
 
+  test("truncateLine: управляющие символы не проходят в однострочные виджеты", () => {
+    expect(truncateLine("title\rwith\rcr", 40)).toBe("title�with�cr")
+    expect(truncateLine("x\u001b[31mred", 40)).toBe("x�[31mred")
+    expect(truncateLine("line\r\nbreak", 40)).toBe("line break")
+  })
+
   test("кириллица и UTF-8: лимит по код-поинтам без порезки суррогатов", () => {
     const cyr = "привет-мир-как-дела-хорошо"
     for (const max of [1, 5, 9, 12]) {

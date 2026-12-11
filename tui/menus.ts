@@ -18,6 +18,9 @@ import {
   toolsMode,
 } from "./state.ts"
 import { COMMANDS } from "./commands.ts"
+import { openAddProviderForm, resizeProviderForm } from "./provider_form.ts"
+import { openTextPrompt } from "./text_prompt.ts"
+import { parseModels } from "./provider_templates.ts"
 import { send } from "./transport.ts"
 import { runCommand } from "./commands.ts"
 import {
@@ -206,24 +209,73 @@ export function renderMenu(): void {
             const desc = truncateLine(item.description, Math.max(4, inner - name.length - 3))
             return t`${fg(C.text)(name)} ${fg(C.muted)(`· ${desc}`)}`
           })()
-    target.list.add(
-      new TextRenderable(views.renderer!, {
-        content,
-        height: 1,
-        wrapMode: "none",
-        truncate: true,
-      }),
-    )
+    const row = new TextRenderable(views.renderer!, {
+      content,
+      height: 1,
+      wrapMode: "none",
+      truncate: true,
+    })
+    // Menu rows are controls: a click must not start a text selection.
+    row.selectable = false
+    if (!item.header) {
+      const itemIndex = index
+      row.onMouseDown = () => {
+        const current = menu
+        if (!current || current.items[itemIndex] !== item) return
+        current.highlight = itemIndex
+        const close = !current.sticky
+        if (close) closeMenu()
+        item.run()
+        if (menu && !close) renderMenu()
+      }
+      // Hover follows the pointer, so mouse users see what a click will pick.
+      row.onMouseMove = () => {
+        const current = menu
+        if (!current || current.highlight === itemIndex) return
+        current.highlight = itemIndex
+        renderMenu()
+      }
+      row.onMouseOver = () => views.renderer?.setMousePointer("pointer")
+      row.onMouseOut = () => views.renderer?.setMousePointer("default")
+    }
+    target.list.add(row)
   }
 
   const indicator = scrollIndicator(view.selected, view.total, view.offset, view.visibleRows)
   const hidden = visible.length === 0 && needle ? "no matches" : ""
   target.footerLine.content = t`${fg(C.dim)(indicator)}${hidden ? fg(C.yellow)(` · ${hidden}`) : ""}`
   target.items = visible
+  // The wheel moves the highlight, so it works over every row and blank area.
+  target.root.onMouseScroll = (event) => {
+    if (event.type !== "scroll" || !event.scroll?.direction) return
+    const direction = event.scroll.direction
+    if (direction !== "up" && direction !== "down") return
+    const step = Math.max(1, Math.min(3, target.visibleRows))
+    target.highlight = moveSelection(
+      target.highlight,
+      target.items.length,
+      direction === "up" ? -step : step,
+    )
+    renderMenu()
+    event.stopPropagation()
+  }
 }
 
 export function menuOpen(): boolean {
   return menu !== null
+}
+
+/** Close the active menu (click outside acts as a backdrop). */
+export function dismissMenu(): void {
+  closeMenu()
+}
+
+/** Whether a screen coordinate falls inside the menu box. */
+export function menuContains(x: number, y: number): boolean {
+  const target = menu
+  if (!target) return false
+  const { left, top, width, height } = target.root
+  return x >= left && x < left + width && y >= top && y < top + height
 }
 
 export function menuKeyInput(key: {
@@ -278,6 +330,17 @@ export function menuKeyInput(key: {
   renderMenu()
 }
 
+/** Paste into the open menu's filter (bracketed paste is intercepted globally). */
+export function menuPaste(text: string): void {
+  if (!menu) return
+  const flat = text.replace(/\s+/g, " ").trim()
+  if (!flat) return
+  menu.filter += flat
+  menu.highlight = 0
+  menu.offset = 0
+  renderMenu()
+}
+
 export function openModelsMenu(): void {
   const m = openMenu("providers & models", "· enter select · add custom · esc close", {
     width: 80,
@@ -298,7 +361,7 @@ export function fillModelsMenu(): void {
     items.push({
       name: `◆ ${provider.name}`,
       description: `${provider.kind} · ${provider.model} · ${provider.base_url}`,
-      run: () => send({ type: "select_provider", name: provider.name }),
+      run: () => openProviderActions(provider.name, "models"),
     })
     const seen = new Set<string>()
     const models = [
@@ -317,10 +380,133 @@ export function fillModelsMenu(): void {
   }
   items.push({
     name: "+ Add provider...",
-    description: "kind (openai-compat/anthropic) · url с проверкой · модели в списке",
+    description: "templates for popular providers · paste key/url · url test discovers models",
     run: () => openAddProviderForm(),
   })
   menu.items = items
+  renderMenu()
+}
+
+export function openProvidersMenu(): void {
+  openMenu("providers", "· enter manage · esc close", { width: 80, height: 20 })
+  fillProvidersMenu()
+  send({ type: "providers_list" })
+}
+
+export function fillProvidersMenu(): void {
+  if (!menu || menu.title !== "providers") return
+  const items: MenuItem[] = providers.cache.map((provider) => ({
+    name: `◆ ${provider.name}${provider.name === providers.current ? "  (active)" : ""}`,
+    description: `${provider.kind} · ${provider.model} · ${provider.base_url}`,
+    run: () => openProviderActions(provider.name, "providers"),
+  }))
+  items.push({
+    name: "+ Add provider...",
+    description: "templates · paste key/url · url test discovers models",
+    run: () => openAddProviderForm(),
+  })
+  menu.items = items
+  renderMenu()
+}
+
+let providerActionsFor: string | null = null
+let providerActionsOrigin: "models" | "providers" = "models"
+
+export function openProviderActions(
+  name: string,
+  origin: "models" | "providers" = "models",
+): void {
+  providerActionsFor = name
+  providerActionsOrigin = origin
+  openMenu(`provider · ${name}`, "· enter run · esc back", { width: 78, height: 18 })
+  if (!menu) return
+  menu.sticky = true
+  fillProviderActions()
+}
+
+function fillProviderActions(): void {
+  if (!menu || !providerActionsFor || !menu.title.startsWith("provider · ")) return
+  const name = providerActionsFor
+  const provider = providers.cache.find((item) => item.name === name)
+  if (!provider) {
+    menu.items = [{ name: "provider is gone", description: "press esc", run: () => {} }]
+    renderMenu()
+    return
+  }
+  const models = [...new Set([...(providers.models[name] ?? []), ...(provider.models ?? [])])]
+  menu.items = [
+    {
+      name: "● use this provider",
+      description:
+        provider.name === providers.current
+          ? "already active"
+          : `switch to ${name} (${provider.model})`,
+      run: () => send({ type: "select_provider", name }),
+    },
+    {
+      name: "◆ edit base url",
+      description: provider.base_url || "not set",
+      run: () =>
+        openTextPrompt({
+          title: `base url · ${name}`,
+          value: provider.base_url,
+          placeholder: "https://api.example.com/v1",
+          refocus: false,
+          onSubmit: (value) => send({ type: "update_provider", name, base_url: value.trim() }),
+        }),
+    },
+    {
+      name: "◆ edit api key / env",
+      description: "paste a key, or type an ENV variable name",
+      run: () =>
+        openTextPrompt({
+          title: `api key · ${name}`,
+          placeholder: "sk-... or OPENAI_API_KEY",
+          refocus: false,
+          onSubmit: (value) => {
+            const key = value.trim()
+            if (!key) return "keep"
+            const env = /^[A-Z][A-Z0-9_]*$/.test(key)
+            send({ type: "update_provider", name, ...(env ? { api_key_env: key } : { api_key: key }) })
+          },
+        }),
+    },
+    {
+      name: "◆ edit default model",
+      description: provider.model || "not set",
+      run: () =>
+        openTextPrompt({
+          title: `default model · ${name}`,
+          value: provider.model,
+          refocus: false,
+          onSubmit: (value) => {
+            if (!value.trim()) return "keep"
+            send({ type: "update_provider", name, model: value.trim() })
+          },
+        }),
+    },
+    {
+      name: "◆ edit model list",
+      description: models.length ? `${models.length} model(s)` : "none discovered",
+      run: () =>
+        openTextPrompt({
+          title: `model list · ${name} (comma separated)`,
+          value: models.join(", "),
+          refocus: false,
+          onSubmit: (value) => {
+            const list = parseModels(value)
+            if (!list.length) return "keep"
+            send({ type: "update_provider", name, models: list })
+          },
+        }),
+    },
+    {
+      name: "↺ back",
+      description:
+        providerActionsOrigin === "providers" ? "back to providers" : "back to providers & models",
+      run: () => (providerActionsOrigin === "providers" ? openProvidersMenu() : openModelsMenu()),
+    },
+  ]
   renderMenu()
 }
 
@@ -425,7 +611,9 @@ export function messageKeyExtra(key: { name: string; sequence?: string }): boole
 export function onModelsRefreshed(): void {
   if (!menu) return
   if (menu.title === "providers & models") fillModelsMenu()
-  if (menu.title === "oracle model") fillOracleModelMenu()
+  else if (menu.title === "providers") fillProvidersMenu()
+  else if (menu.title === "oracle model") fillOracleModelMenu()
+  else if (menu.title.startsWith("provider · ")) fillProviderActions()
 }
 
 function formatSessionDate(seconds: number): string {
@@ -516,332 +704,6 @@ function formatAge(seconds: number): string {
   return `${Math.round(seconds / 86400)}d`
 }
 
-const ADD_KINDS = ["openai-compat", "anthropic", "gemini"] as const
-const ADD_FIELDS = ["kind", "url", "model", "key", "name"] as const
-type AddField = (typeof ADD_FIELDS)[number]
-
-const FORM_CHROME_ROWS = 8
-
-const ADD_PLACEHOLDERS: Record<AddField, string> = {
-  kind: "◄ openai-compat / anthropic / gemini ►",
-  url: "https://api.example.com/v1",
-  model: "model-id or comma list",
-  key: "api key (saved to config) or ENV_NAME — empty = default",
-  name: "my-provider",
-}
-
-interface AddForm {
-  root: BoxRenderable
-  lines: Record<AddField, TextRenderable>
-  statusLine: TextRenderable
-  field: AddField
-  kindIdx: number
-  url: string
-  model: string
-  keyEnv: string
-  name: string
-  testing: boolean
-  testOk: boolean
-  testDetail: string
-  models: string[]
-  innerWidth: number
-}
-
-let addForm: AddForm | null = null
-
-export function addFormOpen(): boolean {
-  return addForm !== null
-}
-
-function hostFromUrl(url: string): string {
-  return (
-    url
-      .replace(/^https?:\/\//, "")
-      .split("/")[0]
-      .replace(/[^a-zA-Z0-9.-]/g, "-")
-      .slice(0, 24) || "my-provider"
-  )
-}
-
-function applyFormLayout(form: AddForm): void {
-  const { width, height } = termSize()
-  const size = clampOverlaySize({
-    termWidth: width,
-    termHeight: height,
-    desiredWidth: 70,
-    desiredHeight: 16,
-    chromeRows: FORM_CHROME_ROWS,
-  })
-  form.root.width = size.boxWidth
-  form.root.height = size.boxHeight
-  form.root.left = Math.max(0, Math.floor((width - size.boxWidth) / 2))
-  form.root.top = Math.max(0, Math.floor((height - size.boxHeight) / 2))
-  form.innerWidth = Math.max(10, size.boxWidth - 2)
-}
-
-export function openAddProviderForm(): void {
-  closeMenu()
-  const renderer = views.renderer!
-  const root = new BoxRenderable(renderer, {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    width: 1,
-    height: 1,
-    backgroundColor: C.view,
-    zIndex: 95,
-    flexDirection: "column",
-    paddingLeft: 1,
-    paddingRight: 1,
-    overflow: "hidden",
-    minHeight: 0,
-  })
-  root.add(
-    new TextRenderable(renderer, {
-      content: t`${fg(C.violet)(bold("add provider"))} ${fg(C.dim)("· enter — next/test/save · esc back")}`,
-      height: 1,
-      wrapMode: "none",
-      truncate: true,
-    }),
-  )
-  const lines = {} as Record<AddField, TextRenderable>
-  for (const field of ADD_FIELDS) {
-    const line = new TextRenderable(renderer, {
-      content: "",
-      height: 1,
-      wrapMode: "none",
-      truncate: true,
-    })
-    lines[field] = line
-    root.add(line)
-  }
-  const statusLine = new TextRenderable(renderer, {
-    content: "",
-    height: 1,
-    wrapMode: "none",
-    truncate: true,
-  })
-  root.add(statusLine)
-  root.add(
-    new TextRenderable(renderer, {
-      content: t`${fg(C.dim)("url проверяется: доступность + список моделей без ключа")}`,
-      height: 1,
-      wrapMode: "none",
-      truncate: true,
-    }),
-  )
-  renderer.root.add(root)
-  addForm = {
-    root,
-    lines,
-    statusLine,
-    field: "kind",
-    kindIdx: 0,
-    url: "",
-    model: "",
-    keyEnv: "",
-    name: "",
-    testing: false,
-    testOk: false,
-    testDetail: "",
-    models: [],
-    innerWidth: 60,
-  }
-  views.input?.blur()
-  setInputText("")
-  applyFormLayout(addForm)
-  renderAddForm()
-}
-
-function valueOf(form: AddForm, field: AddField): string {
-  switch (field) {
-    case "kind":
-      return `◄ ${ADD_KINDS[form.kindIdx]} ►`
-    case "url":
-      return form.url
-    case "model":
-      return form.model
-    case "key":
-      return form.keyEnv
-    case "name":
-      return form.name
-  }
-}
-
-function setValueOf(form: AddForm, field: AddField, value: string): void {
-  switch (field) {
-    case "kind":
-      break
-    case "url":
-      form.url = value
-      break
-    case "model":
-      form.model = value
-      break
-    case "key":
-      form.keyEnv = value
-      break
-    case "name":
-      form.name = value
-      break
-  }
-}
-
-function renderAddForm(): void {
-  const form = addForm
-  if (!form) return
-  const valueWidth = Math.max(8, form.innerWidth - 10)
-  for (const field of ADD_FIELDS) {
-    const active = field === form.field
-    const value = valueOf(form, field)
-    const shown = truncateLine(value || ADD_PLACEHOLDERS[field], valueWidth)
-    const valueColor = value || field === "kind" ? (active ? C.text : C.muted) : C.dim
-    form.lines[field].content =
-      t`${fg(active ? C.violet : C.dim)(active ? "❯ " : "  ")}${fg(C.dim)(field.padEnd(5))} ${fg(valueColor)(shown)}${active ? fg(C.violet)("▌") : ""}`
-  }
-  const status = form.statusLine
-  if (form.testing) {
-    status.content = t`${fg(C.yellow)("· testing url...")}`
-  } else if (form.testDetail) {
-    status.content = form.testOk
-      ? t`${fg(C.green)(`✓ ${truncateLine(form.testDetail, form.innerWidth - 14)}`)}${form.models.length ? fg(C.muted)(` · ${form.models.length} models`) : ""}`
-      : t`${fg(C.red)(`✗ ${truncateLine(form.testDetail, form.innerWidth - 4)}`)}`
-  } else {
-    status.content = t`${fg(C.dim)("· enter on base-url tests the address")}`
-  }
-}
-
-export function onUrlTest(ok: boolean, detail: string, models: string[]): void {
-  const form = addForm
-  if (!form) return
-  form.testing = false
-  form.testOk = ok
-  form.testDetail = detail
-  form.models = models
-  if (ok) {
-    if (!form.model) form.model = models[0] ?? ""
-    if (!form.name) form.name = hostFromUrl(form.url)
-    form.field = "model"
-  } else {
-    form.field = "url"
-  }
-  renderAddForm()
-}
-
-function submitAddProvider(form: AddForm): void {
-  if (!form.url || !form.name) {
-    form.testDetail = "need base-url and name"
-    form.testOk = false
-    renderAddForm()
-    return
-  }
-  if (!form.testOk) {
-    form.testDetail = "url not verified — press enter on base-url first"
-    form.testOk = false
-    renderAddForm()
-    return
-  }
-  const kind = ADD_KINDS[form.kindIdx]
-  const parsedModels = form.model
-    .split(/[\s,]+/)
-    .map((value) => value.trim())
-    .filter(Boolean)
-  const models = form.models.length ? [...form.models] : parsedModels
-  if (!models.length) {
-    form.testDetail = "need at least one model"
-    form.testOk = false
-    renderAddForm()
-    return
-  }
-  const model = models[0]
-  providers.models[form.name] = [...models]
-  const key = form.keyEnv.trim()
-  const looksLikeEnv = /^[A-Z][A-Z0-9_]*$/.test(key)
-  send({
-    type: "add_provider",
-    name: form.name,
-    base_url: form.url,
-    kind,
-    model,
-    models,
-    ...(key ? (looksLikeEnv ? { api_key_env: key } : { api_key: key }) : {}),
-  })
-  views.renderer!.root.remove(form.root)
-  addForm = null
-  openModelsMenu()
-}
-
-export function addFormKeyInput(key: {
-  name: string
-  sequence?: string
-  ctrl?: boolean
-  meta?: boolean
-}): void {
-  const form = addForm
-  if (!form) return
-  if (key.name === "escape") {
-    views.renderer!.root.remove(form.root)
-    addForm = null
-    openModelsMenu()
-    return
-  }
-  const editable = form.field !== "kind"
-  if (form.field === "kind") {
-    if (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" || key.name === "tab") {
-      form.kindIdx = (form.kindIdx + 1) % ADD_KINDS.length
-      renderAddForm()
-      return
-    }
-  }
-  if (key.name === "up") {
-    const idx = Math.max(0, ADD_FIELDS.indexOf(form.field) - 1)
-    form.field = ADD_FIELDS[idx]
-    renderAddForm()
-    return
-  }
-  if (key.name === "tab" || key.name === "down") {
-    const idx = Math.min(ADD_FIELDS.length - 1, ADD_FIELDS.indexOf(form.field) + 1)
-    form.field = ADD_FIELDS[idx]
-    renderAddForm()
-    return
-  }
-  if (key.name === "backspace" && editable) {
-    setValueOf(form, form.field, valueOf(form, form.field).slice(0, -1))
-    if (form.field === "url") form.testOk = false
-    renderAddForm()
-    return
-  }
-  if (key.name === "return" || key.name === "enter") {
-    if (form.field === "url" && !form.testOk && !form.testing) {
-      form.testing = true
-      form.testDetail = ""
-      renderAddForm()
-      send({ type: "url_test", kind: ADD_KINDS[form.kindIdx], base_url: form.url })
-      return
-    }
-    const idx = ADD_FIELDS.indexOf(form.field)
-    if (idx === ADD_FIELDS.length - 1) {
-      submitAddProvider(form)
-    } else {
-      form.field = ADD_FIELDS[idx + 1]
-      renderAddForm()
-    }
-    return
-  }
-  if (
-    editable &&
-    key.sequence &&
-    key.sequence.length === 1 &&
-    key.sequence >= " " &&
-    !key.ctrl &&
-    !key.meta
-  ) {
-    setValueOf(form, form.field, valueOf(form, form.field) + key.sequence)
-    if (form.field === "url") form.testOk = false
-    renderAddForm()
-  }
-}
-
 export function openPalette(): void {
   const m = openMenu("palette · ctrl+p", "· enter run · esc close", { height: 22 })
   m.items = COMMANDS.map((command) => ({
@@ -885,10 +747,18 @@ export function openHotkeys(): void {
         ["ctrl+r", "search prompt history"],
         ["ctrl+g", "external editor ($VISUAL/$EDITOR)"],
         ["ctrl+t", "cycle tool lines (detailed/concise/hidden)"],
-        ["ctrl+o", "toggle thinking stream"],
+        ["ctrl+o", "show/hide the thinking stream inside blocks"],
+        ["enter (empty)", "expand/collapse the last block or tool"],
+        ["click ▸ / ▾", "expand a block, tool or diff"],
+        ["double click", "copy the word under the pointer"],
+        ["triple click", "copy the whole line"],
+        ["click queued ›", "remove that prompt from the queue"],
+        ["click ↓ hint", "jump to the latest output"],
+        ["click notice", "dismiss it"],
+        ["wheel", "scroll the chat and every overlay"],
         ["tab", "accept suggestion · cycle mode"],
         ["shift+tab", "safe (ask) ↔ ⚡ turbo (no ask)"],
-        ["esc", "cancel current turn"],
+        ["esc twice", "cancel current turn (second press within 5s)"],
         ["ctrl+c", "cancel turn; twice — quit"],
         ["ctrl+q", "quit trine"],
         ["ctrl+y", "copy last reply to clipboard"],
@@ -1132,6 +1002,17 @@ export function openSettingsMenu(): void {
     innerWidth: 80,
     visibleRows: 12,
   }
+  root.onMouseScroll = (event) => {
+    const pane = settings
+    if (!pane || event.type !== "scroll" || !event.scroll?.direction) return
+    const direction = event.scroll.direction
+    if (direction !== "up" && direction !== "down") return
+    const total = SETTINGS_TABS[pane.tab].items().length
+    const step = Math.max(1, Math.min(3, pane.visibleRows))
+    pane.highlight = moveSelection(pane.highlight, total, direction === "up" ? -step : step)
+    renderSettings()
+    event.stopPropagation()
+  }
   views.input?.blur()
   applySettingsLayout()
   renderSettings()
@@ -1175,6 +1056,7 @@ function renderSettings(): void {
       wrapMode: "none",
       truncate: true,
     })
+    line.selectable = false
     const tabIndex = index
     line.onMouseDown = () => {
       if (settings && settings.tab !== tabIndex) {
@@ -1203,14 +1085,24 @@ function renderSettings(): void {
           const desc = truncateLine(item.description, Math.max(4, pane.innerWidth - name.length - 3))
           return t`${fg(C.text)(name)} ${fg(C.muted)(`· ${desc}`)}`
         })()
-    pane.itemsBox.add(
-      new TextRenderable(views.renderer!, {
-        content,
-        height: 1,
-        wrapMode: "none",
-        truncate: true,
-      }),
-    )
+    const itemRow = new TextRenderable(views.renderer!, {
+      content,
+      height: 1,
+      wrapMode: "none",
+      truncate: true,
+    })
+    itemRow.selectable = false
+    const itemIndex = index
+    itemRow.onMouseDown = () => {
+      const paneNow = settings
+      if (!paneNow) return
+      paneNow.highlight = itemIndex
+      const chosen = SETTINGS_TABS[paneNow.tab].items()[itemIndex]
+      if (!chosen) return
+      chosen.run()
+      if (settings) renderSettings()
+    }
+    pane.itemsBox.add(itemRow)
   }
 
   const indicator = scrollIndicator(view.selected, view.total, view.offset, view.visibleRows)
@@ -1220,6 +1112,13 @@ function renderSettings(): void {
 function refreshSettings(): void {
   if (!settings) return
   renderSettings()
+}
+
+/** Whether a screen coordinate falls inside the settings pane. */
+export function settingsContains(x: number, y: number): boolean {
+  if (!settings) return false
+  const { left, top, width, height } = settings.root
+  return x >= left && x < left + width && y >= top && y < top + height
 }
 
 export function closeSettings(): void {
@@ -1291,7 +1190,7 @@ interface Approval {
   highlight: number
   commandLine: TextRenderable
   detailLine: TextRenderable
-  buttonsLine: TextRenderable
+  buttons: TextRenderable[]
   command: string
   detail: string
   innerWidth: number
@@ -1385,14 +1284,33 @@ export function onApproval(id: string, command: string, detail = ""): void {
     truncate: true,
   })
   root.add(detailLine)
-  const buttonsLine = new TextRenderable(renderer, {
-    id: "approval-buttons",
-    content: "",
+  const buttonsRow = new BoxRenderable(renderer, {
+    flexDirection: "row",
     height: 1,
-    wrapMode: "none",
-    truncate: true,
+    minHeight: 0,
+    flexShrink: 0,
   })
-  root.add(buttonsLine)
+  const buttons: TextRenderable[] = []
+  for (let index = 0; index < 3; index++) {
+    const button = new TextRenderable(renderer, {
+      content: "",
+      height: 1,
+      wrapMode: "none",
+      truncate: true,
+    })
+    button.selectable = false
+    button.onMouseDown = () => activateApproval(index)
+    button.onMouseMove = () => {
+      if (!approval || approval.highlight === index) return
+      approval.highlight = index
+      renderApprovalButtons()
+    }
+    button.onMouseOver = () => views.renderer?.setMousePointer("pointer")
+    button.onMouseOut = () => views.renderer?.setMousePointer("default")
+    buttons.push(button)
+    buttonsRow.add(button)
+  }
+  root.add(buttonsRow)
   root.add(
     new TextRenderable(renderer, {
       content: t`${fg(C.dim)("always = skip this tool · /turbo or shift+tab = never ask")}`,
@@ -1402,19 +1320,34 @@ export function onApproval(id: string, command: string, detail = ""): void {
     }),
   )
   renderer.root.add(root)
-  approval = { root, id, highlight: 0, commandLine, detailLine, buttonsLine, command, detail, innerWidth: 70 }
+  approval = { root, id, highlight: 0, commandLine, detailLine, buttons, command, detail, innerWidth: 70 }
   views.input?.blur()
   applyApprovalLayout(approval)
   renderApprovalCommand(approval)
   renderApprovalButtons()
 }
 
+const APPROVAL_BUTTONS = [
+  [" Allow ", C.green],
+  ["  Always ", C.yellow],
+  ["  Deny ", C.red],
+] as const
+
 function renderApprovalButtons(): void {
   if (!approval) return
   const h = approval.highlight
   const chip = (active: boolean, color: string, label: string) =>
     active ? fg(C.bg)(bg(color)(bold(label))) : fg(color)(label)
-  approval.buttonsLine.content = t`${chip(h === 0, C.green, " Allow ")}${fg(C.text)("   ")}${chip(h === 1, C.yellow, " Always ")}${fg(C.text)("   ")}${chip(h === 2, C.red, " Deny ")}`
+  APPROVAL_BUTTONS.forEach(([label, color], index) => {
+    approval!.buttons[index].content = t`${chip(h === index, color, label)}`
+  })
+}
+
+function activateApproval(index: number): void {
+  if (!approval) return
+  approval.highlight = index
+  send({ type: "approval", id: approval.id, allow: index !== 2, always: index === 1 })
+  closeApproval()
 }
 
 function closeApproval(): void {
@@ -1433,13 +1366,7 @@ export function approvalKeyInput(key: { name: string; sequence?: string }): bool
     approval.highlight = Math.min(2, approval.highlight + 1)
     renderApprovalButtons()
   } else if (key.name === "return" || key.name === "enter" || key.sequence === " ") {
-    send({
-      type: "approval",
-      id: approval.id,
-      allow: approval.highlight !== 2,
-      always: approval.highlight === 1,
-    })
-    closeApproval()
+    activateApproval(approval.highlight)
   } else if (key.name === "escape") {
     send({ type: "approval", id: approval.id, allow: false, always: false })
     closeApproval()
@@ -1449,10 +1376,7 @@ export function approvalKeyInput(key: { name: string; sequence?: string }): bool
 
 export function resizeOverlays(): void {
   if (menu) renderMenu()
-  if (addForm) {
-    applyFormLayout(addForm)
-    renderAddForm()
-  }
+  resizeProviderForm()
   if (approval) {
     applyApprovalLayout(approval)
     renderApprovalCommand(approval)

@@ -1,3 +1,5 @@
+import { sanitizeControl } from "./wrap.ts"
+
 export const HINT_SEGMENTS = [
   "/ commands",
   "Tab mode",
@@ -137,7 +139,9 @@ function looksLikePath(text: string): boolean {
 }
 
 export function truncateLine(text: string, max: number): string {
-  const flat = text.replace(/[\r\n\t]+/g, " ")
+  // Titles and paths come from the model or the filesystem: never let a
+  // control character reach a single-line renderable.
+  const flat = sanitizeControl(text).replace(/[\r\n\t]+/g, " ")
   if (looksLikePath(flat)) return truncateMiddle(flat, max)
   return truncateEnd(flat, max)
 }

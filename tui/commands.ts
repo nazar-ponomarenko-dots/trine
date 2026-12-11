@@ -1,8 +1,9 @@
 import { readdirSync } from "node:fs"
 import { C, addLine, chatHistory, providers, renderNotice, resetChat, session, status, thinkingVisible, toolsMode, fg, t, ToolsMode, views } from "./state.ts"
 import { quitTrine, send } from "./transport.ts"
-import { openHotkeys, openModelsMenu, openOracleModelMenu, openPalette, openQueueMenu, openFindMenu, openSettingsMenu } from "./menus.ts"
+import { openHotkeys, openModelsMenu, openOracleModelMenu, openPalette, openProvidersMenu, openQueueMenu, openFindMenu, openSettingsMenu } from "./menus.ts"
 import { truncateLine } from "./viewport.ts"
+import { redactSecrets } from "./redact.ts"
 
 export interface CommandSpec {
   name: string
@@ -30,7 +31,8 @@ function lastCodeBlock(): string | null {
 
 function chatMarkdown(): string {
   const head = `# trine chat export\n\nprovider: ${providers.current} · mode: ${status.mode} · workspace: ${session.workspace}\n\n---\n\n`
-  return head + chatHistory.join("")
+  // Exports leave the process: never write credentials to disk verbatim.
+  return redactSecrets(head + chatHistory.join(""))
 }
 
 export const COMMANDS: CommandSpec[] = [
@@ -39,6 +41,12 @@ export const COMMANDS: CommandSpec[] = [
     args: "",
     desc: "providers & models menu (discovery, add provider with url test)",
     run: () => openModelsMenu(),
+  },
+  {
+    name: "/providers",
+    args: "",
+    desc: "manage providers: switch, edit url/key/models, add a new one",
+    run: () => openProvidersMenu(),
   },
   {
     name: "/class",
@@ -135,6 +143,12 @@ export const COMMANDS: CommandSpec[] = [
     args: "",
     desc: "git rollback to pre-turn checkpoint",
     run: () => send({ type: "prompt", text: "/undo" }),
+  },
+  {
+    name: "/redo",
+    args: "",
+    desc: "re-apply the turn removed by /undo",
+    run: () => send({ type: "prompt", text: "/redo" }),
   },
   {
     name: "/checkpoints",

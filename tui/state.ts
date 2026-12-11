@@ -13,9 +13,12 @@ import {
   type TextChunk,
 } from "@opentui/core"
 import { hintText } from "./viewport.ts"
-import { wrapChunks, type WrapChunk } from "./wrap.ts"
+import { sanitizeControl, wrapChunks, type WrapChunk } from "./wrap.ts"
 import { markdownChunks } from "./markdown.ts"
 import { logoFor, WORDMARK, WORDMARK_WIDTH } from "./logo.ts"
+import { extractSummary, stripSummaryTags } from "./summary.ts"
+import { appendFileSync, readFileSync } from "node:fs"
+import { formatPromptHistoryEntry, parsePromptHistory, shouldPersistPrompt } from "./history.ts"
 
 export const C = {
   bg: "#0d1117",
@@ -77,6 +80,39 @@ export const chat: { answer: DeltaSlot; thinking: DeltaSlot } = {
 export const chatHistory: string[] = []
 
 export const userMessages: string[] = []
+
+let promptHistoryLoaded = false
+
+function promptHistoryPath(): string | null {
+  return session.workspace ? `${session.workspace}/.trine/history.jsonl` : null
+}
+
+/// Load the persisted prompt history once the workspace is known. Older
+/// entries go first so the menu (which reverses) still shows the newest on top.
+export function loadPromptHistory(): void {
+  if (promptHistoryLoaded) return
+  const path = promptHistoryPath()
+  if (!path) return
+  promptHistoryLoaded = true
+  let text = ""
+  try {
+    text = readFileSync(path, "utf8")
+  } catch {
+    return
+  }
+  const saved = parsePromptHistory(text)
+  if (saved.length) userMessages.unshift(...saved)
+}
+
+function persistPrompt(text: string): void {
+  const path = promptHistoryPath()
+  if (!path || !shouldPersistPrompt(userMessages, text)) return
+  try {
+    appendFileSync(path, formatPromptHistoryEntry(text))
+  } catch {
+    // History is a convenience; a read-only workspace must not break a turn.
+  }
+}
 
 export interface ProviderInfo {
   name: string
@@ -476,6 +512,16 @@ export interface ToolMeta {
   done: boolean
 }
 
+/** A collapsed group of process output (thinking + tool calls) for one step. */
+export interface BlockMeta {
+  title: string
+  expanded: boolean
+  done: boolean
+  failed: boolean
+  /** Tool calls folded into the block (thinking lines are not counted). */
+  tools: number
+}
+
 export type MessageAction = "edit" | "copy" | "retry" | "undo" | "revert_all"
 
 interface ActionButton {
@@ -497,21 +543,44 @@ interface LogicalLine {
   tool?: ToolMeta
   expanded?: boolean
   actionRow?: ActionRow
+  /** This line is a block header. */
+  block?: BlockMeta
+  /** This line belongs to a block and is hidden while it is collapsed. */
+  blockChild?: BlockMeta
+  /** User turn this line belongs to (0 = before the first prompt). */
+  turn?: number
+  /** This line is the visible prompt of a turn (kept when the turn collapses). */
+  userPrompt?: boolean
+  /** This line is a "queued ›" prompt, clickable to remove it from the queue. */
+  queued?: string
 }
 
 interface ChatRow {
   el: TextRenderable
   text: string
   line?: LogicalLine
+  /** False for control rows (block/tool headers): clicks toggle, not select. */
+  selectable: boolean
 }
 
 const lines: LogicalLine[] = []
 const lineRows: ChatRow[][] = []
+/** Block that is still collecting thinking/tool output, if any. */
+let openBlock: LogicalLine | null = null
 let flatRows: ChatRow[] | null = null
 let mounted: ChatRow[] = []
 let wrapWidth = 0
 let answerStartIdx = -1
 let rowsFromBottom = 0
+
+/** How many user turns stay verbatim in the visible chat. */
+export const VISIBLE_HISTORY_TURNS = 10
+let turnSeq = 0
+let currentTurn = 0
+let pendingSummary = ""
+let currentTurnAnswer = ""
+const turnSummaries = new Map<number, string>()
+const collapsedTurns = new Set<number>()
 
 const allRows = (): ChatRow[] => (flatRows ??= lineRows.flat())
 
@@ -554,7 +623,7 @@ function wrapAt(): number {
   return wrapWidth > 0 ? wrapWidth : contentWidth()
 }
 
-function makeRow(chunks: readonly WrapChunk[], line?: LogicalLine): ChatRow {
+function makeRow(chunks: readonly WrapChunk[], line?: LogicalLine, selectable = true): ChatRow {
   const text = chunks.map((chunk) => chunk.text).join("")
   const el = new TextRenderable(views.renderer!, {
     content: toStyled(chunks),
@@ -564,12 +633,25 @@ function makeRow(chunks: readonly WrapChunk[], line?: LogicalLine): ChatRow {
     wrapMode: "none",
     truncate: true,
   })
-  return { el, text, line }
+  // Control rows (block/tool headers) toggle on click; starting a text
+  // selection there would swallow the click and copy junk on mouse-up.
+  el.selectable = selectable
+  return { el, text, line, selectable }
+}
+
+/** Header, queued and tool-header rows are controls; detail and message rows stay selectable. */
+function rowSelectable(line: LogicalLine | undefined, rowIndex: number): boolean {
+  if (!line) return true
+  if (line.block) return false
+  if (line.queued) return false
+  if (line.tool && rowIndex === 0) return false
+  return true
 }
 
 function lineRowChunks(line: LogicalLine): WrapChunk[][] {
+  if (line.blockChild && !line.blockChild.expanded) return []
   const rows = wrapChunks(line.chunks, wrapAt())
-  if (line.tool && line.expanded) {
+  if (line.tool && (line.expanded || line.blockChild?.expanded)) {
     const base = line.tool.failed ? C.red : C.dim
     const detail = line.tool.detail.slice(0, 12)
     for (const entry of detail) {
@@ -590,16 +672,18 @@ function lineRowChunks(line: LogicalLine): WrapChunk[][] {
 }
 
 function buildRows(line: LogicalLine): ChatRow[] {
-  return lineRowChunks(line).map((chunks) => makeRow(chunks, line))
+  return lineRowChunks(line).map((chunks, index) => makeRow(chunks, line, rowSelectable(line, index)))
 }
 
 function chunksOf(styled: { chunks?: TextChunk[] }): WrapChunk[] {
   const src = styled.chunks ?? []
   const out: WrapChunk[] = []
   for (const chunk of src) {
-    if (!chunk || typeof chunk.text !== "string" || chunk.text.length === 0) continue
+    // Keep terminal controls out of both the screen and chatHistory/export.
+    const text = chunk && typeof chunk.text === "string" ? sanitizeControl(chunk.text) : ""
+    if (!chunk || text.length === 0) continue
     out.push({
-      text: chunk.text,
+      text,
       fg: chunk.fg,
       bg: chunk.bg,
       attributes: chunk.attributes,
@@ -612,7 +696,13 @@ function chunksOf(styled: { chunks?: TextChunk[] }): WrapChunk[] {
 function appendLine(styled: { chunks?: TextChunk[] }): LogicalLine {
   const chunks = chunksOf(styled)
   const text = chunks.map((chunk) => chunk.text).join("")
-  const line: LogicalLine = { chunks, text, histIdx: chatHistory.length, index: lines.length }
+  const line: LogicalLine = {
+    chunks,
+    text,
+    histIdx: chatHistory.length,
+    index: lines.length,
+    turn: currentTurn,
+  }
   chatHistory.push(text)
   lines.push(line)
   lineRows.push(buildRows(line))
@@ -647,7 +737,7 @@ function refreshLineRows(index: number): void {
       old.line = line
       next.push(old)
     } else {
-      next.push(makeRow(nextChunks[i], line))
+      next.push(makeRow(nextChunks[i], line, rowSelectable(line, i)))
     }
   }
   lineRows[index] = next
@@ -658,7 +748,19 @@ function dropLineAt(index: number): void {
   const [line] = lines.splice(index, 1)
   lineRows.splice(index, 1)
   for (let i = index; i < lines.length; i++) lines[i].index = i
-  if (line && line.histIdx === chatHistory.length - 1) chatHistory.pop()
+  // Keep chatHistory aligned even when a middle line is dropped: later
+  // lines address it by histIdx, so a stale slot would garble exports/find.
+  if (line) {
+    chatHistory.splice(line.histIdx, 1)
+    for (const later of lines) {
+      if (later.histIdx > line.histIdx) later.histIdx -= 1
+    }
+  }
+  if (line?.blockChild && line.tool) {
+    line.blockChild.tools = Math.max(0, line.blockChild.tools - 1)
+    const header = lines.find((entry) => entry.block === line.blockChild)
+    if (header) refreshBlockLine(header)
+  }
   invalidateRows()
 }
 
@@ -800,8 +902,17 @@ export function appendDelta(
   // later deltas keep patching a line that now sits above intervening output
   // and the text appears to jump to the bottom only on the next newline.
   if (!slot.line) {
-    if (kind === "answer") chat.thinking = { buf: "", line: null }
-    else chat.answer = { buf: "", line: null }
+    if (kind === "answer") {
+      chat.thinking = { buf: "", line: null }
+      // A text-only reply still needs a status block: that is where the
+      // model's <summary> is shown instead of "working…".
+      ensureBlock()
+      currentTurnAnswer += text
+    } else {
+      chat.answer = { buf: "", line: null }
+    }
+  } else if (kind === "answer") {
+    currentTurnAnswer += text
   }
   const startsBlock = slot.buf === ""
   slot.buf += text
@@ -822,14 +933,23 @@ export function appendDelta(
     answerStartIdx = lines.length
     answerFence = false
   }
+  const push = (content: ReturnType<typeof styled>): LogicalLine => {
+    // The block header must sit above its first child line.
+    if (kind === "thinking") ensureBlock()
+    const line = appendLine(content)
+    if (kind === "thinking") attachToBlock(line)
+    return line
+  }
   if (parts.length === 0) {
     if (slot.line) setLineAt(slot.line.index, styled(tail, false))
-    else slot.line = appendLine(styled(tail, false))
+    else slot.line = push(styled(tail, false))
   } else {
     if (slot.line) dropLineAt(slot.line.index)
-    for (const completed of parts) appendLine(styled(completed, true))
-    slot.line = appendLine(styled(tail, false))
+    for (const completed of parts) push(styled(completed, true))
+    slot.line = push(styled(tail, false))
   }
+  // Visible answer text ends the process block of this step.
+  if (kind === "answer") closeBlock()
   slot.buf = tail
   if (chatScroll.follow) rowsFromBottom = 0
   else rowsFromBottom += Math.max(0, allRows().length - before)
@@ -838,6 +958,7 @@ export function appendDelta(
 }
 
 export function finalizeDeltas(): void {
+  closeBlock()
   chat.answer = { buf: "", line: null }
   chat.thinking = { buf: "", line: null }
   answerStartIdx = -1
@@ -871,7 +992,10 @@ export function chatLinesForFind(): { text: string; index: number }[] {
   const out: { text: string; index: number }[] = []
   const from = Math.max(0, lines.length - 200)
   for (let i = from; i < lines.length; i++) {
-    const text = lines[i].text.trim()
+    const line = lines[i]
+    // Hidden block children are not on screen; jumping to them would not work.
+    if (line.blockChild && !line.blockChild.expanded) continue
+    const text = line.text.trim()
     if (text) out.push({ text, index: i })
   }
   return out
@@ -1019,6 +1143,7 @@ export function rolledBack(hash?: string): void {
     lineRows.splice(from)
     invalidateRows()
   }
+  openBlock = null
   answerStartIdx = -1
   finalizeDeltas()
   status.busy = false
@@ -1050,6 +1175,202 @@ function refreshToolLine(line: LogicalLine): void {
   refreshLineRows(line.index)
 }
 
+function blockHeaderChunks(line: LogicalLine): WrapChunk[] {
+  const block = line.block
+  if (!block) return line.chunks
+  const arrow = block.expanded ? "▾ " : "▸ "
+  const mark = block.failed ? "✗ " : ""
+  const count =
+    block.tools > 0 ? ` · ${block.tools} action${block.tools === 1 ? "" : "s"}` : ""
+  return [
+    {
+      text: arrow + mark,
+      fg: block.failed ? C.red : block.done ? C.green : C.violetSoft,
+    },
+    {
+      text: block.title + count,
+      fg: block.failed ? C.red : block.done ? C.text : C.dim,
+    },
+  ]
+}
+
+function refreshBlockLine(line: LogicalLine): void {
+  line.chunks = blockHeaderChunks(line)
+  line.text = line.chunks.map((chunk) => chunk.text).join("")
+  chatHistory[line.histIdx] = line.text
+  refreshLineRows(line.index)
+}
+
+/** Current block, created on the first thinking/tool line of a step. */
+function ensureBlock(): LogicalLine {
+  if (openBlock && lines[openBlock.index] === openBlock) return openBlock
+  const line = appendLine(t``)
+  line.block = { title: "working…", expanded: false, done: false, failed: false, tools: 0 }
+  refreshBlockLine(line)
+  openBlock = line
+  return line
+}
+
+function attachToBlock(line: LogicalLine): void {
+  const block = openBlock
+  if (!block || !block.block) return
+  line.blockChild = block.block
+  if (line.tool) block.block.tools += 1
+  refreshBlockLine(block)
+  // The line was appended with visible rows; hide it if the block is closed.
+  refreshLineRows(line.index)
+}
+
+function closeBlock(): void {
+  const block = openBlock
+  openBlock = null
+  if (!block || !block.block) return
+  block.block.done = true
+  refreshBlockLine(block)
+}
+
+function refreshBlockChildren(block: LogicalLine): void {
+  const meta = block.block
+  if (!meta) return
+  for (const line of lines) {
+    if (line.blockChild === meta) refreshLineRows(line.index)
+  }
+}
+
+export function toggleBlockAt(line: LogicalLine): void {
+  const block = line.block
+  if (!block) return
+  block.expanded = !block.expanded
+  refreshBlockLine(line)
+  refreshBlockChildren(line)
+  keepLineVisible(line.index)
+  rebuildWindow()
+}
+
+/** The model's `<summary>` text becomes the current block title. */
+export function applyBlockSummary(text: string): void {
+  const title = text.replace(/\s+/g, " ").trim()
+  if (!title) return
+  pendingSummary = title
+  if (currentTurn > 0) turnSummaries.set(currentTurn, title)
+  const block =
+    (openBlock && lines[openBlock.index] === openBlock ? openBlock : null) ??
+    [...lines].reverse().find((line) => line.block && line.turn === currentTurn)
+  if (!block || !block.block) return
+  block.block.title = title
+  refreshBlockLine(block)
+  rebuildWindow()
+}
+
+function makeSummaryLine(turn: number, summary: string): LogicalLine {
+  const chunks: WrapChunk[] = [
+    { text: "  ↳ ", fg: C.violetSoft },
+    { text: summary, fg: C.dim },
+  ]
+  return {
+    chunks,
+    text: chunks.map((chunk) => chunk.text).join(""),
+    histIdx: 0,
+    index: 0,
+    turn,
+  }
+}
+
+/** Append a collapsed-turn summary as a normal chat line. */
+function appendSummaryLine(turn: number, summary: string): void {
+  const line = appendLine(t``)
+  const chunks: WrapChunk[] = [
+    { text: "  ↳ ", fg: C.violetSoft },
+    { text: summary, fg: C.dim },
+  ]
+  line.turn = turn
+  line.chunks = chunks
+  line.text = chunks.map((chunk) => chunk.text).join("")
+  chatHistory[line.histIdx] = line.text
+  refreshLineRows(line.index)
+}
+
+/** Rebuild the chat arrays after a middle splice, reusing unchanged rows. */
+function rebuildChatLines(nextLines: LogicalLine[]): void {
+  const reused = new Map<LogicalLine, ChatRow[]>()
+  for (let i = 0; i < lines.length; i++) reused.set(lines[i], lineRows[i] ?? [])
+  lines.length = 0
+  lineRows.length = 0
+  chatHistory.length = 0
+  for (const line of nextLines) {
+    line.index = lines.length
+    line.histIdx = chatHistory.length
+    chatHistory.push(line.text)
+    lines.push(line)
+    const rows = reused.get(line)
+    if (rows && rows.length > 0) {
+      for (const row of rows) row.line = line
+      lineRows.push(rows)
+    } else {
+      lineRows.push(buildRows(line))
+    }
+  }
+  invalidateRows()
+}
+
+/** Collapse one old turn to its user prompt + summary line. */
+function collapseTurn(turn: number, summary: string): boolean {
+  const keep: LogicalLine[] = []
+  let insertAt = -1
+  for (const line of lines) {
+    if (line.turn !== turn) {
+      keep.push(line)
+      continue
+    }
+    if (line.userPrompt) {
+      keep.push(line)
+      insertAt = keep.length
+    }
+    // Everything else in the turn (answer text, thinking, tools, action row)
+    // is replaced by the summary.
+  }
+  if (insertAt < 0) return false
+  keep.splice(insertAt, 0, makeSummaryLine(turn, summary))
+  rebuildChatLines(keep)
+  return true
+}
+
+/**
+ * Keep the newest {@link VISIBLE_HISTORY_TURNS} turns exact; every older turn
+ * is replaced by the `<summary>` the model wrote at the time.
+ */
+function compactVisibleHistory(): void {
+  if (turnSeq <= VISIBLE_HISTORY_TURNS) return
+  const oldest = turnSeq - VISIBLE_HISTORY_TURNS
+  let changed = false
+  for (let turn = 1; turn <= oldest; turn++) {
+    if (collapsedTurns.has(turn)) continue
+    const summary = turnSummaries.get(turn)
+    if (!summary) continue
+    if (collapseTurn(turn, summary)) {
+      collapsedTurns.add(turn)
+      changed = true
+    }
+  }
+  if (changed) {
+    if (chatScroll.follow) rowsFromBottom = 0
+    rebuildWindow()
+    renderComposerStatus()
+  }
+}
+
+/** Called at the end of a turn: remember its summary and roll the window. */
+export function finishTurn(): void {
+  if (currentTurn > 0) {
+    const fallback = currentTurnAnswer.replace(/\s+/g, " ").trim().slice(0, 160)
+    const summary = pendingSummary || fallback
+    if (summary) turnSummaries.set(currentTurn, summary)
+  }
+  compactVisibleHistory()
+  pendingSummary = ""
+  currentTurnAnswer = ""
+}
+
 export function addToolStart(evt: { name?: string; summary?: string }): void {
   if (toolsMode.value === "hidden") return
   // A tool call separates model messages: close the open text/thinking block
@@ -1059,9 +1380,11 @@ export function addToolStart(evt: { name?: string; summary?: string }): void {
   const name = String(evt.name ?? "tool")
   const summary = String(evt.summary ?? "").trim()
   const body = summary ? `${name}: ${summary}` : name
+  ensureBlock()
   const line = appendLine(t``)
   line.tool = { name, body, detail: [], failed: false, done: false }
   line.expanded = false
+  attachToBlock(line)
   refreshToolLine(line)
   if (chatScroll.follow) rowsFromBottom = 0
   else rowsFromBottom += lineRows[line.index].length
@@ -1090,6 +1413,7 @@ export function renderToolFinished(evt: {
   const before = allRows().length
   const target = [...lines].reverse().find((line) => line.tool && line.tool.name === name && !line.tool.done)
   if (!target || !target.tool) {
+    ensureBlock()
     const line = appendLine(t``)
     const bodyLines = preview.split("\n").map((l) => l.replace(/\s+$/, ""))
     line.tool = {
@@ -1102,6 +1426,7 @@ export function renderToolFinished(evt: {
       done: true,
     }
     line.expanded = failed
+    attachToBlock(line)
     refreshToolLine(line)
   } else {
     const tool = target.tool
@@ -1111,11 +1436,35 @@ export function renderToolFinished(evt: {
     tool.body = bodyLines[0] || tool.body
     tool.detail = toolDetailLines(bodyLines, String(evt.detail ?? ""))
     if (failed) target.expanded = true
+    if (failed && target.blockChild) {
+      target.blockChild.failed = true
+      const header = lines.find((line) => line.block === target.blockChild)
+      if (header) refreshBlockLine(header)
+    }
     refreshToolLine(target)
   }
   if (chatScroll.follow) rowsFromBottom = 0
   else rowsFromBottom += Math.max(0, allRows().length - before)
   rebuildWindow()
+}
+
+/** Rows before the first row of this logical line. */
+function rowsAbove(index: number): number {
+  let rows = 0
+  for (let i = 0; i < index && i < lineRows.length; i++) rows += lineRows[i].length
+  return rows
+}
+
+/** Scroll only as much as needed to keep a line's first row on screen. */
+function keepLineVisible(index: number): void {
+  const total = allRows().length
+  const viewport = viewportRows()
+  const top = rowsAbove(index)
+  const start = Math.max(0, total - rowsFromBottom - viewport)
+  if (top < start) {
+    rowsFromBottom = Math.max(0, total - top - viewport)
+    syncScrollState()
+  }
 }
 
 export function toggleToolAtScreenRow(screenY: number): boolean {
@@ -1124,9 +1473,18 @@ export function toggleToolAtScreenRow(screenY: number): boolean {
   const index = Math.floor(screenY - box.y)
   const row = mounted[index]
   const line = row?.line
-  if (!line || !line.tool) return false
+  if (!line) return false
+  if (line.block) {
+    // A leftover selection would be auto-copied on mouse-up.
+    views.renderer?.clearSelection()
+    toggleBlockAt(line)
+    return true
+  }
+  if (!line.tool) return false
+  views.renderer?.clearSelection()
   line.expanded = !line.expanded
   refreshToolLine(line)
+  keepLineVisible(line.index)
   rebuildWindow()
   return true
 }
@@ -1147,6 +1505,24 @@ export function messageActionAt(
     : null
 }
 
+/** Text of the visible chat row under a screen coordinate, for multi-click
+ * word/line copy. Control rows report `selectable: false`. */
+export function textAtScreenRow(
+  screenX: number,
+  screenY: number,
+): { text: string; lineText: string; column: number; selectable: boolean } | null {
+  const box = views.chatBox
+  if (!box) return null
+  const row = mounted[Math.floor(screenY - box.y)]
+  if (!row) return null
+  return {
+    text: row.text,
+    lineText: row.line?.text ?? row.text,
+    column: Math.max(0, Math.floor(screenX - box.x) - CHAT_LEFT_PAD),
+    selectable: row.selectable,
+  }
+}
+
 export function isLatestUserLine(lineIndex: number): boolean {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]
@@ -1163,6 +1539,7 @@ export function removeTurnAndMark(lineIndex: number, prefix: string, removedText
     lineRows.splice(from)
     invalidateRows()
   }
+  openBlock = null
   answerStartIdx = -1
   finalizeDeltas()
   status.busy = false
@@ -1183,8 +1560,14 @@ export function removeTurnAndMark(lineIndex: number, prefix: string, removedText
 }
 
 export function toggleLastTool(): boolean {
-  const line = [...lines].reverse().find((entry) => entry.tool && entry.tool.done)
+  const line = [...lines]
+    .reverse()
+    .find((entry) => entry.block || (entry.tool && entry.tool.done))
   if (!line) return false
+  if (line.block) {
+    toggleBlockAt(line)
+    return true
+  }
   line.expanded = !line.expanded
   refreshToolLine(line)
   rebuildWindow()
@@ -1197,6 +1580,7 @@ export function renderFileDiff(evt: { path: string; added: number; removed: numb
     .split("\n")
     .filter((l) => !l.startsWith("---") && !l.startsWith("+++"))
     .slice(0, 24)
+  ensureBlock()
   const line = appendLine(t``)
   line.tool = {
     name: "edit",
@@ -1206,6 +1590,7 @@ export function renderFileDiff(evt: { path: string; added: number; removed: numb
     done: true,
   }
   line.expanded = false
+  attachToBlock(line)
   refreshToolLine(line)
   if (chatScroll.follow) rowsFromBottom = 0
   else rowsFromBottom += lineRows[line.index].length
@@ -1230,6 +1615,13 @@ export function addUsage(delta: { in: number; cached: number; out: number }): vo
 export function resetChat(): void {
   lines.length = 0
   lineRows.length = 0
+  openBlock = null
+  turnSeq = 0
+  currentTurn = 0
+  pendingSummary = ""
+  currentTurnAnswer = ""
+  turnSummaries.clear()
+  collapsedTurns.clear()
   invalidateRows()
   answerStartIdx = -1
   rowsFromBottom = 0
@@ -1268,26 +1660,73 @@ export function renderWelcome(): void {
 
 export function renderHistory(
   name: string,
-  items: { role?: string; content?: string }[],
+  items: { role?: string; content?: string; summary?: string }[],
 ): void {
   resetChat()
-  const lines: ReturnType<typeof t>[] = []
+  interface Reply {
+    text: string
+    summary: string
+  }
+  interface Turn {
+    user?: string
+    replies: Reply[]
+    errors: string[]
+  }
+  const turns: Turn[] = []
+  let turn: Turn | null = null
   for (const item of items) {
     const role = String(item.role ?? "")
-    const content = String(item.content ?? "")
-    if (!content.trim()) continue
-    for (const raw of content.split("\n")) {
-      const line = raw.replace(/\r$/, "")
-      if (role === "user") {
-        lines.push(t`${fg(C.violet)(bold("› "))}${fg(C.text)(line)}`)
-      } else if (role === "assistant") {
-        lines.push(t`${fg(C.text)(line)}`)
-      } else if (role === "error") {
-        lines.push(t`${fg(C.red)(`[error] ${line}`)}`)
-      }
+    const raw = String(item.content ?? "")
+    if (role === "user") {
+      turn = { user: raw, replies: [], errors: [] }
+      turns.push(turn)
+      continue
+    }
+    if (!turn) {
+      turn = { replies: [], errors: [] }
+      turns.push(turn)
+    }
+    if (role === "assistant") {
+      const summary = String(item.summary ?? "").trim() || extractSummary(raw)
+      turn.replies.push({ text: stripSummaryTags(raw), summary })
+    } else if (role === "error" && raw.trim()) {
+      turn.errors.push(raw)
     }
   }
-  for (const line of lines.slice(-150)) addLine(line)
+
+  const summaryOf = (entry: Turn): string => {
+    const tagged = [...entry.replies].reverse().find((reply) => reply.summary)?.summary
+    if (tagged) return tagged
+    const first = entry.replies.map((reply) => reply.text.trim()).find(Boolean)
+    return first ? first.replace(/\s+/g, " ").slice(0, 160) : ""
+  }
+
+  const keepFrom = Math.max(0, turns.length - VISIBLE_HISTORY_TURNS)
+  turns.forEach((entry, index) => {
+    if (entry.user !== undefined) {
+      turnSeq += 1
+      currentTurn = turnSeq
+      addLine(t`${fg(C.violet)(bold("› "))}${fg(C.text)(entry.user)}`)
+      const promptLine = lines[lines.length - 1]
+      if (promptLine) promptLine.userPrompt = true
+      userMessages.push(entry.user)
+    }
+    const summary = summaryOf(entry)
+    if (index < keepFrom) {
+      // The turn is out of the visible window: its summary stands in place.
+      if (summary) appendSummaryLine(currentTurn, summary)
+      collapsedTurns.add(currentTurn)
+    } else {
+      for (const reply of entry.replies) {
+        for (const raw of reply.text.split("\n")) {
+          addLine(t`${fg(C.text)(raw.replace(/\r$/, ""))}`)
+        }
+      }
+      for (const error of entry.errors) addLine(t`${fg(C.red)(`[error] ${error}`)}`)
+    }
+    if (summary) turnSummaries.set(currentTurn, summary)
+  })
+  currentTurn = turnSeq
   addLine(t`${fg(C.dim)(`· resumed ${name} ·`)}`)
   stickChat()
   updateEmptyState()
@@ -1326,14 +1765,43 @@ function appendMessageActions(prompt: string): void {
 }
 
 export function renderUserMessage(text: string): void {
+  closeBlock()
+  turnSeq += 1
+  currentTurn = turnSeq
+  pendingSummary = ""
+  currentTurnAnswer = ""
   addLine(t`${fg(C.violet)(bold("› "))}${fg(C.text)(text)}`)
+  const promptLine = lines[lines.length - 1]
+  if (promptLine) promptLine.userPrompt = true
+  persistPrompt(text)
   userMessages.push(text)
   appendMessageActions(text)
 }
 
 export function renderQueuedMessage(text: string): void {
   addLine(t`${fg(C.yellow)(bold("queued › "))}${fg(C.text)(text)}`)
+  const line = lines[lines.length - 1]
+  if (line) line.queued = text
   userMessages.push(text)
+}
+
+/** Text of the queued prompt on the row under a screen y, if any. */
+export function queuedTextAtScreenRow(screenY: number): string | null {
+  const box = views.chatBox
+  if (!box) return null
+  const row = mounted[Math.floor(screenY - box.y)]
+  return row?.line?.queued ?? null
+}
+
+/** Drop the visual "queued ›" line once its prompt was removed or started. */
+export function removeQueuedLine(text: string): boolean {
+  for (let index = lines.length - 1; index >= 0; index--) {
+    if (lines[index].queued !== text) continue
+    dropLineAt(index)
+    rebuildWindow()
+    return true
+  }
+  return false
 }
 
 export function renderHint(): void {

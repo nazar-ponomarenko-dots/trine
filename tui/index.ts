@@ -5,6 +5,7 @@ import {
   fg,
   t,
   createCliRenderer,
+  decodePasteBytes,
   type CliRenderer,
   type KeyEvent,
   type MouseEvent as OpentuiMouseEvent,
@@ -22,6 +23,8 @@ import {
   pulseHeader,
   rebuildWindow,
   promptWithTodoCheckpoint,
+  queuedTextAtScreenRow,
+  removeQueuedLine,
   renderComposerStatus,
   renderHint,
   renderInitialLedger,
@@ -36,6 +39,7 @@ import {
   setBusy,
   setInputText,
   stickChat,
+  textAtScreenRow,
   toggleLastTool,
   toggleStats,
   toggleToolAtScreenRow,
@@ -48,6 +52,8 @@ import {
   type MessageAction,
 } from "./state.ts"
 import { normalizeKey } from "./keys.ts"
+import { EMPTY_STREAK, nextClickStreak, wordAt } from "./click.ts"
+import { expandPasteChips, makePasteChip, prunePasteChips } from "./paste.ts"
 import { connect, quitTrine, resetTerminal, send } from "./transport.ts"
 import { mkdirSync, writeFileSync, readFileSync, unlinkSync } from "node:fs"
 import { dirname } from "node:path"
@@ -55,10 +61,13 @@ import { acceptSuggestion, firstSuggestion, renderSuggestionLines, runCommand } 
 import {
   approvalKeyInput,
   approvalOpen,
-  addFormOpen,
-  addFormKeyInput,
+  closeSettings,
+  dismissMenu,
+  menuContains,
   menuKeyInput,
   menuOpen,
+  menuPaste,
+  settingsContains,
   settingsKeyInput,
   settingsOpen,
   messageHistoryActive,
@@ -69,11 +78,19 @@ import {
   openQueueMenu,
   resizeOverlays,
 } from "./menus.ts"
+import { addFormKeyInput, addFormOpen, addFormPaste } from "./provider_form.ts"
+import { promptKeyInput, promptOpen, promptPaste, resizePrompt } from "./text_prompt.ts"
 
 let autoComplete: TextRenderable
 let input: TextareaRenderable
 let suggestionsShown = false
 let lastCtrlC: number | null = null
+// Pasted bodies behind the tokens shown in the composer, keyed by token.
+const pasteChips = new Map<string, string>()
+let pasteChipSeq = 0
+// Esc arms a cancellation first; a second Esc inside the window stops the turn.
+const ESC_CANCEL_WINDOW_MS = 5_000
+let escArmed: { at: number; since: number } | null = null
 
 export function buildUi(renderer: CliRenderer): void {
   renderer.setBackgroundColor(C.bg)
@@ -131,8 +148,21 @@ export function buildUi(renderer: CliRenderer): void {
     overflow: "hidden",
   })
   chatBox.onMouse = (event) => {
-    if (event.type === "scroll" && event.scroll?.direction) {
-      scrollChat(event.scroll.direction === "up" ? -3 : 3)
+    if (overlayOpen()) {
+      // A click outside a menu dismisses it, like clicking a backdrop.
+      if (event.type === "down" && event.button === 0) {
+        if (menuOpen() && !menuContains(event.x, event.y)) {
+          dismissMenu()
+          event.stopPropagation()
+        } else if (settingsOpen() && !settingsContains(event.x, event.y)) {
+          closeSettings()
+          event.stopPropagation()
+        }
+      }
+      return
+    }
+    if (wheelScroll(event)) {
+      event.stopPropagation()
       return
     }
     if (event.type === "up") {
@@ -141,11 +171,41 @@ export function buildUi(renderer: CliRenderer): void {
     if (event.type === "down" && event.button === 0) {
       const hit = messageActionAt(event.x, event.y)
       if (hit) {
+        resetClickStreak()
         runMessageAction(hit.action, hit.prompt, hit.lineIndex)
         return
       }
+      // A queued prompt line is a control: click removes that item, or opens
+      // the queue manager when it is too old to be in the visible snapshot.
+      const queued = queuedTextAtScreenRow(event.y)
+      if (queued) {
+        resetClickStreak()
+        const index = status.queueItems.indexOf(queued)
+        if (index >= 0) {
+          send({ type: "queue_remove", index })
+          removeQueuedLine(queued)
+        } else {
+          openQueueMenu()
+        }
+        return
+      }
+      // Double click copies the word, triple click the whole logical line.
+      const streak = clickStreak(event.x, event.y)
+      if (streak >= 2) {
+        const row = textAtScreenRow(event.x, event.y)
+        if (row?.selectable) {
+          const text = streak >= 3 ? row.lineText : wordAt(row.text, row.column)
+          copyText(text, streak >= 3 ? "line" : "word")
+          return
+        }
+      }
       toggleToolAtScreenRow(event.y)
     }
+  }
+  // The wheel scrolls the chat from anywhere while no overlay is open.
+  renderer.root.onMouseScroll = (event) => {
+    if (overlayOpen()) return
+    wheelScroll(event)
   }
 
   const emptyBox = new BoxRenderable(renderer, {
@@ -351,6 +411,13 @@ export function buildUi(renderer: CliRenderer): void {
   wireCopyOnMouseUp(noticeText)
   wireCopyOnMouseUp(composerStatus)
   wireCopyOnMouseUp(hint)
+  // The scroll-lock hint and notices are controls, not just text.
+  jumpHint.onMouseDown = () => {
+    if (!overlayOpen()) stickChat()
+  }
+  noticeText.onMouseDown = () => {
+    noticeText.content = t``
+  }
   let lastShownSec = -1
   let lastSize = { w: renderer.width, h: renderer.height }
   renderer.onAnimationTick(15, () => {
@@ -391,6 +458,7 @@ export function buildUi(renderer: CliRenderer): void {
     growInput()
     renderHint()
     resizeOverlays()
+    resizePrompt()
   })
 }
 
@@ -412,6 +480,8 @@ function updateAutocomplete(value: string): void {
 
 function wireInput(): void {
   input.onContentChange = () => {
+    // A chip edited away must not expand to its old body later.
+    prunePasteChips(inputText(), pasteChips)
     growInput()
     updateAutocomplete(inputText())
   }
@@ -419,7 +489,7 @@ function wireInput(): void {
 }
 
 function submitInput(): void {
-  const value = inputText()
+  const raw = inputText()
   if (suggestionsShown) {
     const first = firstSuggestion()
     if (first) {
@@ -435,17 +505,44 @@ function submitInput(): void {
       return
     }
   }
-  const text = value.trim()
+  // The composer shows chip tokens; the model gets the full pasted bodies.
+  const commandText = raw.trim()
+  const text = expandPasteChips(raw, pasteChips).trim()
+  pasteChips.clear()
   setInputText("")
   updateAutocomplete("")
-  if (!text) return
-  if (!runCommand(text)) {
-    if (status.busy) renderQueuedMessage(text)
-    else renderUserMessage(text)
+  if (!commandText) return
+  if (!runCommand(commandText)) {
+    // Keep the chat readable: show the token, send the expanded prompt.
+    if (status.busy) renderQueuedMessage(commandText)
+    else renderUserMessage(commandText)
     stickChat()
     setBusy(true)
     send({ type: "prompt", text: promptWithTodoCheckpoint(text) })
   }
+}
+
+// Multi-click tracking mirrors a terminal's word/line selection: the count
+// only advances when the next press lands on (almost) the same cell quickly.
+let lastClick = EMPTY_STREAK
+
+function clickStreak(x: number, y: number): number {
+  lastClick = nextClickStreak(lastClick, x, y, Date.now())
+  return lastClick.count
+}
+
+function resetClickStreak(): void {
+  lastClick = EMPTY_STREAK
+}
+
+function copyText(text: string, what: string): void {
+  if (!text.trim()) {
+    renderNotice("info", `nothing to copy on this ${what}`)
+    return
+  }
+  views.renderer?.clearSelection()
+  if (!views.renderer?.copyToClipboardOSC52(text)) send({ type: "copy_text", text })
+  renderNotice("info", `copied ${what} (${text.length} chars)`)
 }
 
 function copySelection(): void {
@@ -471,6 +568,19 @@ function autoCopySelection(): void {
     return
   }
   send({ type: "copy_text", text })
+}
+
+function overlayOpen(): boolean {
+  return approvalOpen() || promptOpen() || addFormOpen() || settingsOpen() || menuOpen()
+}
+
+/** Wheel up/down scrolls the chat; returns true when the event was consumed. */
+function wheelScroll(event: OpentuiMouseEvent): boolean {
+  if (event.type !== "scroll" || !event.scroll?.direction) return false
+  const direction = event.scroll.direction
+  if (direction !== "up" && direction !== "down") return false
+  scrollChat(direction === "up" ? -3 : 3)
+  return true
 }
 
 // Mouse-up over any surface copies whatever was drag-selected there, so
@@ -550,6 +660,34 @@ function wireKeys(renderer: CliRenderer): void {
       }
     }
   })
+  // Bracketed paste: the provider form takes it, the composer keeps it.
+  renderer.keyInput.on("paste", (event) => {
+    const text = decodePasteBytes(event.bytes)
+    if (promptOpen()) {
+      event.preventDefault()
+      promptPaste(text)
+      return
+    }
+    if (addFormOpen()) {
+      event.preventDefault()
+      addFormPaste(text)
+      return
+    }
+    if (menuOpen()) {
+      event.preventDefault()
+      menuPaste(text)
+      return
+    }
+    if (overlayOpen()) return
+    // A big dump collapses to one token; small pastes stay inline.
+    const chip = makePasteChip(text, ++pasteChipSeq)
+    if (!chip) return
+    event.preventDefault()
+    pasteChips.set(chip.token, chip.body)
+    input.insertText(chip.token)
+    growInput()
+    updateAutocomplete(inputText())
+  })
 }
 
 function handleKey(key: KeyEvent): void {
@@ -581,6 +719,14 @@ function handleKey(key: KeyEvent): void {
 
   if (approvalOpen()) {
     approvalKeyInput(key)
+    return
+  }
+  if (promptOpen()) {
+    if (key.ctrl && key.name === "v") {
+      send({ type: "read_clipboard" })
+      return
+    }
+    promptKeyInput(key)
     return
   }
   if (addFormOpen()) {
@@ -679,8 +825,25 @@ function handleKey(key: KeyEvent): void {
       autoComplete.height = 0
       return
     }
-    setBusy(false)
-    send({ type: "cancel" })
+    if (status.busy) {
+      const now = Date.now()
+      const since = status.busySince
+      if (escArmed && escArmed.since === since && now - escArmed.at < ESC_CANCEL_WINDOW_MS) {
+        escArmed = null
+        setBusy(false)
+        send({ type: "cancel" })
+        renderNotice("info", "turn cancelled")
+      } else {
+        escArmed = { at: now, since }
+        renderNotice("info", "esc again within 5s to stop the turn")
+      }
+      return
+    }
+    escArmed = null
+    if (inputText()) {
+      setInputText("")
+      updateAutocomplete("")
+    }
   } else if (key.name === "tab") {
     const accepted = suggestionsShown ? acceptSuggestion(inputText()) : null
     if (accepted !== null) {
@@ -745,7 +908,8 @@ async function main(): Promise<void> {
     process.on(signal, quitTrine)
   }
 
-  const renderer = await createCliRenderer({ exitOnCtrlC: false })
+  // Movement events drive hover highlighting in menus and dialogs.
+  const renderer = await createCliRenderer({ exitOnCtrlC: false, enableMouseMovement: true })
   buildUi(renderer)
   wireInput()
   wireKeys(renderer)

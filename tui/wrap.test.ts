@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chunksText, displayWidth, wrapChunks, type WrapChunk } from "./wrap.ts"
+import { chunksText, displayWidth, sanitizeControl, wrapChunks, type WrapChunk } from "./wrap.ts"
 
 const rowsText = (chunks: readonly WrapChunk[], width: number): string[] =>
   wrapChunks(chunks, width).map(chunksText)
@@ -75,5 +75,30 @@ describe("wrapChunks: перенос по словам", () => {
   test("ширина < 1 трактуется как 1", () => {
     const rows = rowsText(plain("ab"), 0)
     expect(rows).toEqual(["a", "b"])
+  })
+})
+
+describe("sanitizeControl: терминальные управляющие символы", () => {
+  test("CRLF остаётся переводом строки, одиночный CR рисуется как �", () => {
+    expect(sanitizeControl("a\r\nb")).toBe("a\nb")
+    expect(sanitizeControl("progress 10%\rprogress 20%")).toBe("progress 10%�progress 20%")
+  })
+
+  test("ESC и прочие C0/C1 не доходят до терминала", () => {
+    expect(sanitizeControl("x\u001b[31mred")).toBe("x�[31mred")
+    expect(sanitizeControl("bell\u0007")).toBe("bell�")
+    expect(sanitizeControl("c1\u009b")).toBe("c1�")
+  })
+
+  test("табуляция и перевод строки сохраняются", () => {
+    expect(sanitizeControl("a\tb\nc")).toBe("a\tb\nc")
+  })
+
+  test("обычный текст и юникод не меняются", () => {
+    expect(sanitizeControl("Привет 🚀 日本語")).toBe("Привет 🚀 日本語")
+  })
+
+  test("строки чата очищаются при переносе", () => {
+    expect(rowsText(plain("bad\rline"), 40)).toEqual(["bad�line"])
   })
 })
