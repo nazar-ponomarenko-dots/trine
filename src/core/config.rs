@@ -545,7 +545,7 @@ pub(crate) fn test_env_lock() -> &'static tokio::sync::Mutex<()> {
     &LOCK
 }
 
-fn home_config_path() -> PathBuf {
+pub(crate) fn home_config_path() -> PathBuf {
     std::env::var("HOME")
         .map(|h| {
             let mut p = PathBuf::from(h);

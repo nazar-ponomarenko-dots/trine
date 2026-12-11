@@ -1967,6 +1967,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

@@ -15,6 +15,29 @@ use crate::providers::{
 
 const MAX_RATE_LIMIT_WAITS: usize = 3;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(25);
+/// Ceiling for an exponential provider cooldown, jitter included.
+const MAX_PROVIDER_BACKOFF: Duration = Duration::from_secs(120);
+/// Cooldown jitter is ±this many percent.
+const BACKOFF_JITTER_PERCENT: u64 = 15;
+
+/// Exponential backoff for a provider that keeps failing: `base` doubles per
+/// consecutive failure (capped) and is spread by ±15% jitter so several
+/// clients do not retry in lockstep. Jitter is clock-seeded to avoid an RNG
+/// dependency; the exact value never matters, only the spread.
+fn backoff_delay(base: Duration, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(3);
+    let exponential = base.saturating_mul(1 << shift).min(MAX_PROVIDER_BACKOFF);
+    let spread = BACKOFF_JITTER_PERCENT * 2 + 1;
+    let percent = 100 - BACKOFF_JITTER_PERCENT + (jitter_seed() % spread);
+    exponential.mul_f64(percent as f64 / 100.0)
+}
+
+fn jitter_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::from(elapsed.subsec_nanos()))
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderState {
@@ -26,6 +49,9 @@ pub enum ProviderState {
 struct Entry {
     provider: Arc<dyn LlmProvider>,
     state: ProviderState,
+    /// Consecutive failures, driving the exponential cooldown. Reset by a
+    /// successful stream so a recovered provider starts from the base delay.
+    failures: u32,
 }
 
 struct PoolInner {
@@ -62,6 +88,7 @@ impl FallbackPool {
             .map(|provider| Entry {
                 provider,
                 state: ProviderState::Healthy,
+                failures: 0,
             })
             .collect();
         Self {
@@ -123,25 +150,40 @@ impl PoolInner {
     }
 
     fn mark_failed(&self, index: usize, error: &ProviderError) {
-        let cooldown = match error.kind {
+        let base = match error.kind {
             ProviderErrorKind::QuotaExhausted | ProviderErrorKind::AuthFailed => {
-                ProviderState::Exhausted
+                let mut entries = self.entries.lock().expect("pool entries poisoned");
+                entries[index].state = ProviderState::Exhausted;
+                return;
             }
-            ProviderErrorKind::RateLimited => ProviderState::CooldownUntil(
-                Instant::now() + error.retry_after.unwrap_or(Duration::from_secs(30)),
-            ),
-            ProviderErrorKind::Overloaded => ProviderState::CooldownUntil(
-                Instant::now() + error.retry_after.unwrap_or(Duration::from_secs(5)),
-            ),
-            ProviderErrorKind::TransportBroken => {
-                ProviderState::CooldownUntil(Instant::now() + Duration::from_secs(2))
-            }
+            ProviderErrorKind::RateLimited => Duration::from_secs(30),
+            ProviderErrorKind::Overloaded => Duration::from_secs(5),
+            ProviderErrorKind::TransportBroken => Duration::from_secs(2),
             // Overflow is the caller's job: the mode loop rebuilds a smaller
             // packet instead of failing over with the same oversized one.
             ProviderErrorKind::InvalidRequest | ProviderErrorKind::ContextOverflow => return,
         };
         let mut entries = self.entries.lock().expect("pool entries poisoned");
-        entries[index].state = cooldown;
+        let entry = &mut entries[index];
+        entry.failures = entry.failures.saturating_add(1);
+        let mut delay = backoff_delay(base, entry.failures);
+        // A server-provided Retry-After is authoritative: it knows when the
+        // quota window reopens, so it replaces the guessed backoff.
+        if let Some(retry_after) = error.retry_after {
+            delay = retry_after.min(MAX_PROVIDER_BACKOFF);
+        }
+        entry.state = ProviderState::CooldownUntil(Instant::now() + delay);
+    }
+
+    /// A stream started successfully: forget the failure streak so the next
+    /// failure backs off from the base delay again.
+    fn note_success(&self, index: usize) {
+        let mut entries = self.entries.lock().expect("pool entries poisoned");
+        let entry = &mut entries[index];
+        entry.failures = 0;
+        if matches!(entry.state, ProviderState::CooldownUntil(_)) {
+            entry.state = ProviderState::Healthy;
+        }
     }
 
     fn cooldown_remaining(&self, index: usize) -> Duration {
@@ -387,6 +429,7 @@ impl LlmProvider for FallbackPool {
                                 .unwrap_or("unavailable");
                             self.inner.emit_switch(&from_id, provider.id(), reason);
                         }
+                        self.inner.note_success(index);
                         return Ok(self.wrap(stream, index, req, count.saturating_sub(1)));
                     }
                     Err(error) => {
@@ -705,6 +748,39 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(pool.active_id(), "backup");
+    }
+
+    #[test]
+    fn backoff_grows_per_failure_and_respects_the_cap() {
+        let base = Duration::from_secs(2);
+        let first = backoff_delay(base, 1);
+        let second = backoff_delay(base, 2);
+        let third = backoff_delay(base, 3);
+        assert!(
+            first >= Duration::from_millis(1700) && first <= Duration::from_millis(2300),
+            "first cooldown should be ~2s with jitter, got {first:?}"
+        );
+        assert!(second > first, "second {second:?} should exceed first {first:?}");
+        assert!(third > second, "third {third:?} should exceed second {second:?}");
+        assert!(
+            backoff_delay(base, u32::MAX) <= MAX_PROVIDER_BACKOFF.mul_f64(1.15),
+            "the cap must hold even after many failures"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_stream_resets_the_failure_streak() {
+        let mut error = ProviderError::new(ProviderErrorKind::TransportBroken, "reset");
+        error.retry_after = Some(Duration::from_millis(1));
+        let flaky = Arc::new(FakeProvider::new(
+            "flaky",
+            vec![error, ProviderError::new(ProviderErrorKind::TransportBroken, "again")],
+        ));
+        let backup = Arc::new(FakeProvider::healthy("backup"));
+        let pool = FallbackPool::new(vec![flaky, backup]);
+        let _ = pool.stream(request()).await.expect("backup answers");
+        let failures = pool.inner.entries.lock().unwrap()[1].failures;
+        assert_eq!(failures, 0, "the healthy provider keeps a clean streak");
     }
 
     #[tokio::test]

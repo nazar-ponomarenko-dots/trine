@@ -330,7 +330,14 @@ pub fn resolve_model_profile(
         None => builtin_profile(model, is_local)
             .unwrap_or_else(|| generic_profile(provider_window, is_local)),
     };
-    if let Some(window) = provider_window {
+    // A provider window is a hard fact for local runtimes (it is the num_ctx
+    // we actually send) and the only signal when no class was chosen. For a
+    // remote model with an explicit class it is just a provider-kind guess
+    // (128k for openai-compat), so it must not silently shrink a frontier
+    // preset to a fifth of its window.
+    if let Some(window) = provider_window
+        && (class.is_none() || is_local)
+    {
         profile.context_window = profile.context_window.min(window);
     }
     let mut keys: Vec<&String> = overrides.keys().collect();
@@ -397,6 +404,47 @@ mod tests {
     fn provider_window_caps_remote_profiles() {
         let profile = resolve_model_profile("gpt-4o", Some(32_768), false, &HashMap::new(), None);
         assert_eq!(profile.context_window, 32_768);
+    }
+
+    #[test]
+    fn explicit_class_wins_over_a_provider_kind_default() {
+        // Remote: the 128k openai-compat default must not shrink frontier.
+        let frontier = resolve_model_profile(
+            "mystery",
+            Some(128_000),
+            false,
+            &HashMap::new(),
+            Some(ModelClass::Frontier),
+        );
+        assert_eq!(frontier.context_window, 1_000_000);
+
+        // Local: the runtime window stays a hard cap (it is sent as num_ctx).
+        let local = resolve_model_profile(
+            "mystery",
+            Some(8_192),
+            true,
+            &HashMap::new(),
+            Some(ModelClass::Frontier),
+        );
+        assert_eq!(local.context_window, 8_192);
+
+        // An explicit profile override still wins over the class.
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "mystery".to_string(),
+            ModelProfileOverride {
+                context_window: Some(64_000),
+                ..Default::default()
+            },
+        );
+        let capped = resolve_model_profile(
+            "mystery",
+            Some(128_000),
+            false,
+            &overrides,
+            Some(ModelClass::Frontier),
+        );
+        assert_eq!(capped.context_window, 64_000);
     }
 
     #[test]

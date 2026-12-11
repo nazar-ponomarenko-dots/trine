@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::core::context::{
     BUDGET_DEGRADE_PERCENT, BudgetProfile, ContextAssembler, ContextLimits, ContextSlice,
-    degrade_budget, packet_budget_from_window,
+    MIN_PACKET_TOKENS, degrade_budget, packet_budget_from_window,
 };
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
@@ -42,6 +42,7 @@ struct StepBudget {
     profile: ModelProfile,
     window_tokens: usize,
     peak_budget: usize,
+    reserve_output_tokens: usize,
     schemaless: bool,
     header: String,
 }
@@ -77,9 +78,14 @@ impl StepBudget {
             .num_ctx
             .map(|tokens| tokens as usize)
             .unwrap_or(profile.context_window);
+        // Reserve room for the reply, but never more than a quarter of the
+        // window: a 64k max-output on an 8k runtime would otherwise reserve
+        // the whole window and collapse the packet to the 512-token floor.
+        let reserve_cap = (window_tokens / 4).max(MIN_PACKET_TOKENS);
         let reserve_output_tokens = config
             .reserve_output_tokens
-            .max(profile.max_output_tokens.min(window_tokens));
+            .max(profile.max_output_tokens)
+            .min(reserve_cap);
         let peak_budget = packet_budget_from_window(
             window_tokens,
             tools_tokens,
@@ -91,6 +97,7 @@ impl StepBudget {
             profile,
             window_tokens,
             peak_budget,
+            reserve_output_tokens,
             schemaless,
             header,
         }
@@ -315,9 +322,7 @@ pub fn stateless_header_from_with(
              action alone: an action in the same reply as <trine_done> wins and the done block is ignored.";
         base.push_str(&block.replace("__ANCHOR__", anchor));
     }
-    base.push_str(
-        "\n\nEnd every reply with <summary>one short sentence about what you did</summary>.",
-    );
+    base.push_str(crate::modes::instructions::SUMMARY_RULE);
     base
 }
 
@@ -498,8 +503,17 @@ pub async fn run_stateless_loop_with_memory(
                             .min(u32::MAX as usize) as u32
                     })
                 });
-                request.max_tokens =
-                    Some(budget.profile.max_output_tokens.min(u32::MAX as usize) as u32);
+                // The reply cap must fit inside the reserve that
+                // `peak_budget` already subtracted from the window;
+                // otherwise packet + max_tokens can exceed the window and
+                // every step overflows.
+                request.max_tokens = Some(
+                    budget
+                        .profile
+                        .max_output_tokens
+                        .min(budget.reserve_output_tokens)
+                        .min(u32::MAX as usize) as u32,
+                );
 
                 match stream_step(provider, sink, request).await {
                     Ok(reply) => {
@@ -2389,6 +2403,22 @@ mod tests {
     }
 
     #[test]
+    fn step_budget_reserves_at_most_a_quarter_of_the_window() {
+        let mut config = StatelessConfig::new("gpt-4o", "/tmp");
+        // A frontier class on an 8k runtime used to reserve the whole window
+        // (64k max output) and collapse the packet to the 512-token floor.
+        config.model_class = Some(crate::core::model_profiles::ModelClass::Frontier);
+        config.num_ctx = Some(8_192);
+        let provider = ScriptedProvider::new(vec![]);
+        let budget = StepBudget::resolve(&config, &provider, "gpt-4o", &[]);
+        assert_eq!(budget.window_tokens, 8_192);
+        assert_eq!(budget.reserve_output_tokens, 2_048);
+        assert!(
+            budget.peak_budget > 4_000,
+            "packet collapsed to {} tokens",
+            budget.peak_budget
+        );
+    }    #[test]
     fn step_budget_resolves_per_model_with_overrides() {
         let mut config = StatelessConfig::new("gpt-4o", "/tmp");
         config.model_profiles.insert(

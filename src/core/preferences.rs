@@ -193,6 +193,8 @@ fn write_atomic(path: &Path, prefs: &Preferences) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot save preferences: {error}")
     })?;
+    // Preferences can carry provider details; keep the file owner-only.
+    let _ = crate::core::secrets::restrict_file(path);
     Ok(path.to_path_buf())
 }
 

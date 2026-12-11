@@ -158,6 +158,7 @@ impl ContextSlice {
                 *hashlined_body = truncate_with_marker(hashlined_body, max_chars);
             }
             ContextSlice::AstOutline { signatures, .. } => {
+                let total = signatures.len();
                 let mut kept = Vec::new();
                 let mut used = 0usize;
                 for signature in signatures.iter() {
@@ -168,7 +169,10 @@ impl ContextSlice {
                     used += cost;
                     kept.push(signature.clone());
                 }
-                kept.push(format!("… {TRUNCATION_MARKER}"));
+                // Only mark a truncation when something was actually dropped.
+                if kept.len() < total {
+                    kept.push(format!("… {TRUNCATION_MARKER}"));
+                }
                 *signatures = kept;
             }
             ContextSlice::GitDiff { patch, .. } => {
@@ -943,6 +947,23 @@ mod tests {
             "notes must be ordered by relevance: {kept:?}"
         );
         assert!(estimate_tokens(&kept[0].render()) <= assembler.prefetch_share());
+    }
+
+    #[test]
+    fn outline_marker_only_appears_when_signatures_are_dropped() {
+        let slice = ContextSlice::AstOutline {
+            path: "a.rs".to_string(),
+            signatures: vec!["fn a()".to_string(), "fn b()".to_string()],
+        };
+        let ContextSlice::AstOutline { signatures, .. } = slice.with_body_truncated(10_000) else {
+            panic!("expected an outline");
+        };
+        assert_eq!(signatures, vec!["fn a()", "fn b()"]);
+
+        let ContextSlice::AstOutline { signatures, .. } = slice.with_body_truncated(8) else {
+            panic!("expected an outline");
+        };
+        assert!(signatures.last().unwrap().contains(TRUNCATION_MARKER));
     }
 
     #[test]

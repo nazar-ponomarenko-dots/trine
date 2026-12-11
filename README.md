@@ -22,7 +22,7 @@ All modes share the same core, tools, and provider pool:
   - **ContextStats** — each step emits a token breakdown by tier; `/context` shows the resolved model profile, last-packet budget/usage, and cost; the bench runner records ctx avg/peak and degraded steps.
   - `--structured` — adds a deterministic `Prefetch → Plan → Guided steps → VerifyGate` pipeline. Rust runs `--verify-cmd` itself and drives a bounded repair loop.
   - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models (also engaged automatically for models without tool support).
-- **`auto`** — self-summarizing hybrid: same epoch machinery, but every step is compressed immediately (old assistant text becomes its `<summary>`, tool results are trimmed at once), a checkpoint compacts the epoch every few steps, the epoch threshold defaults to 50%, and the prompt pushes the model to delegate bulky work to `subagent`. The result is a small, provider-agnostic context that survives model switches.
+- **`auto`** — self-summarizing hybrid: same epoch machinery, but every reply must end with a `<summary>` block (what was done, what worked or failed, what is next), a checkpoint compacts the epoch every few steps, the epoch threshold defaults to 50%, and the prompt pushes the model to delegate bulky work to `subagent`. The newest ten user turns stay exact; older turns are replaced by the summary they already wrote, both in the model context and in the visible chat. The result is a small, provider-agnostic context that survives model switches.
 - **`hybrid`** — 3-layer warm-epoch mode: an immutable cached prefix, an append-only epoch tape, and batch `Epoch Compaction` at `--epoch-percent` (or on provider failover). Old `thinking`/signature blocks and heavy tool output are dropped; a summary is persisted to memory.
   - **Profile-aware epochs** — the epoch threshold, `max_tokens`, and `num_ctx` follow the resolved model profile; a context overflow compacts immediately and steps the epoch threshold down a ladder (100 → 75 → 50 → …), recovering after a few successful steps.
   - **Tape trimming** — stale tool results on the epoch tape are line-trimmed (head/tail kept, middle dropped) once the tape crosses ~70% of the epoch budget; recent results and error outputs always survive.
@@ -50,7 +50,7 @@ Minimal, strict, and universal:
 | `ask_oracle` | Optional escalation to an external bridge/relay. |
 | `subagent` | Nested agent loop with its own context, mode (`basic`/`stateless`/`hybrid@x%`) and model (main model, oracle, or a model id); returns only its final report. |
 
-Plus per-step snapshots for atomic rollback (`/undo`).
+Plus per-step snapshots for atomic rollback (`/undo`, and `/redo` to re-apply a rolled-back turn).
 
 ### Hybrid memory (`src/memory/`, `default = ["memory"]`)
 
@@ -78,7 +78,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 ### UI (`tui/`, `src/drive.rs`)
 
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text and thinking, live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text, thinking and tool activity folded into collapsible process blocks (the block title is the model's `<summary>`, or `working…`; click or press enter to expand), live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/providers`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/redo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). `/providers` (and picking a provider in `/models`) opens a provider menu: switch, edit base url / key / default model / model list. The add-provider form offers templates for the common providers and accepts pasted keys and urls (`ctrl+shift+v`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
 - **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
 
 ---

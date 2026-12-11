@@ -142,6 +142,65 @@ pub fn build_turn_prompt_with(
     prompt
 }
 
+/// The single summary contract shared by every mode: the model always wraps
+/// its per-reply summary in `<summary>…</summary>`, so the harness (ledger,
+/// AUTO compression) and the TUI can extract it reliably.
+///
+/// The summary is not decoration: the TUI uses it as the process-block title
+/// and, once a chat is longer than ten user turns, it replaces the old message
+/// in both the visible log and the model context. It therefore has to stand
+/// alone and mention what was done, what worked or failed, and what comes next.
+pub const SUMMARY_RULE: &str = "\n\nEnd EVERY reply with exactly one \
+     <summary>…</summary> block (one line). Inside it say what you did (a, b, c), what you \
+     tried and whether it worked or failed, and what you want to do next. This summary is shown \
+     to the user as the step title and replaces this message in older history, so it must be \
+     self-contained.";
+
+/// Remove every `<summary>…</summary>` / `<trine_summary>…</trine_summary>`
+/// block (and any stray half-tags) from text that goes back to the user. The
+/// transcript keeps the tags for the model, but the visible chat must never
+/// show them.
+pub fn strip_summary_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        // Find the nearest opening tag, ignoring unrelated markup.
+        let lower = &rest[start..];
+        let open = ["<summary>", "<trine_summary>"]
+            .iter()
+            .find(|tag| lower.starts_with(**tag))
+            .copied();
+        match open {
+            None => {
+                out.push_str(&rest[..start + 1]);
+                rest = &rest[start + 1..];
+            }
+            Some(tag) => {
+                out.push_str(&rest[..start]);
+                let body = &rest[start + tag.len()..];
+                let close = if tag == "<summary>" { "</summary>" } else { "</trine_summary>" };
+                match body.find(close) {
+                    Some(end) => rest = &body[end + close.len()..],
+                    None => {
+                        // An unclosed tag means "the rest is summary".
+                        rest = "";
+                    }
+                }
+            }
+        }
+    }
+    out.push_str(rest);
+    // Drop any leftover closing tags (a summary split across messages).
+    for close in ["</summary>", "</trine_summary>"] {
+        while let Some(index) = out.find(close) {
+            out.replace_range(index..index + close.len(), "");
+        }
+    }
+    out
+}
+
+/// Extract the last tagged summary from a reply. Only `<summary>` and
+/// `<trine_summary>` count: a bare `SUMMARY:` line is chat text, not a summary.
 pub fn extract_summary(text: &str) -> Option<String> {
     for tag in ["summary", "trine_summary"] {
         let open = format!("<{tag}>");
@@ -162,6 +221,48 @@ pub fn extract_summary(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_summary_requires_a_tag() {
+        assert_eq!(extract_summary("done <summary>fixed it</summary>"), Some("fixed it".to_string()));
+        assert_eq!(
+            extract_summary("<trine_summary>ran tests</trine_summary>"),
+            Some("ran tests".to_string())
+        );
+        assert_eq!(extract_summary("SUMMARY: bare line"), None);
+        assert_eq!(extract_summary("<summary>unclosed"), None);
+        assert_eq!(extract_summary("<summary>  </summary>"), None);
+        // The last tagged summary wins over an earlier one.
+        assert_eq!(
+            extract_summary("<summary>old</summary> <summary>new</summary>"),
+            Some("new".to_string())
+        );
+    }
+
+    #[test]
+    fn summary_rule_demands_the_tag() {
+        assert!(SUMMARY_RULE.contains("<summary>"));
+        assert!(SUMMARY_RULE.contains("</summary>"));
+    }
+
+    #[test]
+    fn strip_summary_tags_removes_blocks_and_stray_tags() {
+        assert_eq!(
+            strip_summary_tags("before <summary>did it</summary> after"),
+            "before  after"
+        );
+        assert_eq!(
+            strip_summary_tags("<trine_summary>ran tests</trine_summary>ok"),
+            "ok"
+        );
+        assert_eq!(strip_summary_tags("plain text"), "plain text");
+        assert_eq!(strip_summary_tags("before <summary>unclosed"), "before ");
+        assert_eq!(
+            strip_summary_tags("<summary>a</summary><summary>b</summary>done"),
+            "done"
+        );
+        assert_eq!(strip_summary_tags("left </summary> right"), "left  right");
+    }
 
     #[test]
     fn agents_md_wins_over_claude_md() {

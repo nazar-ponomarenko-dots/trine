@@ -750,6 +750,13 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                 }
                 None => sink.notice("info", "queue is empty"),
             },
+            "read_clipboard" => {
+                let clipboard_sink = sink.clone();
+                tokio::task::spawn_blocking(move || {
+                    let text = crate::oracle::read_clipboard().unwrap_or_default();
+                    clipboard_sink.send(json!({"type": "clipboard", "text": text}));
+                });
+            }
             "copy_text" => {
                 let text = command.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 if text.is_empty() {
@@ -902,12 +909,25 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let content = value.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                        if content.trim().is_empty() {
+                        let summary = if role == "assistant" {
+                            crate::modes::instructions::extract_summary(content)
+                        } else {
+                            None
+                        };
+                        // The transcript keeps the `<summary>` tags for the
+                        // model, but the visible chat must not show them.
+                        let visible = if role == "assistant" {
+                            crate::modes::instructions::strip_summary_tags(content)
+                        } else {
+                            content.to_string()
+                        };
+                        if visible.trim().is_empty() && summary.is_none() {
                             continue;
                         }
                         items.push(json!({
                             "role": role,
-                            "content": content,
+                            "content": visible,
+                            "summary": summary,
                             "ts": value.get("ts").and_then(|t| t.as_i64()).unwrap_or(0),
                         }));
                     }
@@ -1179,9 +1199,26 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                // A literal key wins; otherwise resolve the env var name so
+                // /models discovery works for providers that require auth.
+                let key = command
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        command
+                            .get("api_key_env")
+                            .and_then(|v| v.as_str())
+                            .filter(|name| !name.trim().is_empty())
+                            .and_then(|name| std::env::var(name).ok())
+                            .filter(|value| !value.trim().is_empty())
+                    });
                 let test_sink = sink.clone();
                 tokio::spawn(async move {
-                    let (ok, detail, models) = test_provider_url(&kind, &base).await;
+                    let (ok, detail, models) =
+                        test_provider_url(&kind, &base, key.as_deref()).await;
                     test_sink.send(
                         json!({"type": "url_test", "ok": ok, "detail": detail, "models": models}),
                     );
@@ -1282,6 +1319,82 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                     }
                     Err(error) => sink.notice("error", &format!("custom provider: {error}")),
                 }
+            }
+            "update_provider" => {
+                let name = command
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let Some(mut cfg) = book.get(&name).cloned() else {
+                    sink.notice("error", &format!("unknown provider: {name}"));
+                    continue;
+                };
+                let mut touched = false;
+                if let Some(value) = command.get("base_url").and_then(|v| v.as_str()) {
+                    cfg.base_url = Some(value.trim().to_string());
+                    touched = true;
+                }
+                if let Some(value) = command.get("model").and_then(|v| v.as_str())
+                    && !value.trim().is_empty()
+                {
+                    cfg.default_model = value.trim().to_string();
+                    cfg.model = Some(value.trim().to_string());
+                    touched = true;
+                }
+                if let Some(values) = command.get("models").and_then(|v| v.as_array()) {
+                    let models: Vec<String> = values
+                        .iter()
+                        .filter_map(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !models.is_empty() {
+                        cfg.models = models;
+                        touched = true;
+                    }
+                }
+                if let Some(value) = command.get("api_key_env").and_then(|v| v.as_str()) {
+                    cfg.api_key_env = value.trim().to_string();
+                    cfg.api_key = None;
+                    touched = true;
+                } else if let Some(value) = command.get("api_key").and_then(|v| v.as_str()) {
+                    cfg.api_key = Some(value.trim().to_string());
+                    touched = true;
+                }
+                if !touched {
+                    sink.notice("error", "update_provider: nothing to update");
+                    continue;
+                }
+                book.insert(name.clone(), cfg.clone());
+                if name == provider_name {
+                    match build_provider_with_key(&name, &cfg, None) {
+                        Ok(next) => provider = next,
+                        Err(error) => sink.notice("error", &format!("provider {name}: {error}")),
+                    }
+                    let next_model = cfg
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| cfg.default_model.clone());
+                    model = next_model;
+                    save_last_choice(&options.workspace, &provider_name, &model);
+                    preferences.set_model(Some(&provider_name), &model);
+                    if let Err(error) = preferences.save_workspace(&options.workspace) {
+                        sink.notice("error", &error);
+                    }
+                }
+                match persist_provider_update(&options.workspace, &name, &cfg) {
+                    Ok(path) => sink.notice(
+                        "info",
+                        &format!("provider {name} updated (saved to {})", path.display()),
+                    ),
+                    Err(error) => sink.notice(
+                        "error",
+                        &format!("provider {name} updated in session only: {error}"),
+                    ),
+                }
+                send_providers(&sink, &provider_name, &model, &book);
             }
             "prompt" => {
                 let Some(text) = command.get("text").and_then(|v| v.as_str()) else {
@@ -1597,6 +1710,21 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                                 }
                             } else {
                                 sink.notice("error", "git unavailable — /undo disabled");
+                            }
+                        }
+                        ("redo", _) => {
+                            if turn.is_some() {
+                                sink.notice("error", "a turn is running — esc to cancel it first");
+                            } else if git_ready {
+                                match checkpoints.redo_last(&options.workspace) {
+                                    Some(hash) => {
+                                        sink.send(json!({"type": "rolled_back", "hash": hash}));
+                                        sink.notice("info", &format!("redone to {hash}"));
+                                    }
+                                    None => sink.notice("error", "nothing to redo"),
+                                }
+                            } else {
+                                sink.notice("error", "git unavailable — /redo disabled");
                             }
                         }
                         ("checkpoints", _) => {
@@ -2259,24 +2387,29 @@ fn parse_model_ids(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn test_provider_url(kind_str: &str, base_url: &str) -> (bool, String, Vec<String>) {
+async fn test_provider_url(
+    kind_str: &str,
+    base_url: &str,
+    key: Option<&str>,
+) -> (bool, String, Vec<String>) {
     let base = base_url.trim_end_matches('/').to_string();
     if base.is_empty() {
         return (false, "empty base url".to_string(), Vec::new());
     }
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(6))
         .build()
     {
         Ok(client) => client,
         Err(error) => return (false, format!("http client: {error}"), Vec::new()),
     };
-    if kind_from_str(kind_str) == Some(ProviderKind::Anthropic) {
+    let kind = kind_from_str(kind_str);
+    if kind == Some(ProviderKind::Anthropic) {
         let url = format!("{base}/v1/models");
         match client
             .get(&url)
             .header("anthropic-version", "2023-06-01")
-            .header("x-api-key", "probe")
+            .header("x-api-key", key.unwrap_or("probe"))
             .send()
             .await
         {
@@ -2286,14 +2419,33 @@ async fn test_provider_url(kind_str: &str, base_url: &str) -> (bool, String, Vec
                 if let Ok(value) = response.json::<serde_json::Value>().await {
                     models = parse_model_ids(&value);
                 }
-                (true, format!("reachable ({status})"), models)
+                if status.is_success() || key.is_none() {
+                    (true, format!("reachable ({status})"), models)
+                } else {
+                    (false, format!("{status}: check the api key"), models)
+                }
             }
             Err(error) => (false, format!("{url}: {error}"), Vec::new()),
         }
     } else {
+        let mut last: Option<(reqwest::StatusCode, &str)> = None;
         for path in ["/models", "/api/tags"] {
-            let url = format!("{base}{path}");
-            let Ok(response) = client.get(&url).send().await else {
+            let mut url = format!("{base}{path}");
+            let mut request = client.get(&url);
+            match kind {
+                Some(ProviderKind::Gemini) => {
+                    if let Some(key) = key {
+                        url = format!("{url}?key={key}");
+                    }
+                    request = client.get(&url);
+                }
+                _ => {
+                    if let Some(key) = key {
+                        request = request.bearer_auth(key);
+                    }
+                }
+            }
+            let Ok(response) = request.send().await else {
                 continue;
             };
             let status = response.status();
@@ -2301,13 +2453,33 @@ async fn test_provider_url(kind_str: &str, base_url: &str) -> (bool, String, Vec
             if let Ok(value) = response.json::<serde_json::Value>().await {
                 models = parse_model_ids(&value);
             }
-            return (true, format!("reachable ({status}) via {path}"), models);
+            if status.is_success() {
+                return (true, format!("reachable ({status}) via {path}"), models);
+            }
+            if key.is_some()
+                && (status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN)
+            {
+                return (false, format!("{status}: check the api key"), models);
+            }
+            last = Some((status, path));
         }
-        (
-            false,
-            format!("{base}: unreachable (timeout/refused)"),
-            Vec::new(),
-        )
+        match last {
+            Some((status, path)) => (
+                true,
+                if key.is_none() {
+                    format!("reachable ({status}) via {path} · paste the key to list models")
+                } else {
+                    format!("reachable ({status}) via {path}")
+                },
+                Vec::new(),
+            ),
+            None => (
+                false,
+                format!("{base}: unreachable (timeout/refused)"),
+                Vec::new(),
+            ),
+        }
     }
 }
 
@@ -2322,19 +2494,7 @@ fn persist_provider(
     if existing.contains(&format!("[providers.{name}]")) {
         return Err("section already exists".to_string());
     }
-    let mut section = format!(
-        "\n[providers.{name}]\nkind = \"{}\"\nbase_url = \"{}\"\napi_key_env = \"{}\"\nmodel = \"{}\"\n",
-        kind_str(cfg.kind),
-        cfg.base_url.clone().unwrap_or_default(),
-        cfg.api_key_env,
-        cfg.model
-            .clone()
-            .unwrap_or_else(|| cfg.default_model.clone()),
-    );
-    if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
-        section.push_str(&format!("api_key = \"{escaped}\"\n"));
-    }
+    let section = format!("\n{}", provider_section(name, cfg));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
@@ -2344,6 +2504,100 @@ fn persist_provider(
         .map_err(|e| e.to_string())?;
     file.write_all(section.as_bytes())
         .map_err(|e| e.to_string())?;
+    // The section can hold a plaintext api_key: owner-only from now on.
+    let _ = crate::core::secrets::restrict_file(&path);
+    Ok(path)
+}
+
+fn toml_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The `[providers.<name>]` section written back to config.toml.
+fn provider_section(name: &str, cfg: &ProviderConfig) -> String {
+    let mut section = format!(
+        "[providers.{name}]\nkind = \"{}\"\nbase_url = \"{}\"\napi_key_env = \"{}\"\nmodel = \"{}\"\n",
+        kind_str(cfg.kind),
+        toml_escape(&cfg.base_url.clone().unwrap_or_default()),
+        toml_escape(&cfg.api_key_env),
+        toml_escape(
+            &cfg.model
+                .clone()
+                .unwrap_or_else(|| cfg.default_model.clone())
+        ),
+    );
+    if let Some(key) = cfg.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        section.push_str(&format!("api_key = \"{}\"\n", toml_escape(key)));
+    }
+    if !cfg.models.is_empty() {
+        let list = cfg
+            .models
+            .iter()
+            .map(|model| format!("\"{}\"", toml_escape(model)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        section.push_str(&format!("models = [{list}]\n"));
+    }
+    section
+}
+
+/// Replace a top-level `[header]` section, keeping every other line intact.
+fn replace_toml_section(document: &str, header: &str, replacement: &str) -> Option<String> {
+    let lines: Vec<&str> = document.lines().collect();
+    let start = lines.iter().position(|line| line.trim() == header)?;
+    let mut end = lines.len();
+    for (index, line) in lines.iter().enumerate().skip(start + 1) {
+        if line.trim_start().starts_with('[') {
+            end = index;
+            break;
+        }
+    }
+    let mut out = String::new();
+    for line in &lines[..start] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(replacement);
+    if !replacement.ends_with('\n') {
+        out.push('\n');
+    }
+    for line in &lines[end..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn persist_provider_update(
+    workspace: &std::path::Path,
+    name: &str,
+    cfg: &ProviderConfig,
+) -> Result<std::path::PathBuf, String> {
+    // Edit the file that already defines this provider (highest priority
+    // first), so the change is not shadowed by a lower-priority copy.
+    let header = format!("[providers.{name}]");
+    let mut path = crate::core::config::data_dir().join("config.toml");
+    for candidate in [
+        crate::core::config::home_config_path(),
+        workspace.join(".trine/config.toml"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(&candidate)
+            && text.contains(&header)
+        {
+            path = candidate;
+            break;
+        }
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let section = provider_section(name, cfg);
+    let document = match replace_toml_section(&existing, &header, &section) {
+        Some(document) => document,
+        None => format!("{}\n{}", existing.trim_end(), section),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, document).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
@@ -2386,6 +2640,50 @@ mod tests {
     use crate::providers::{ProviderCapabilities, ProviderRequest, ProviderStream, StreamEvent};
     use futures_util::stream;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn replace_toml_section_keeps_other_sections() {
+        let document = "[providers.a]\nkind = \"openai-compat\"\n\n[providers.b]\nkind = \"gemini\"\n\n[modes.hybrid]\nepoch_percent = 50\n";
+        let replacement = "[providers.b]\nkind = \"anthropic\"\nmodel = \"claude\"\n";
+        let updated = replace_toml_section(document, "[providers.b]", replacement).expect("found");
+        assert!(updated.contains("[providers.a]"));
+        assert!(updated.contains("[modes.hybrid]"));
+        assert!(updated.contains("kind = \"anthropic\""));
+        assert!(!updated.contains("kind = \"gemini\""));
+        assert_eq!(
+            updated.matches("[providers.b]").count(),
+            1,
+            "section replaced, not duplicated"
+        );
+    }
+
+    #[test]
+    fn replace_toml_section_returns_none_when_missing() {
+        assert!(replace_toml_section("[providers.a]\n", "[providers.z]", "x").is_none());
+    }
+
+    #[test]
+    fn provider_section_writes_models_and_key() {
+        let mut cfg = ProviderConfig::new(
+            ProviderKind::OpenAiCompat,
+            Some("https://api.example.com/v1".to_string()),
+            "EXAMPLE_API_KEY".to_string(),
+            "model-a".to_string(),
+            5,
+        );
+        cfg.model = Some("model-a".to_string());
+        cfg.models = vec!["model-a".to_string(), "model-b".to_string()];
+        cfg.api_key = Some("sk-test".to_string());
+        let section = provider_section("example", &cfg);
+        assert!(section.starts_with("[providers.example]\n"));
+        assert!(section.contains("models = [\"model-a\", \"model-b\"]"));
+        assert!(section.contains("api_key = \"sk-test\""));
+        let parsed: toml::Value = toml::from_str(&section).expect("valid toml");
+        assert_eq!(
+            parsed["providers"]["example"]["base_url"].as_str(),
+            Some("https://api.example.com/v1")
+        );
+    }
 
     #[test]
     fn drive_mode_parses_known_values() {

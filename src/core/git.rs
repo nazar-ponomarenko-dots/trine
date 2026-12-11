@@ -75,6 +75,8 @@ fn workspace_key(workspace: &Path) -> String {
 /// no commits in their history.
 pub struct GitCheckpoints {
     stack: Vec<String>,
+    /// Heads discarded by `/undo`, newest last, so `/redo` can re-apply them.
+    redo: Vec<String>,
     enabled: bool,
     store: Option<PathBuf>,
     #[cfg(test)]
@@ -91,6 +93,7 @@ impl GitCheckpoints {
     pub fn new() -> Self {
         Self {
             stack: Vec::new(),
+            redo: Vec::new(),
             enabled: true,
             store: None,
             #[cfg(test)]
@@ -124,6 +127,7 @@ impl GitCheckpoints {
         }
         self.store = Some(store);
         self.stack.clear();
+        self.redo.clear();
         self.enabled = true;
         let store = self.store.as_deref()?;
         if git(store, workspace, &["rev-parse", "--verify", "HEAD"]).is_none() {
@@ -137,6 +141,8 @@ impl GitCheckpoints {
         if !self.enabled {
             return None;
         }
+        // New work invalidates any forward history, like an editor's redo.
+        self.redo.clear();
         let store = self.store.as_deref()?.to_path_buf();
         git(&store, workspace, &["add", "-A"])?;
         if has_changes(&store, workspace) {
@@ -169,7 +175,37 @@ impl GitCheckpoints {
 
     pub fn rollback_last(&mut self, workspace: &Path) -> Option<String> {
         let hash = self.stack.pop()?;
-        self.rollback_to(workspace, &hash)
+        let current = self.current_head(workspace);
+        let restored = self.rollback_to(workspace, &hash)?;
+        if let Some(current) = current
+            && current != hash
+        {
+            self.redo.push(current);
+        }
+        Some(restored)
+    }
+
+    /// Re-apply the head discarded by the most recent rollback. Undo pushes
+    /// the restored head back onto the stack, so undo/redo alternate cleanly.
+    pub fn redo_last(&mut self, workspace: &Path) -> Option<String> {
+        let hash = self.redo.pop()?;
+        let current = self.current_head(workspace);
+        let restored = self.rollback_to(workspace, &hash)?;
+        if let Some(current) = current
+            && current != hash
+        {
+            self.stack.push(current);
+        }
+        Some(restored)
+    }
+
+    pub fn redo_available(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn current_head(&self, workspace: &Path) -> Option<String> {
+        let store = self.store.as_deref()?;
+        git(store, workspace, &["rev-parse", "--short", "HEAD"])
     }
 
     /// Recent trine checkpoint commits in this workspace's store: (short hash,
@@ -195,8 +231,15 @@ impl GitCheckpoints {
 
     pub fn rollback_all(&mut self, workspace: &Path) -> Option<String> {
         let hash = self.stack.first()?.clone();
+        let current = self.current_head(workspace);
         self.stack.clear();
-        self.rollback_to(workspace, &hash)
+        let restored = self.rollback_to(workspace, &hash)?;
+        if let Some(current) = current
+            && current != hash
+        {
+            self.redo.push(current);
+        }
+        Some(restored)
     }
 
     fn rollback_to(&self, workspace: &Path, hash: &str) -> Option<String> {
@@ -205,6 +248,54 @@ impl GitCheckpoints {
         git(store, workspace, &["clean", "-qfd"])?;
         Some(hash.to_string())
     }
+}
+
+/// True when a `.gitignore` line already ignores the `.trine` directory.
+fn ignores_trine(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+        return false;
+    }
+    let line = line.trim_start_matches('/');
+    let line = line.strip_prefix("**/").unwrap_or(line);
+    let line = line.trim_end_matches('/').trim_end_matches("/*");
+    line == ".trine"
+}
+
+/// Nearest directory at or above `start` that holds a `.git` entry.
+fn repo_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Keep trine's runtime data out of git: when the workspace lives in a git
+/// repository (even a subdirectory of it), make sure `.trine/` is listed in
+/// the repository root `.gitignore`.
+/// Returns the file that was written, or `None` when nothing changed.
+pub fn ensure_trine_ignored(workspace: &Path) -> Option<PathBuf> {
+    let root = repo_root(workspace)?;
+    let path = root.join(".gitignore");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(ignores_trine) {
+        return None;
+    }
+    let mut next = existing;
+    if !next.is_empty() {
+        if !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push('\n');
+    }
+    next.push_str("# trine runtime data\n.trine/\n");
+    std::fs::write(&path, next).ok()?;
+    Some(path)
 }
 
 #[cfg(test)]
@@ -236,6 +327,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn trine_dir_is_added_to_gitignore_only_in_a_repo() {
+        let temp = TempWorkspace::new("ignore");
+        let plain = temp.dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(ensure_trine_ignored(&plain).is_none(), "no git, no file");
+        assert!(!plain.join(".gitignore").exists());
+
+        let repo = temp.dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\nnode_modules").unwrap();
+        let written = ensure_trine_ignored(&repo).expect("gitignore updated");
+        assert_eq!(written, repo.join(".gitignore"));
+        let text = std::fs::read_to_string(repo.join(".gitignore")).unwrap();
+        assert!(text.contains(".trine/"));
+        assert!(text.contains("node_modules\n"), "missing trailing newline fixed");
+
+        // A workspace inside the repo writes to the repo root .gitignore.
+        let nested = repo.join("crates/app");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        assert_eq!(
+            ensure_trine_ignored(&nested),
+            Some(repo.join(".gitignore")),
+            "nested workspace updates the repo root"
+        );
+
+        // Second call is a no-op; an existing variant of the pattern counts.
+        assert!(ensure_trine_ignored(&repo).is_none());
+        for pattern in [".trine", "/.trine/", "**/.trine/*"] {
+            assert!(ignores_trine(pattern), "{pattern} should count");
+        }
+        assert!(!ignores_trine("!.trine/"));
+        assert!(!ignores_trine("# .trine/"));
+        assert!(!ignores_trine(".trine-old/"));
     }
 
     #[test]
@@ -312,6 +441,55 @@ mod tests {
             ck.rollback_last(&ws).is_none(),
             "stack cleared — no further undo"
         );
+    }
+
+    #[test]
+    fn undo_then_redo_restores_the_turn() {
+        let temp = TempWorkspace::new("redo");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("code.txt"), "v1").unwrap();
+        let mut ck = temp.checkpoints();
+        ck.ensure_repo(&ws).expect("repo ready");
+
+        ck.snapshot_before_turn(&ws, "turn one").expect("snapshot");
+        std::fs::write(ws.join("code.txt"), "v2").unwrap();
+        ck.commit_after_turn(&ws, "turn one").expect("commit");
+
+        ck.rollback_last(&ws).expect("undo");
+        assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
+        assert!(ck.redo_available(), "undo leaves a forward entry");
+
+        ck.redo_last(&ws).expect("redo");
+        assert_eq!(
+            std::fs::read_to_string(ws.join("code.txt")).unwrap(),
+            "v2",
+            "redo re-applies the turn"
+        );
+        assert!(!ck.redo_available(), "redo consumed the forward entry");
+
+        // Undo works again after a redo, alternating cleanly.
+        ck.rollback_last(&ws).expect("undo again");
+        assert_eq!(std::fs::read_to_string(ws.join("code.txt")).unwrap(), "v1");
+    }
+
+    #[test]
+    fn a_new_turn_clears_redo() {
+        let temp = TempWorkspace::new("redo-clear");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("code.txt"), "v1").unwrap();
+        let mut ck = temp.checkpoints();
+        ck.ensure_repo(&ws).expect("repo ready");
+
+        ck.snapshot_before_turn(&ws, "turn one").expect("snapshot");
+        std::fs::write(ws.join("code.txt"), "v2").unwrap();
+        ck.commit_after_turn(&ws, "turn one");
+        ck.rollback_last(&ws).expect("undo");
+        assert!(ck.redo_available());
+
+        ck.snapshot_before_turn(&ws, "turn two").expect("snapshot");
+        assert!(!ck.redo_available(), "new work invalidates redo");
     }
 
     #[test]

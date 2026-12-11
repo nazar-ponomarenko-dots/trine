@@ -23,5 +23,8 @@ __pycache__/
 *.log
 *.db
 
+# Reference checkouts (own git repos, never part of trine)
+refs/
+
 # Misc
 .DS_Store

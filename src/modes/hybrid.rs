@@ -21,13 +21,15 @@ use crate::tools::exec::{self, ExecOptions};
 
 pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
 pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
-/// AUTO mode compacts the epoch every N steps even below the threshold.
-const AUTO_COMPACT_EVERY: usize = 6;
 /// AUTO keeps only this many head/tail lines from a tool result.
 const AUTO_TOOL_HEAD_LINES: usize = 12;
 const AUTO_TOOL_TAIL_LINES: usize = 12;
 /// AUTO rewrites older assistant text longer than this into its summary.
 const AUTO_TEXT_KEEP_CHARS: usize = 400;
+/// AUTO keeps the newest N user turns verbatim. Older turns keep their user
+/// prompt but every assistant message collapses to its `<summary>`, so the
+/// live model context and the visible chat show the same rolling window.
+const AUTO_HISTORY_KEEP_TURNS: usize = 10;
 const EPOCH_DIFF_LINES: usize = 40;
 pub const DEFAULT_PRESERVE_READS_TOKENS: usize = 1_200;
 /// Floor for a degraded epoch threshold so tiny windows still fit the
@@ -135,8 +137,9 @@ impl HybridConfig {
     }
 }
 
-pub const HYBRID_SUFFIX: &str = "\n\nHYBRID MODE: you keep a warm multi-turn dialogue inside an epoch. Earlier turns are exact \
-         and append-only; trust them. When the harness starts a new epoch you receive a compact STATE \
+pub const HYBRID_SUFFIX: &str = "\n\nHYBRID MODE: you keep a warm multi-turn dialogue inside an epoch. The newest ten \
+         user turns are exact; older assistant messages are replaced by their `<summary>`, which \
+         keeps the dialogue compact. When the harness starts a new epoch you receive a compact STATE \
          LEDGER summary instead of the old dialogue: continue from it, do not re-read files whose \
          content is already summarized.";
 
@@ -144,7 +147,9 @@ pub const HYBRID_SUFFIX: &str = "\n\nHYBRID MODE: you keep a warm multi-turn dia
 /// step, and near-mandatory delegation so the main context stays portable
 /// between models.
 pub const AUTO_SUFFIX: &str = "\n\nAUTO MODE: keep YOUR OWN context tiny and portable. \
-     After every step write exactly one line `SUMMARY: <what you learned or did, <= 160 chars>`. \
+     After every step write exactly one `<summary>` tag with what you did, what worked or \
+     failed, and what is next (one line, <= 160 chars). Old turns fall out of the ten-turn \
+     window and are replaced by exactly that summary. \
      Never paste tool output back — quote at most a few lines. Delegate almost everything to the \
      `subagent` tool: exploration, reading many files, running long commands, and any bulky \
      investigation. Use mode basic/stateless/hybrid as appropriate, model default (or oracle for \
@@ -160,9 +165,7 @@ pub fn default_hybrid_header_with(workspace_root: &Path, hashline_legacy: bool) 
     let mut header =
         crate::modes::loop_basic::default_system_prompt_with(workspace_root, hashline_legacy);
     header.push_str(HYBRID_SUFFIX);
-    header.push_str(
-        "\n\nEnd every reply with <summary>one short sentence about what you did</summary>.",
-    );
+    header.push_str(crate::modes::instructions::SUMMARY_RULE);
     header
 }
 
@@ -197,10 +200,11 @@ impl Epoch {
 }
 
 /// Replay budget scaled to the active model window: ~1/16 of the window in
-/// chars, clamped so tiny local models keep at least 2k and huge remote
-/// windows do not balloon past 32k. Matches the previous 8k default at 128k.
+/// chars, clamped so tiny local models keep at least 2k and even a huge
+/// remote window keeps a sane handoff (64k chars ≈ 16k tokens). Matches the
+/// previous 8k default at 128k.
 fn replay_budget_chars(window: usize) -> usize {
-    (window / 16).clamp(2_000, 32_000)
+    (window / 16).clamp(2_000, 64_000)
 }
 
 pub async fn run_hybrid_loop(
@@ -252,9 +256,16 @@ pub async fn run_hybrid_loop(
     let epoch_threshold = |level: usize| -> usize {
         let base = window.saturating_mul(config.epoch_percent as usize) / 100;
         let degraded = base.saturating_mul(BUDGET_DEGRADE_PERCENT[level] as usize) / 100;
-        degraded.max(MIN_EPOCH_TOKENS)
+        // The floor exists so a tiny window still fits the ledger and one
+        // tool exchange, but it must never exceed the window itself.
+        degraded.max(MIN_EPOCH_TOKENS.min(window))
     };
     let ledger = shared_ledger.get_or_insert_with(|| StateLedger::new(session_id, prompt));
+    // Scale the ledger caps to the same window the epoch uses; otherwise a
+    // frontier model keeps the tiny defaults meant for a local model.
+    ledger.set_limits(
+        crate::core::context::ContextLimits::for_budget(epoch_threshold(0)).ledger(),
+    );
     let ledger_was_known = ledger_has_state(ledger);
     let mut epoch = if config.start_new_epoch && !history.is_empty() {
         let mut handoff = Epoch::with_messages(1, history);
@@ -326,10 +337,16 @@ pub async fn run_hybrid_loop(
             messages: epoch.messages.clone(),
             tools: tools.clone(),
             temperature: config.temperature,
-            // Cap the per-step output at half the window so a large profile
-            // max-output cannot exceed a small pinned window.
-            max_tokens: Some((profile.max_output_tokens.min(window / 2)).min(u32::MAX as usize)
-                as u32),
+            // Keep threshold + reply inside the window. Reserving a flat half
+            // of it (or the whole profile max-output) guaranteed an overflow
+            // long before the epoch threshold and forced early compaction.
+            max_tokens: Some(
+                reply_max_tokens(
+                    profile.max_output_tokens,
+                    window,
+                    epoch_threshold(overflow_level),
+                ) as u32,
+            ),
             num_ctx: config.num_ctx.or_else(|| {
                 provider
                     .is_local()
@@ -553,33 +570,29 @@ pub async fn run_hybrid_loop(
             tool_calls: None,
         });
         if config.auto {
-            // Ask once (twice at most) for the missing SUMMARY line.
+            // Ask once (twice at most) for the missing <summary> tag.
             if missing_summary && summary_nudges < 2 {
                 summary_nudges += 1;
                 epoch.push(Message {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
-                        text: "AUTO: the last step had no `SUMMARY:` line. End every step with \
-                               exactly one short SUMMARY line and do not repeat tool output."
+                        text: "AUTO: the last step had no <summary> tag. End every step with \
+                               exactly one short <summary>…</summary> block and do not repeat \
+                               tool output."
                             .to_string(),
                     }],
                     tool_calls: None,
                 });
             }
             auto_compress_history(&mut epoch);
-            // Periodic checkpoint: the epoch never gets to grow large.
-            if step % AUTO_COMPACT_EVERY == 0 {
-                compact_epoch(
-                    &mut epoch,
-                    ledger,
-                    sink,
-                    config,
-                    window,
-                    "AUTO checkpoint: old dialogue replaced by its summary",
-                );
-                own_history = false;
-                fresh_epoch = true;
-            }
+            // No periodic full compaction here: AUTO already rewrites old
+            // assistant text into its summary and trims old tool results, so
+            // the epoch stays portable. A real compaction still happens at
+            // the profile-scaled threshold or on a context overflow.
+        } else {
+            // Every mode keeps the same ten-turn window the TUI shows: older
+            // assistant prose is replaced by the summary it already wrote.
+            auto_compress_history(&mut epoch);
         }
         trim_epoch_tape(&mut epoch, epoch_threshold(overflow_level));
         ledger.set_phase(format!("step_{}", step + 1));
@@ -605,6 +618,14 @@ pub fn epoch_tokens(epoch_messages: &[Message]) -> usize {
         .iter()
         .map(estimate_message_tokens)
         .sum::<usize>()
+}
+
+/// Room left for the reply once the epoch threshold is reached, so a request
+/// never exceeds the window by construction.
+fn reply_max_tokens(max_output: usize, window: usize, threshold: usize) -> usize {
+    max_output
+        .min(window.saturating_sub(threshold).max(1_024))
+        .min(u32::MAX as usize)
 }
 
 fn estimate_message_tokens(message: &Message) -> usize {
@@ -768,25 +789,43 @@ fn shrink_tool_block(block: ContentBlock) -> ContentBlock {
 
 /// AUTO rewrites old assistant text into its own `<summary>` (or a short
 /// prefix) and re-trims old tool results, so the epoch stays portable between
-/// models. The newest assistant message is left intact for the tool round.
+/// models. The newest [`AUTO_HISTORY_KEEP_TURNS`] user turns stay exact; the
+/// turn that falls out of the window is replaced by the summary it already
+/// wrote, which is exactly what the user sees in the chat.
 fn auto_compress_history(epoch: &mut Epoch) {
-    let Some(newest) = epoch
+    let turn_starts: Vec<usize> = epoch
         .messages
         .iter()
-        .rposition(|message| message.role == Role::Assistant)
-    else {
+        .enumerate()
+        .filter(|(_, message)| message.role == Role::User)
+        .map(|(index, _)| index)
+        .collect();
+    // Nothing has fallen out of the ten-turn window yet: keep the dialogue
+    // bite-for-bite. This is the whole point of the window model.
+    if turn_starts.len() <= AUTO_HISTORY_KEEP_TURNS {
         return;
-    };
-    for (index, message) in epoch.messages.iter_mut().enumerate() {
-        if index == newest {
-            continue;
-        }
+    }
+    let keep_from = turn_starts[turn_starts.len() - AUTO_HISTORY_KEEP_TURNS];
+    for message in epoch.messages.iter_mut().take(keep_from) {
+        let is_assistant = message.role == Role::Assistant;
         for block in &mut message.content {
             match block {
-                ContentBlock::Text { text } if text.chars().count() > AUTO_TEXT_KEEP_CHARS => {
+                // Only assistant prose is disposable. A long user prompt is
+                // the task itself and must never be rewritten into a summary.
+                ContentBlock::Text { text } if is_assistant => {
                     let compressed = crate::modes::instructions::extract_summary(text)
-                        .unwrap_or_else(|| text.chars().take(AUTO_TEXT_KEEP_CHARS).collect());
-                    *text = format!("[auto summary] {compressed}");
+                        .map(|summary| format!("[summary] {summary}"))
+                        .unwrap_or_else(|| {
+                            if text.chars().count() > AUTO_TEXT_KEEP_CHARS {
+                                format!(
+                                    "[summary] {}",
+                                    text.chars().take(AUTO_TEXT_KEEP_CHARS).collect::<String>()
+                                )
+                            } else {
+                                text.clone()
+                            }
+                        });
+                    *text = compressed;
                 }
                 ContentBlock::ToolResult {
                     content,
@@ -1402,42 +1441,81 @@ mod tests {
     }
 
     #[test]
-    fn auto_compress_history_summarizes_old_text_and_keeps_newest() {
-        let user = Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "go".to_string(),
-            }],
-            tool_calls: None,
-        };
+    fn auto_compress_history_summarizes_only_turns_outside_the_window() {
         let long = "x".repeat(900);
-        let old = Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text {
-                text: format!("doing work {long} <summary>read the parser</summary>"),
-            }],
-            tool_calls: None,
+        let mut messages = Vec::new();
+        for turn in 1..=11 {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("turn {turn} task: {}", "keep this instruction ".repeat(20)),
+                }],
+                tool_calls: None,
+            });
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: if turn == 1 {
+                        format!("doing work {long} <summary>read the parser</summary>")
+                    } else {
+                        format!("still working turn {turn} {long}")
+                    },
+                }],
+                tool_calls: None,
+            });
+        }
+        let original_user = match &messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            _ => unreachable!(),
         };
-        let newest = Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text {
-                text: format!("still working {long}"),
-            }],
-            tool_calls: None,
-        };
-        let mut epoch = Epoch::new(1, user);
-        epoch.messages.push(old);
-        epoch.messages.push(newest);
+        let mut epoch = Epoch::with_messages(1, messages);
         auto_compress_history(&mut epoch);
 
         let ContentBlock::Text { text } = &epoch.messages[1].content[0] else {
             panic!("expected text");
         };
-        assert_eq!(text, "[auto summary] read the parser");
-        let ContentBlock::Text { text } = &epoch.messages[2].content[0] else {
+        assert_eq!(text, "[summary] read the parser");
+        let ContentBlock::Text { text } = &epoch.messages[0].content[0] else {
             panic!("expected text");
         };
-        assert!(text.starts_with("still working"), "newest stays intact");
+        assert_eq!(text, &original_user, "a user prompt is never summarized");
+        // The newest ten turns stay exact.
+        let ContentBlock::Text { text } = &epoch.messages[3].content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.starts_with("still working turn 2"), "inside the window stays intact");
+        let ContentBlock::Text { text } = &epoch.messages[21].content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.starts_with("still working turn 11"));
+    }
+
+    #[test]
+    fn auto_compress_history_keeps_ten_turns_verbatim() {
+        let long = "x".repeat(900);
+        let mut messages = Vec::new();
+        for turn in 1..=10 {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("turn {turn}"),
+                }],
+                tool_calls: None,
+            });
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("assistant {turn} {long} <summary>s{turn}</summary>"),
+                }],
+                tool_calls: None,
+            });
+        }
+        let mut epoch = Epoch::with_messages(1, messages);
+        auto_compress_history(&mut epoch);
+        let ContentBlock::Text { text } = &epoch.messages[1].content[0] else {
+            panic!("expected text");
+        };
+        assert!(text.starts_with("assistant 1"), "ten turns are untouched");
     }
 
     #[test]
@@ -1482,13 +1560,24 @@ mod tests {
     }
 
     #[test]
+    fn reply_reserve_never_eats_the_epoch_room() {
+        // 80% of 128k threshold → 25.6k left for the reply.
+        assert_eq!(reply_max_tokens(64_000, 128_000, 102_400), 25_600);
+        // Small window: threshold 6.5k of 8k leaves ~1.6k.
+        assert_eq!(reply_max_tokens(64_000, 8_192, 6_553), 1_639);
+        // Degraded tiny window still gets a usable floor, never zero.
+        assert_eq!(reply_max_tokens(64_000, 1_000, 2_000), 1_024);
+    }
+
+    #[test]
     fn replay_budget_scales_with_window_and_clamps() {
         // 128k remote → the historical 8k default.
         assert_eq!(replay_budget_chars(128_000), 8_000);
         // Tiny local windows hit the 2k floor.
         assert_eq!(replay_budget_chars(8_000), 2_000);
-        // Huge windows are capped at 32k.
-        assert_eq!(replay_budget_chars(1_000_000), 32_000);
+        // Huge windows scale up but stay capped.
+        assert_eq!(replay_budget_chars(1_000_000), 62_500);
+        assert_eq!(replay_budget_chars(4_000_000), 64_000);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use trine::core::config::{Config, ProviderConfig};
 use trine::core::context::BudgetProfile;
 use trine::core::events::{CliEventSink, EventSink};
+use trine::core::git::ensure_trine_ignored;
 use trine::core::preferences::{PreferenceMode, Preferences};
 use trine::core::transcript::JsonlTranscript;
 use trine::core::types::ProviderKind;
@@ -416,6 +417,7 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
         .workspace
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let _ = ensure_trine_ignored(&workspace);
     let preferences = Preferences::load(&workspace);
     let mode = effective_mode(
         args.mode,
@@ -573,6 +575,7 @@ async fn run_web_command(args: WebArgs) -> Result<(), String> {
     if !workspace.is_dir() {
         return Err(format!("workspace is not a directory: {}", workspace.display()));
     }
+    let _ = ensure_trine_ignored(&workspace);
     let mut command = tokio::process::Command::new("bun");
     command
         .arg(&entry)
@@ -608,6 +611,7 @@ fn oracle_reply(args: OracleArgs) -> Result<PathBuf, String> {
                     std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?
                 }
             };
+            let _ = ensure_trine_ignored(&workspace);
             let answer = match text {
                 Some(text) => text,
                 None => {
@@ -686,6 +690,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
     let workspace = args.workspace.clone().unwrap_or_else(|| {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
     });
+    let _ = ensure_trine_ignored(&workspace);
     let mut preferences = Preferences::load(&workspace);
     let mode = effective_mode(
         args.mode,

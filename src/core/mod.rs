@@ -5,6 +5,7 @@ pub mod git;
 pub mod ledger;
 pub mod model_profiles;
 pub mod preferences;
+pub mod secrets;
 pub mod transcript;
 pub mod types;
 

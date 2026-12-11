@@ -766,6 +766,33 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
+/// Read the system clipboard, for pasting into TUI forms (ctrl+shift+v).
+pub fn read_clipboard() -> Option<String> {
+    let candidates: [(&str, &[&str]); 4] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+        ("pbpaste", &[]),
+    ];
+    for (program, args) in candidates {
+        let Ok(output) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
 pub fn notify(message: &str) -> bool {
     if Command::new("notify-send")
         .arg("trine")
