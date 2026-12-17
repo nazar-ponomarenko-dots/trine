@@ -141,6 +141,65 @@ fn println_line(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// Dim gray for commands and meta lines; plain text when stdout is not a TTY.
+fn gray(text: &str) -> String {
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        format!("[90m{text}[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+fn render_providers_text(event: &serde_json::Value) -> String {
+    let current = event.get("current").and_then(|v| v.as_str()).unwrap_or("");
+    let model = event.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    let mut out = format!("providers (current: {current} · {model})");
+    for item in event
+        .get("items")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let default_model = item.get("model").and_then(|v| v.as_str()).unwrap_or("");
+        let marker = if name == current { "* " } else { "  " };
+        out.push_str(&format!("\n{marker}{name} [{kind}] {default_model}"));
+        let models: Vec<&str> = item
+            .get("models")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|model| model.as_str())
+            .collect();
+        if !models.is_empty() {
+            out.push_str(&format!("\n    models: {}", models.join(", ")));
+        }
+    }
+    out.push_str("\n\nuse /model <name> or /model <provider>/<name>; /models <provider> discovers live models");
+    out
+}
+
+fn render_provider_models(event: &serde_json::Value) -> String {
+    let provider = event.get("provider").and_then(|v| v.as_str()).unwrap_or("");
+    let items: Vec<&str> = event
+        .get("items")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.as_str()
+                .or_else(|| item.get("id").and_then(|v| v.as_str()))
+        })
+        .collect();
+    if items.is_empty() {
+        format!("{provider}: no models reported")
+    } else {
+        format!("{provider}: {}", items.join(", "))
+    }
+}
+
 /// Tracks whether the prompt line is currently on screen so log lines never
 /// get glued to it.
 #[derive(Default)]
@@ -204,6 +263,12 @@ pub async fn run_classic_cli(
     });
 
     println_line(&banner());
+    let mut current_provider = String::new();
+    let mut current_model = String::new();
+    // The engine pushes the provider list on startup and after switches; only
+    // echo it when the user asked (or a switch needs confirmation).
+    let mut render_providers = false;
+    let mut render_turbo = false;
     let mut show_summary = show_summary;
     let mut filter = SummaryFilter::new(show_summary);
     let mut ui = ClassicUi::default();
@@ -222,23 +287,62 @@ pub async fn run_classic_cli(
                     }
                     // Thoughts are hidden entirely; only summaries may show.
                     "thinking" | "context" | "context_stats" | "ledger" | "usage"
-                    | "profile" | "providers" | "provider_models" | "model_class"
-                    | "model_class_prompt" | "session" | "turbo" | "queue_popped"
+                    | "profile" | "model_class" | "session" | "queue_popped"
                     | "mcp_status" => {}
+                    "turbo" => {
+                        if render_turbo {
+                            render_turbo = false;
+                            let on = event.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                            ui.line(&gray(&format!(
+                                "turbo {}",
+                                if on { "on" } else { "off" }
+                            )));
+                            ui.prompt();
+                        }
+                    }
                     "welcome" => ui.prompt(),
+                    "providers" => {
+                        current_provider = event
+                            .get("current")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        current_model = event
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if render_providers {
+                            render_providers = false;
+                            ui.line(&render_providers_text(&event));
+                            ui.prompt();
+                        }
+                    }
+                    "provider_models" => {
+                        ui.line(&render_provider_models(&event));
+                        ui.prompt();
+                    }
+                    "model_class_prompt" => {
+                        if let Some(provider) = event.get("provider").and_then(|v| v.as_str()) {
+                            current_provider = provider.to_string();
+                        }
+                        if let Some(model) = event.get("model").and_then(|v| v.as_str()) {
+                            current_model = model.to_string();
+                        }
+                    }
                     "tool_started" => {
                         let name = event.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                         let summary = event.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[{name}] {summary}"));
+                        ui.line(&gray(&format!("[{name}] {summary}")));
                     }
                     "tool_finished" => {
                         let name = event.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                         let error = event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                         let preview = event.get("preview").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!(
+                        ui.line(&gray(&format!(
                             "[{name}] {} {preview}",
                             if error { "error" } else { "ok" }
-                        ));
+                        )));
                     }
                     "approval" => {
                         let id = event.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -286,9 +390,14 @@ pub async fn run_classic_cli(
                     }
                     "notice" => {
                         let level = event.get("level").and_then(|v| v.as_str()).unwrap_or("info");
-                        let text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[{level}] {text}"));
-                        ui.prompt();
+                        // Info blocks are noise in the classic CLI; warnings
+                        // and errors still surface. Do not reprint the prompt
+                        // for a suppressed block.
+                        if level != "info" {
+                            let text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            ui.line(&format!("[{level}] {text}"));
+                            ui.prompt();
+                        }
                     }
                     "epoch_compacted" => {
                         let epoch = event.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -319,7 +428,48 @@ pub async fn run_classic_cli(
                     match name {
                         "quit" | "exit" | "q" => json!({"type": "quit"}),
                         "cancel" | "esc" => json!({"type": "cancel"}),
-                        "turbo" => json!({"type": "turbo"}),
+                        "turbo" => {
+                            render_turbo = true;
+                            json!({"type": "turbo"})
+                        }
+                        "models" => {
+                            let name = arg.trim();
+                            if name.is_empty() {
+                                render_providers = true;
+                                json!({"type": "providers_list"})
+                            } else {
+                                json!({"type": "discover_models", "name": name})
+                            }
+                        }
+                        "model" => {
+                            let value = arg.trim();
+                            if value.is_empty() {
+                                ui.line(&format!(
+                                    "model: {} · provider: {}",
+                                    if current_model.is_empty() { "?" } else { &current_model },
+                                    if current_provider.is_empty() { "?" } else { &current_provider },
+                                ));
+                                ui.prompt();
+                                continue;
+                            }
+                            render_providers = true;
+                            match value.split_once('/') {
+                                Some((provider, model)) => {
+                                    json!({"type": "select_model", "provider": provider, "model": model})
+                                }
+                                None => json!({"type": "select_model", "model": value}),
+                            }
+                        }
+                        "provider" => {
+                            let name = arg.trim();
+                            if name.is_empty() {
+                                ui.line(&format!("provider: {current_provider}"));
+                                ui.prompt();
+                                continue;
+                            }
+                            render_providers = true;
+                            json!({"type": "select_provider", "name": name})
+                        }
                         "summary" => {
                             show_summary = match arg.trim() {
                                 "on" => true,
@@ -335,7 +485,8 @@ pub async fn run_classic_cli(
                             continue;
                         }
                         "help" | "h" | "?" => {
-                            ui.line("commands: /quit /cancel /turbo /summary [on|off] /help");
+                            ui.line("commands: /models [/models <provider>] /model [<provider>/]<name>");
+                            ui.line("          /provider [<name>] /turbo /summary [on|off] /cancel /quit");
                             ui.line("anything else is sent to the agent; ctrl+d exits");
                             ui.prompt();
                             continue;
