@@ -8,6 +8,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
 pkg_check_modules(JSONGLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(LUAJIT REQUIRED IMPORTED_TARGET luajit)
 
 add_library(colo_core STATIC
     src/protocol.c
@@ -16,6 +18,12 @@ add_library(colo_core STATIC
     src/session.c
     src/config.c
     src/prompt.c
+    src/llm.c
+    src/mcp.c
+    src/lua_pack.c
+    src/tools.c
+    src/agent.c
+    src/models_db.c
     src/trine-fs.c
     src/trine-hashline.c
     src/trine-snapshot.c
@@ -24,7 +32,8 @@ add_library(colo_core STATIC
 )
 
 target_include_directories(colo_core PUBLIC include)
-target_link_libraries(colo_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE PkgConfig::JSONGLIB)
+target_link_libraries(colo_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE PkgConfig::JSONGLIB
+    PkgConfig::CURL PkgConfig::LUAJIT)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(colo_core PRIVATE -Wall -Wextra)
