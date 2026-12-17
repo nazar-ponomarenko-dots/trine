@@ -65,10 +65,31 @@ pub struct TodoItem {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Total prompt tokens reported by the provider, including cache reads
+    /// and cache writes when the provider reports them as part of the prompt.
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub thinking_tokens: u64,
+}
+
+impl Usage {
+    /// Prompt tokens that missed the cache and were billed as fresh input.
+    pub fn uncached_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_sub(self.cached_input_tokens)
+            .saturating_sub(self.cache_write_tokens)
+    }
+
+    /// Fraction of prompt tokens served from the prompt cache.
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.input_tokens == 0 {
+            return 0.0;
+        }
+        self.cached_input_tokens as f64 / self.input_tokens as f64
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,12 +178,35 @@ impl ProviderErrorKind {
     }
 }
 
+/// Which watchdog tripped on a provider stream. Keeping this separate from
+/// the generic transport error lets failover/diagnostics distinguish a dead
+/// connection from a live stream that only emits heartbeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogKind {
+    /// No bytes/chunk arrived within the per-chunk idle window.
+    Idle,
+    /// Transport stayed alive (keepalives/empty events) but the model
+    /// produced no text/thinking/tool/finish progress.
+    NoProgress,
+}
+
+impl WatchdogKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WatchdogKind::Idle => "idle",
+            WatchdogKind::NoProgress => "no_progress",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}: {}", .kind, .message)]
 pub struct ProviderError {
     pub kind: ProviderErrorKind,
     pub message: String,
     pub retry_after: Option<std::time::Duration>,
+    pub watchdog: Option<WatchdogKind>,
 }
 
 impl ProviderError {
@@ -171,7 +215,13 @@ impl ProviderError {
             kind,
             message: message.into(),
             retry_after: None,
+            watchdog: None,
         }
+    }
+
+    pub fn with_watchdog(mut self, watchdog: WatchdogKind) -> Self {
+        self.watchdog = Some(watchdog);
+        self
     }
 }
 
@@ -200,6 +250,35 @@ mod tests {
         assert_eq!(back, block);
         assert!(json.contains("thought_signature"));
         assert!(json.contains("raw_arguments"));
+    }
+
+    #[test]
+    fn usage_splits_cache_reads_writes_and_hit_rate() {
+        let usage = Usage {
+            input_tokens: 1_000,
+            cached_input_tokens: 600,
+            cache_write_tokens: 100,
+            output_tokens: 50,
+            thinking_tokens: 5,
+        };
+        assert_eq!(usage.uncached_input_tokens(), 300);
+        assert!((usage.cache_hit_rate() - 0.6).abs() < 1e-9);
+        // Saturating: a provider that reports more cache than prompt tokens
+        // never underflows.
+        let odd = Usage {
+            input_tokens: 10,
+            cached_input_tokens: 40,
+            cache_write_tokens: 5,
+            ..Usage::default()
+        };
+        assert_eq!(odd.uncached_input_tokens(), 0);
+        assert_eq!(Usage::default().cache_hit_rate(), 0.0);
+        // The new field is optional on the wire (old transcripts replay).
+        let legacy: Usage = serde_json::from_str(
+            "{\"input_tokens\":5,\"cached_input_tokens\":1,\"output_tokens\":2,\"thinking_tokens\":0}",
+        )
+        .unwrap();
+        assert_eq!(legacy.cache_write_tokens, 0);
     }
 
     #[test]

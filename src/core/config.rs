@@ -109,6 +109,12 @@ pub fn default_context_tokens(kind: ProviderKind, base_url: &str) -> usize {
 pub struct HybridModeConfig {
     pub epoch_percent: u8,
     pub max_context_tokens: usize,
+    /// Budget-aware pruning of old tool results.
+    pub prune_tool_results: bool,
+    /// Structured checkpoint instead of a free-form epoch summary.
+    pub checkpoint_compaction: bool,
+    /// Let a capable provider compact server-side.
+    pub native_compaction: bool,
 }
 
 impl Default for HybridModeConfig {
@@ -116,6 +122,9 @@ impl Default for HybridModeConfig {
         Self {
             epoch_percent: 80,
             max_context_tokens: 128_000,
+            prune_tool_results: true,
+            checkpoint_compaction: true,
+            native_compaction: false,
         }
     }
 }
@@ -232,6 +241,10 @@ pub struct Config {
     pub oracle: OracleConfig,
     pub pricing: HashMap<String, PricingConfig>,
     pub model_profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
+    /// Lifecycle hooks in configuration order.
+    pub hooks: Vec<crate::hooks::HookSpec>,
+    /// MCP servers to connect at startup.
+    pub mcp: Vec<crate::mcp::McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -255,6 +268,8 @@ pub struct StatelessModeConfig {
     pub reserve_output_tokens: usize,
     /// Retries of one step after a provider error or malformed reply.
     pub max_step_retries: usize,
+    /// Budget-aware pruning of old packet slices.
+    pub prune_tool_results: bool,
 }
 
 impl Default for StatelessModeConfig {
@@ -264,6 +279,7 @@ impl Default for StatelessModeConfig {
             max_packet_tokens: None,
             reserve_output_tokens: 4_096,
             max_step_retries: 3,
+            prune_tool_results: true,
         }
     }
 }
@@ -312,6 +328,9 @@ struct TomlHybrid {
     #[serde(alias = "epoch_compaction_percent", alias = "epoch_percent")]
     epoch_percent: Option<u8>,
     max_context_tokens: Option<usize>,
+    prune_tool_results: Option<bool>,
+    checkpoint_compaction: Option<bool>,
+    native_compaction: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -332,6 +351,7 @@ struct TomlStateless {
     max_packet_tokens: Option<usize>,
     reserve_output_tokens: Option<usize>,
     max_step_retries: Option<usize>,
+    prune_tool_results: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -365,12 +385,57 @@ struct TomlConfig {
     pricing: HashMap<String, TomlPricing>,
     #[serde(default)]
     models: TomlModels,
+    #[serde(default)]
+    hooks: Vec<TomlHook>,
+    #[serde(default)]
+    mcp: TomlMcp,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct TomlModels {
     #[serde(default)]
     profiles: HashMap<String, crate::core::model_profiles::ModelProfileOverride>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TomlHook {
+    event: Option<String>,
+    matcher: Option<String>,
+    command: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TomlMcp {
+    #[serde(default)]
+    servers: HashMap<String, TomlMcpServer>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TomlMcpServer {
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: HashMap<String, String>,
+    url: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    enabled: Option<bool>,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+    #[serde(default)]
+    oauth: TomlOAuth,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TomlOAuth {
+    token_url: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
 }
 
 impl Config {
@@ -423,6 +488,8 @@ impl Config {
                 for (name, profile) in toml.models.profiles {
                     cfg.model_profiles.insert(name, profile);
                 }
+                cfg.hooks = hooks_from_toml(&toml.hooks);
+                cfg.mcp = mcp_from_toml(toml.mcp.servers);
                 for (name, p) in toml.providers {
                     cfg.providers.insert(
                         name.clone(),
@@ -469,6 +536,46 @@ impl Config {
     }
 }
 
+fn hooks_from_toml(hooks: &[TomlHook]) -> Vec<crate::hooks::HookSpec> {
+    hooks
+        .iter()
+        .filter_map(|hook| {
+            let event = hook.event.as_deref()?;
+            let command = hook.command.clone()?;
+            crate::hooks::HookSpec::new(event, hook.matcher.clone(), command)
+                .map(|spec| spec.with_timeout_ms(hook.timeout_ms.unwrap_or(0)))
+        })
+        .collect()
+}
+
+fn mcp_from_toml(servers: HashMap<String, TomlMcpServer>) -> Vec<crate::mcp::McpServerConfig> {
+    let mut mcp: Vec<crate::mcp::McpServerConfig> = servers
+        .into_iter()
+        .map(|(name, server)| crate::mcp::McpServerConfig {
+            name,
+            command: server.command,
+            args: server.args,
+            env: server.env,
+            url: server.url,
+            headers: server.headers,
+            enabled: server.enabled.unwrap_or(true),
+            allow: server.allow,
+            deny: server.deny,
+            oauth: {
+                let oauth = crate::mcp::OAuthRefresh {
+                    token_url: server.oauth.token_url.unwrap_or_default(),
+                    client_id: server.oauth.client_id.unwrap_or_default(),
+                    client_secret: server.oauth.client_secret,
+                    refresh_token: server.oauth.refresh_token.unwrap_or_default(),
+                };
+                (!oauth.token_url.is_empty() && !oauth.refresh_token.is_empty()).then_some(oauth)
+            },
+        })
+        .collect();
+    mcp.sort_by(|a, b| a.name.cmp(&b.name));
+    mcp
+}
+
 impl ModeSettings {
     fn from_toml(toml: &TomlModes) -> Self {
         let defaults = HybridModeConfig::default();
@@ -484,6 +591,18 @@ impl ModeSettings {
                     .max_context_tokens
                     .unwrap_or(defaults.max_context_tokens)
                     .max(1_000),
+                prune_tool_results: toml
+                    .hybrid
+                    .prune_tool_results
+                    .unwrap_or(defaults.prune_tool_results),
+                checkpoint_compaction: toml
+                    .hybrid
+                    .checkpoint_compaction
+                    .unwrap_or(defaults.checkpoint_compaction),
+                native_compaction: toml
+                    .hybrid
+                    .native_compaction
+                    .unwrap_or(defaults.native_compaction),
             },
             structured: StructuredConfig {
                 verify_cmd: toml.stateless.structured.verify_cmd.clone(),
@@ -499,15 +618,9 @@ impl ModeSettings {
                     .stateless
                     .max_packet_tokens
                     .filter(|tokens| *tokens >= crate::core::context::MIN_PACKET_TOKENS),
-                reserve_output_tokens: toml
-                    .stateless
-                    .reserve_output_tokens
-                    .unwrap_or(4_096),
-                max_step_retries: toml
-                    .stateless
-                    .max_step_retries
-                    .unwrap_or(3)
-                    .clamp(1, 10),
+                reserve_output_tokens: toml.stateless.reserve_output_tokens.unwrap_or(4_096),
+                max_step_retries: toml.stateless.max_step_retries.unwrap_or(3).clamp(1, 10),
+                prune_tool_results: toml.stateless.prune_tool_results.unwrap_or(true),
             },
         }
     }
@@ -626,6 +739,60 @@ mod tests {
         let mut cfg = cfg;
         cfg.api_key = Some("sk-direct".into());
         assert_eq!(cfg.api_key().as_deref(), Some("sk-direct"));
+    }
+
+    #[test]
+    fn parse_hooks_and_mcp_sections() {
+        let text = r#"
+            [[hooks]]
+            event = "PreToolUse"
+            matcher = "bash"
+            command = "./scripts/check.sh"
+            timeout_ms = 1500
+
+            [[hooks]]
+            event = "PostToolUse"
+            command = "echo done"
+
+            [[hooks]]
+            command = "missing event is ignored"
+
+            [mcp.servers.mail]
+            command = "npx"
+            args = ["-y", "@mail/mcp"]
+            env = { MAIL_TOKEN = "x" }
+            allow = ["send*"]
+            deny = ["send_spam"]
+
+            [mcp.servers.remote]
+            url = "https://mcp.example/rpc"
+            headers = { Authorization = "Bearer tok" }
+            enabled = false
+            oauth = { token_url = "https://auth.example/token", client_id = "trine", refresh_token = "r1" }
+        "#;
+        let parsed: TomlConfig = toml::from_str(text).unwrap();
+        let hooks = hooks_from_toml(&parsed.hooks);
+        assert_eq!(hooks.len(), 2, "a hook without an event is ignored");
+        assert_eq!(hooks[0].event, crate::hooks::HookEvent::PreToolUse);
+        assert_eq!(hooks[0].matcher.as_deref(), Some("bash"));
+        assert_eq!(hooks[0].timeout, std::time::Duration::from_millis(1500));
+        assert_eq!(hooks[1].event, crate::hooks::HookEvent::PostToolUse);
+        assert_eq!(hooks[1].timeout, std::time::Duration::from_millis(5000));
+
+        let mcp = mcp_from_toml(parsed.mcp.servers);
+        assert_eq!(mcp.len(), 2);
+        assert_eq!(mcp[0].name, "mail");
+        assert_eq!(mcp[0].command.as_deref(), Some("npx"));
+        assert_eq!(mcp[0].args, vec!["-y", "@mail/mcp"]);
+        assert_eq!(mcp[0].env["MAIL_TOKEN"], "x");
+        assert_eq!(mcp[0].allow, vec!["send*"]);
+        assert!(mcp[0].enabled);
+        assert_eq!(mcp[1].name, "remote");
+        assert!(!mcp[1].enabled);
+        assert_eq!(mcp[1].url.as_deref(), Some("https://mcp.example/rpc"));
+        let oauth = mcp[1].oauth.clone().expect("oauth credentials parsed");
+        assert_eq!(oauth.token_url, "https://auth.example/token");
+        assert_eq!(oauth.refresh_token, "r1");
     }
 
     #[test]

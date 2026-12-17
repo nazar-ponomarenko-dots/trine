@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::transcript::JsonlTranscript;
@@ -88,6 +88,7 @@ pub fn default_system_prompt_with(workspace_root: &Path, hashline_legacy: bool) 
         workspace_root.display()
     );
     prompt.push_str(&crate::modes::instructions::env_block(workspace_root));
+    prompt.push_str(&crate::skills::SkillCatalog::discover(workspace_root).catalog_block());
     if let Some(instructions) =
         crate::modes::instructions::load_project_instructions(workspace_root)
     {
@@ -136,8 +137,10 @@ pub async fn run_basic_loop(
     let mut total = Usage::default();
     let mut cancelled = false;
     let mut continuations = 0usize;
+    let mut repeat_guard = crate::core::loop_guard::ToolRepeatGuard::new();
 
     for _step in 0..config.max_steps {
+        crate::core::reliability::sanitize_tool_messages(&mut messages);
         let request = ProviderRequest {
             model: config.model.clone(),
             system_prompt: system_prompt.clone(),
@@ -147,6 +150,9 @@ pub async fn run_basic_loop(
             max_tokens: None,
             num_ctx: config.num_ctx,
             allow_failover_replay: true,
+            prompt_cache: true,
+            native_compaction: false,
+            prompt_cache_key: Some(crate::core::prompt_cache::prompt_cache_key(&session_id)),
         };
         let mut stream = match provider.stream(request).await {
             Ok(stream) => stream,
@@ -198,12 +204,22 @@ pub async fn run_basic_loop(
         if cancelled {
             break;
         }
-        let Some((stop_reason, message)) = terminal else {
+        let Some((stop_reason, mut message)) = terminal else {
             sink.emit(AgentEvent::StepError {
                 message: "provider stream ended without a terminal event".to_string(),
             });
             break;
         };
+        let gate = crate::core::reliability::completion_gate(&mut message, stop_reason);
+        let stop_reason = gate.stop_reason;
+        if !gate.dropped.is_empty() {
+            sink.emit(AgentEvent::StepError {
+                message: format!(
+                    "output limit reached; dropped incomplete trailing tool call(s): {}",
+                    gate.dropped.join(", ")
+                ),
+            });
+        }
 
         accumulate(&mut total, &step_usage);
         let text = message_text(&message);
@@ -218,10 +234,9 @@ pub async fn run_basic_loop(
         // Emitting the cumulative total here made their counters grow
         // quadratically across steps.
         sink.emit(AgentEvent::UsageUpdated {
-            uncached_in: step_usage
-                .input_tokens
-                .saturating_sub(step_usage.cached_input_tokens),
+            uncached_in: step_usage.uncached_input_tokens(),
             cached_in: step_usage.cached_input_tokens,
+            cache_write_in: step_usage.cache_write_tokens,
             output: step_usage.output_tokens,
         });
         messages.push(message.clone());
@@ -238,7 +253,46 @@ pub async fn run_basic_loop(
                 if calls.is_empty() {
                     break;
                 }
+                let mut repeat_notes: Vec<String> = Vec::new();
+                let mut repeat_abort: Option<String> = None;
                 for call in calls {
+                    if repeat_abort.is_some() {
+                        let outcome = ToolOutcome {
+                            tool_call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: json_error(
+                                "tool call skipped: turn aborted after repeated identical calls",
+                            ),
+                            is_error: true,
+                            file_diff: None,
+                        };
+                        record_tool_outcome(sink, transcript, &mut messages, outcome);
+                        continue;
+                    }
+                    match repeat_guard.observe(&call) {
+                        crate::core::loop_guard::RepeatAction::Stop { name, count } => {
+                            let reason = crate::core::loop_guard::repeat_stop_reason(&name, count);
+                            sink.emit(AgentEvent::StepError {
+                                message: format!("{reason}; stopping the turn"),
+                            });
+                            repeat_abort = Some(reason);
+                            let outcome = ToolOutcome {
+                                tool_call_id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: json_error(
+                                    "blocked: identical arguments were repeated too many times",
+                                ),
+                                is_error: true,
+                                file_diff: None,
+                            };
+                            record_tool_outcome(sink, transcript, &mut messages, outcome);
+                            continue;
+                        }
+                        crate::core::loop_guard::RepeatAction::Note { name, count } => {
+                            repeat_notes.push(crate::core::loop_guard::repeat_note(&name, count));
+                        }
+                        crate::core::loop_guard::RepeatAction::None => {}
+                    }
                     let args = match prepare_arguments(&call) {
                         Ok(args) => args,
                         Err(message) => {
@@ -291,6 +345,19 @@ pub async fn run_basic_loop(
                     };
                     record_tool_outcome(sink, transcript, &mut messages, outcome);
                 }
+                if let Some(reason) = repeat_abort {
+                    sink.emit(AgentEvent::TurnFinished);
+                    return Ok(crate::modes::outcome::RunOutcome::Aborted { reason });
+                }
+                if !repeat_notes.is_empty() {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: repeat_notes.join("\n"),
+                        }],
+                        tool_calls: None,
+                    });
+                }
                 if cancelled {
                     break;
                 }
@@ -329,6 +396,16 @@ pub async fn run_basic_loop(
                 });
             }
             StopReason::EndTurn => {
+                if crate::core::loop_guard::is_repetition_dominated(&text) {
+                    sink.emit(AgentEvent::StepError {
+                        message: "assistant reply degenerated into repetition; abandoning the turn"
+                            .to_string(),
+                    });
+                    sink.emit(AgentEvent::TurnFinished);
+                    return Ok(crate::modes::outcome::RunOutcome::Aborted {
+                        reason: "assistant reply was repetition-dominated".to_string(),
+                    });
+                }
                 if text.trim().is_empty() && continuations < crate::modes::MAX_CONTINUATIONS {
                     continuations += 1;
                     messages.push(Message {
@@ -386,20 +463,7 @@ fn record_tool_outcome(
 }
 
 pub(crate) fn prepare_arguments(call: &ToolCall) -> Result<Value, String> {
-    match &call.arguments {
-        Value::Null => match call.raw_arguments.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
-                serde_json::from_str::<Value>(raw).map_err(|e| {
-                    format!(
-                        "tool `{}` received invalid JSON arguments ({e}). Raw input: {raw}",
-                        call.name
-                    )
-                })
-            }
-            _ => Ok(Value::Object(Map::new())),
-        },
-        other => Ok(other.clone()),
-    }
+    crate::core::reliability::repair_tool_arguments(call)
 }
 
 fn collect_calls(message: &Message) -> Vec<ToolCall> {
@@ -492,7 +556,11 @@ pub(crate) fn tool_detail(name: &str, content: &str) -> String {
     } else {
         content.to_string()
     };
-    let text = if text.trim().is_empty() { content } else { text.trim_end() };
+    let text = if text.trim().is_empty() {
+        content
+    } else {
+        text.trim_end()
+    };
     text.chars().take(DETAIL_CHARS).collect()
 }
 
@@ -614,6 +682,7 @@ fn json_error(message: &str) -> String {
 fn accumulate(total: &mut Usage, step: &Usage) {
     total.input_tokens += step.input_tokens;
     total.cached_input_tokens += step.cached_input_tokens;
+    total.cache_write_tokens += step.cache_write_tokens;
     total.output_tokens += step.output_tokens;
     total.thinking_tokens += step.thinking_tokens;
 }

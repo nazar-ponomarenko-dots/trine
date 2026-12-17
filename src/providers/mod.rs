@@ -5,13 +5,15 @@ pub mod openai;
 pub mod pool;
 pub mod sse;
 pub mod text_protocol;
+pub mod watchdog;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use gemini::{GeminiConfig, GeminiProvider};
-pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use model_pool::ModelPool;
+pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use pool::{FallbackPool, ProviderState};
 pub use text_protocol::{TextActionParser, TextParseError, TextProtocolResponse};
+pub use watchdog::StreamWatchdog;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,6 +46,10 @@ pub struct ProviderCapabilities {
     pub is_local: bool,
     pub supports_native_tools: bool,
     pub supports_prompt_cache: bool,
+    /// Provider can compact its own context server-side (e.g. Anthropic
+    /// `context_management` compact edits), so the harness can skip a local
+    /// checkpoint when configured to let the provider manage compaction.
+    pub supports_native_compaction: bool,
     pub reasoning_dialect: ReasoningDialect,
     pub supports_stream_options: bool,
 }
@@ -57,6 +63,7 @@ impl Default for ProviderCapabilities {
             is_local: false,
             supports_native_tools: true,
             supports_prompt_cache: true,
+            supports_native_compaction: false,
             reasoning_dialect: ReasoningDialect::None,
             supports_stream_options: true,
         }
@@ -87,6 +94,13 @@ pub struct ProviderRequest {
     pub max_tokens: Option<u32>,
     pub num_ctx: Option<u32>,
     pub allow_failover_replay: bool,
+    /// Put cache breakpoints on the pinned system/tool prefix. Decided by the
+    /// economic warmer, not by the provider adapter.
+    pub prompt_cache: bool,
+    /// Ask a capable provider to manage compaction server-side.
+    pub native_compaction: bool,
+    /// Stable routing key for provider prompt caches (no epoch/step).
+    pub prompt_cache_key: Option<String>,
 }
 
 impl ProviderRequest {
@@ -104,11 +118,26 @@ impl ProviderRequest {
             max_tokens: None,
             num_ctx: None,
             allow_failover_replay: true,
+            prompt_cache: true,
+            native_compaction: false,
+            prompt_cache_key: None,
         }
     }
 
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Whether the economic warmer decided the prefix is worth caching.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
+        self
+    }
+
+    /// Ask a capable provider to compact its context server-side.
+    pub fn with_native_compaction(mut self, enabled: bool) -> Self {
+        self.native_compaction = enabled;
         self
     }
 }
@@ -224,15 +253,25 @@ pub fn build_provider_with_key(
 pub(crate) enum ChunkOutcome {
     Data(bytes::Bytes),
     Eof,
+    /// No bytes at all within `idle_timeout`.
     Timeout,
+    /// Bytes keep arriving but the model made no meaningful progress.
+    NoProgress,
     Error(String),
 }
 
 pub(crate) async fn next_chunk(
     bytes: &mut BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
-    idle_timeout: Duration,
+    watchdog: &mut StreamWatchdog,
 ) -> ChunkOutcome {
-    match tokio::time::timeout(idle_timeout, futures_util::StreamExt::next(bytes)).await {
+    let idle = watchdog.idle_timeout();
+    let progress_remaining = watchdog.remaining_progress();
+    if progress_remaining.is_zero() {
+        return ChunkOutcome::NoProgress;
+    }
+    let wait = idle.min(progress_remaining);
+    match tokio::time::timeout(wait, futures_util::StreamExt::next(bytes)).await {
+        Err(_) if progress_remaining <= idle => ChunkOutcome::NoProgress,
         Err(_) => ChunkOutcome::Timeout,
         Ok(None) => ChunkOutcome::Eof,
         Ok(Some(Ok(chunk))) => ChunkOutcome::Data(chunk),

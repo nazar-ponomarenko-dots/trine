@@ -45,6 +45,7 @@ pub enum AgentEvent {
     UsageUpdated {
         uncached_in: u64,
         cached_in: u64,
+        cache_write_in: u64,
         output: u64,
     },
     ApprovalRequired {
@@ -76,6 +77,7 @@ pub trait EventSink: Send + Sync {
 struct UsageTotals {
     uncached_in: u64,
     cached_in: u64,
+    cache_write_in: u64,
     output: u64,
 }
 
@@ -136,13 +138,14 @@ impl CliEventSink {
         }
     }
 
-    fn report_usage(&self, uncached_in: u64, cached_in: u64, output: u64) {
+    fn report_usage(&self, uncached_in: u64, cached_in: u64, cache_write_in: u64, output: u64) {
         let (step, total) = {
             let mut totals = self.usage.lock().unwrap_or_else(|e| e.into_inner());
             let mut source = self.usage_source.lock().unwrap_or_else(|e| e.into_inner());
             let reported = UsageTotals {
                 uncached_in,
                 cached_in,
+                cache_write_in,
                 output,
             };
             if *source == UsageSource::Unknown {
@@ -152,6 +155,7 @@ impl CliEventSink {
                 UsageSource::Cumulative => UsageTotals {
                     uncached_in: uncached_in.saturating_sub(totals.uncached_in),
                     cached_in: cached_in.saturating_sub(totals.cached_in),
+                    cache_write_in: cache_write_in.saturating_sub(totals.cache_write_in),
                     output: output.saturating_sub(totals.output),
                 },
                 UsageSource::Unconfirmed | UsageSource::Unknown => reported,
@@ -159,6 +163,7 @@ impl CliEventSink {
             let summed = UsageTotals {
                 uncached_in: totals.uncached_in.saturating_add(step.uncached_in),
                 cached_in: totals.cached_in.saturating_add(step.cached_in),
+                cache_write_in: totals.cache_write_in.saturating_add(step.cache_write_in),
                 output: totals.output.saturating_add(step.output),
             };
             if *source == UsageSource::Unconfirmed && summed.uncached_in > 60_000 {
@@ -168,6 +173,7 @@ impl CliEventSink {
                 UsageSource::Cumulative => UsageTotals {
                     uncached_in: summed.uncached_in.max(uncached_in),
                     cached_in: summed.cached_in.max(cached_in),
+                    cache_write_in: summed.cache_write_in.max(cache_write_in),
                     output: summed.output.max(output),
                 },
                 UsageSource::Unconfirmed | UsageSource::Unknown => summed,
@@ -178,8 +184,13 @@ impl CliEventSink {
         self.usage_lines.fetch_add(1, Ordering::Relaxed);
         self.close_open_line();
         println!(
-            "[usage] step +{}/+{} (total in={} cached={} out={})",
-            step.uncached_in, step.output, total.uncached_in, total.cached_in, total.output
+            "[usage] step +{}/+{} (total in={} cached={} write={} out={})",
+            step.uncached_in,
+            step.output,
+            total.uncached_in,
+            total.cached_in,
+            total.cache_write_in,
+            total.output
         );
     }
 }
@@ -230,8 +241,9 @@ impl EventSink for CliEventSink {
             AgentEvent::UsageUpdated {
                 uncached_in,
                 cached_in,
+                cache_write_in,
                 output,
-            } => self.report_usage(uncached_in, cached_in, output),
+            } => self.report_usage(uncached_in, cached_in, cache_write_in, output),
             AgentEvent::ApprovalRequired {
                 id,
                 command,
@@ -321,6 +333,7 @@ mod tests {
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 1,
             cached_in: 2,
+            cache_write_in: 0,
             output: 3,
         });
         sink.emit(AgentEvent::StepError {
@@ -338,11 +351,13 @@ mod tests {
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 1_351,
             cached_in: 0,
+            cache_write_in: 0,
             output: 66,
         });
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 678,
             cached_in: 0,
+            cache_write_in: 0,
             output: 45,
         });
         assert_eq!(sink.usage_totals(), (2_029, 0, 111));
@@ -352,11 +367,13 @@ mod tests {
         cumulative.emit(AgentEvent::UsageUpdated {
             uncached_in: 12_000,
             cached_in: 4_000,
+            cache_write_in: 0,
             output: 300,
         });
         cumulative.emit(AgentEvent::UsageUpdated {
             uncached_in: 13_100,
             cached_in: 5_200,
+            cache_write_in: 0,
             output: 345,
         });
         assert_eq!(cumulative.usage_totals(), (13_100, 5_200, 345));

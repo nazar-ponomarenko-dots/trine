@@ -45,9 +45,15 @@ pub fn continuation_hint(
                 format!("\nLast words of the cut reply: …{tail}")
             }
         ),
-        _ => format!(
+        _ if tail.trim().is_empty() => format!(
             "Your previous reply was empty (continuation {attempt}/{MAX_CONTINUATIONS}). \
              Either call the next tool or state the final result explicitly."
+        ),
+        _ => format!(
+            "Your previous reply was cut off before its closing block was complete \
+             (continuation {attempt}/{MAX_CONTINUATIONS}). Continue exactly where you stopped, \
+             but keep this reply short. Do not repeat what you already wrote.\n\
+             Last words of the cut reply: …{tail}"
         ),
     }
 }
@@ -91,10 +97,7 @@ pub async fn request_tool_approval(
         }
         "edit" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            (
-                format!("edit {path}"),
-                Some(edit_preview(args)),
-            )
+            (format!("edit {path}"), Some(edit_preview(args)))
         }
         _ => (tool.to_string(), None),
     };

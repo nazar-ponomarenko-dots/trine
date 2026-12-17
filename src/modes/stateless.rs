@@ -14,9 +14,7 @@ use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
 use crate::core::model_profiles::{ModelProfile, resolve_model_profile};
 use crate::core::transcript::JsonlTranscript;
-use crate::core::types::{
-    Message, ProviderError, ProviderErrorKind, StopReason, ToolCall, Usage,
-};
+use crate::core::types::{Message, ProviderError, ProviderErrorKind, StopReason, ToolCall, Usage};
 use crate::memory::MemoryStore;
 use crate::modes::loop_basic::{default_system_prompt, prepare_arguments, summarize};
 use crate::modes::outcome::RunOutcome;
@@ -70,9 +68,7 @@ impl StepBudget {
         let tools_tokens = if schemaless {
             0
         } else {
-            crate::core::context::estimate_tokens(
-                &serde_json::to_string(tools).unwrap_or_default(),
-            )
+            crate::core::context::estimate_tokens(&serde_json::to_string(tools).unwrap_or_default())
         };
         let window_tokens = config
             .num_ctx
@@ -170,9 +166,7 @@ pub fn auto_stateless_policy(signals: AutoPolicySignals<'_>) -> StatelessProfile
     // The user's class choice is the strongest signal available.
     match signals.model_class {
         Some(ModelClass::Weak) => return StatelessProfile::Guided,
-        Some(ModelClass::Strong | ModelClass::Frontier)
-            if signals.context_window >= 64_000 =>
-        {
+        Some(ModelClass::Strong | ModelClass::Frontier) if signals.context_window >= 64_000 => {
             return StatelessProfile::Free;
         }
         _ => {}
@@ -270,6 +264,8 @@ pub struct StatelessConfig {
     /// User-picked capability class; fills profile fields when no explicit
     /// override matches.
     pub model_class: Option<crate::core::model_profiles::ModelClass>,
+    /// Budget-aware pruning of old packet slices.
+    pub prune_tool_results: bool,
 }
 
 impl StatelessConfig {
@@ -293,6 +289,7 @@ impl StatelessConfig {
             reserve_output_tokens: 4_096,
             model_profiles: HashMap::new(),
             model_class: None,
+            prune_tool_results: true,
         }
     }
 }
@@ -436,9 +433,7 @@ pub async fn run_stateless_loop_with_memory(
                 .unwrap_or_else(|| config.model.clone());
             if active != budget.model {
                 sink.emit(AgentEvent::StepError {
-                    message: format!(
-                        "active model -> {active}; recomputing the packet budget"
-                    ),
+                    message: format!("active model -> {active}; recomputing the packet budget"),
                 });
                 budget = StepBudget::resolve(config, provider, &active, &tools);
                 budget_level = 0;
@@ -477,6 +472,15 @@ pub async fn run_stateless_loop_with_memory(
                         limits.recent_prompt_chars,
                     ));
                 }
+                // Budget-aware pruning: skeletonize bulky old slices before
+                // the assembler has to drop them whole.
+                if config.prune_tool_results {
+                    crate::core::prune::prune_slices(
+                        &mut slices,
+                        &crate::core::prune::PrunePolicy::default(),
+                        budget_tokens,
+                    );
+                }
                 let packet = ContextAssembler::new(config.budget).assemble_with_tokens(
                     &budget.header,
                     &ledger,
@@ -484,24 +488,28 @@ pub async fn run_stateless_loop_with_memory(
                     &directive,
                     budget_tokens,
                 );
-                sink.emit(AgentEvent::ContextStats(
-                    packet.context_stats(step_id, budget.window_tokens, budget_level),
-                ));
+                sink.emit(AgentEvent::ContextStats(packet.context_stats(
+                    step_id,
+                    budget.window_tokens,
+                    budget_level,
+                )));
                 let mut request = packet.into_provider_request(
                     budget.model.clone(),
                     tools.clone(),
                     budget.schemaless,
                 );
                 request.temperature = config.temperature;
+                // Keep the provider cache warm across steps: the routing key
+                // is the session, not the epoch or step.
+                request.prompt_cache_key = Some(crate::core::prompt_cache::prompt_cache_key(
+                    ledger.task_id.as_str(),
+                ));
                 // Only local runtimes accept the Ollama `options.num_ctx`
                 // field; there it pins the context window the profile chose.
                 request.num_ctx = config.num_ctx.or_else(|| {
-                    provider.is_local().then(|| {
-                        budget
-                            .profile
-                            .context_window
-                            .min(u32::MAX as usize) as u32
-                    })
+                    provider
+                        .is_local()
+                        .then(|| budget.profile.context_window.min(u32::MAX as usize) as u32)
                 });
                 // The reply cap must fit inside the reserve that
                 // `peak_budget` already subtracted from the window;
@@ -527,8 +535,7 @@ pub async fn run_stateless_loop_with_memory(
                             {
                                 budget_level -= 1;
                                 ok_steps_at_level = 0;
-                                let restored =
-                                    degrade_budget(budget.peak_budget, budget_level);
+                                let restored = degrade_budget(budget.peak_budget, budget_level);
                                 sink.emit(AgentEvent::StepError {
                                     message: format!(
                                         "no overflow for {BUDGET_RECOVER_AFTER_STEPS} steps; restoring the packet budget to ~{restored} tokens"
@@ -541,11 +548,9 @@ pub async fn run_stateless_loop_with_memory(
                         sink.emit(AgentEvent::StepCompleted);
                         if reply.usage != Usage::default() {
                             sink.emit(AgentEvent::UsageUpdated {
-                                uncached_in: reply
-                                    .usage
-                                    .input_tokens
-                                    .saturating_sub(reply.usage.cached_input_tokens),
+                                uncached_in: reply.usage.uncached_input_tokens(),
                                 cached_in: reply.usage.cached_input_tokens,
+                                cache_write_in: reply.usage.cache_write_tokens,
                                 output: reply.usage.output_tokens,
                             });
                         }
@@ -562,7 +567,18 @@ pub async fn run_stateless_loop_with_memory(
                         }
 
                         match classify(&reply, budget.schemaless, &parser) {
-                            Reply::Calls(calls) => {
+                            Reply::Calls { calls, notice } => {
+                                if let Some(notice) = notice {
+                                    sink.emit(AgentEvent::StepError {
+                                        message: format!(
+                                            "truncated reply: dropped incomplete trailing block ({notice}); continuing with the complete actions"
+                                        ),
+                                    });
+                                    carry_hint = Some(
+                                        "Your previous reply was cut off by the output limit; the incomplete trailing block was dropped after the completed actions. Continue after the tool results."
+                                            .to_string(),
+                                    );
+                                }
                                 break StepDecision::Calls {
                                     calls,
                                     text: reply.text.clone(),
@@ -660,6 +676,17 @@ pub async fn run_stateless_loop_with_memory(
 
             match decision {
                 StepDecision::Finished(text) => {
+                    if crate::core::loop_guard::is_repetition_dominated(&text) {
+                        sink.emit(AgentEvent::StepError {
+                            message:
+                                "assistant reply degenerated into repetition; abandoning the turn"
+                                    .to_string(),
+                        });
+                        sink.emit(AgentEvent::TurnFinished);
+                        break 'run Ok(RunOutcome::Aborted {
+                            reason: "assistant reply was repetition-dominated".to_string(),
+                        });
+                    }
                     if config.structured && ledger.plan.is_empty() {
                         let items = parse_plan(&text);
                         if !items.is_empty() {
@@ -910,7 +937,8 @@ struct StepMemory {
 impl StepMemory {
     fn slices_for(&self, step: usize) -> Vec<ContextSlice> {
         let mut slices = self.ephemeral.clone();
-        if step <= PREFETCH_MAX_STEP && self.recent_reads.is_empty() && self.working_set.is_empty() {
+        if step <= PREFETCH_MAX_STEP && self.recent_reads.is_empty() && self.working_set.is_empty()
+        {
             for slice in &self.prefetch {
                 if !slices.contains(slice) {
                     slices.push(slice.clone());
@@ -1064,7 +1092,11 @@ impl StepMemory {
     }
 }
 
-fn reread_file_slice(root: &Path, path: &str, previous: Option<(usize, usize)>) -> Option<ContextSlice> {
+fn reread_file_slice(
+    root: &Path,
+    path: &str,
+    previous: Option<(usize, usize)>,
+) -> Option<ContextSlice> {
     let full = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
@@ -1119,10 +1151,8 @@ fn progress_digest(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for token in text.split_whitespace() {
-        let is_duration = token.ends_with("ms")
-            && token[..token.len() - 2]
-                .chars()
-                .all(|c| c.is_ascii_digit());
+        let is_duration =
+            token.ends_with("ms") && token[..token.len() - 2].chars().all(|c| c.is_ascii_digit());
         if is_duration { "<ms>" } else { token }.hash(&mut hasher);
     }
     hasher.finish()
@@ -1142,7 +1172,11 @@ enum StepDecision {
 }
 
 enum Reply {
-    Calls(Vec<ToolCall>),
+    Calls {
+        calls: Vec<ToolCall>,
+        /// Set when a trailing incomplete text-protocol block was dropped.
+        notice: Option<String>,
+    },
     Finished(String),
     /// The reply was cut off by the output limit or came back empty: the model
     /// did not actually finish, so the turn must not end here.
@@ -1163,17 +1197,37 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
             Ok(parsed) => {
                 let calls = parsed.tool_calls();
                 if calls.is_empty() {
-                    Reply::Finished(parsed.done.unwrap_or_default())
+                    if let Some(done) = parsed.done {
+                        Reply::Finished(done)
+                    } else if parsed.truncated.is_some()
+                        || reply.stop_reason == StopReason::MaxTokens
+                    {
+                        Reply::Incomplete
+                    } else {
+                        Reply::Malformed
+                    }
                 } else {
-                    Reply::Calls(calls)
+                    Reply::Calls {
+                        calls,
+                        notice: parsed.truncated,
+                    }
                 }
             }
-            Err(TextParseError::MalformedOutput) => Reply::Malformed,
+            Err(TextParseError::MalformedOutput) => {
+                if reply.stop_reason == StopReason::MaxTokens {
+                    Reply::Incomplete
+                } else {
+                    Reply::Malformed
+                }
+            }
         };
     }
     let calls = collect_tool_calls(&reply.message);
     if !calls.is_empty() {
-        return Reply::Calls(calls);
+        return Reply::Calls {
+            calls,
+            notice: None,
+        };
     }
     if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
         Reply::Incomplete
@@ -1212,12 +1266,22 @@ async fn stream_step(
         }
     }
 
-    let Some((stop_reason, message)) = terminal else {
+    let Some((stop_reason, mut message)) = terminal else {
         return Err(ProviderError::new(
             ProviderErrorKind::TransportBroken,
             "stateless provider stream ended without a terminal event",
         ));
     };
+    let gate = crate::core::reliability::completion_gate(&mut message, stop_reason);
+    let stop_reason = gate.stop_reason;
+    if !gate.dropped.is_empty() {
+        sink.emit(AgentEvent::StepError {
+            message: format!(
+                "output limit reached; dropped incomplete trailing tool call(s): {}",
+                gate.dropped.join(", ")
+            ),
+        });
+    }
     let final_text = if text.trim().is_empty() {
         message_text(&message)
     } else {
@@ -1420,11 +1484,7 @@ fn update_state(
     }
 }
 
-fn remember(
-    observations: &mut Vec<ContextSlice>,
-    slice: ContextSlice,
-    max_observations: usize,
-) {
+fn remember(observations: &mut Vec<ContextSlice>, slice: ContextSlice, max_observations: usize) {
     observations.push(slice);
     while observations.len() > max_observations {
         let index = observations
@@ -1579,7 +1639,11 @@ fn prefetch_memory(
 fn retrieval_query(ledger: &StateLedger) -> String {
     let mut parts: Vec<String> = remaining_plan_lines(ledger);
     if let Some(last) = ledger.failed_attempts.last() {
-        parts.push(format!("{} {}", last.summary.trim(), last.error_tail.trim()));
+        parts.push(format!(
+            "{} {}",
+            last.summary.trim(),
+            last.error_tail.trim()
+        ));
     }
     for note in ledger.touched_files.iter().rev().take(3) {
         parts.push(note.path.clone());
@@ -1802,6 +1866,7 @@ fn message_text(message: &Message) -> String {
 fn accumulate(total: &mut Usage, step: &Usage) {
     total.input_tokens += step.input_tokens;
     total.cached_input_tokens += step.cached_input_tokens;
+    total.cache_write_tokens += step.cache_write_tokens;
     total.output_tokens += step.output_tokens;
     total.thinking_tokens += step.thinking_tokens;
 }
@@ -1948,7 +2013,10 @@ mod tests {
     #[test]
     fn retrieval_query_combines_plan_error_and_touched_files() {
         let mut ledger = StateLedger::new("t", "fix the parser");
-        set_plan(&mut ledger, vec!["read src/lib.rs".into(), "fix the bug".into()]);
+        set_plan(
+            &mut ledger,
+            vec!["read src/lib.rs".into(), "fix the bug".into()],
+        );
         ledger.record_failed_attempt(3, "`cargo test` failed".to_string(), "E0308 mismatched");
         ledger.record_touched_file("src/lib.rs", "edited");
         ledger.record_touched_file("src/main.rs", "edited");
@@ -2196,7 +2264,14 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 1, &call, &outcome);
+        update_state(
+            &mut ledger,
+            &mut memory,
+            std::path::Path::new("/nonexistent"),
+            1,
+            &call,
+            &outcome,
+        );
         assert_eq!(ledger.verification_status, VerifyStatus::Passed);
         assert_eq!(ledger.verification_command.as_deref(), Some("cargo test"));
         let rendered = ledger.render_compact();
@@ -2256,7 +2331,14 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 1, &bash_call, &bash_outcome);
+        update_state(
+            &mut ledger,
+            &mut memory,
+            std::path::Path::new("/nonexistent"),
+            1,
+            &bash_call,
+            &bash_outcome,
+        );
         assert!(
             memory
                 .slices_for(2)
@@ -2318,7 +2400,14 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), 2, &edit, &edit_outcome);
+        update_state(
+            &mut ledger,
+            &mut memory,
+            std::path::Path::new("/nonexistent"),
+            2,
+            &edit,
+            &edit_outcome,
+        );
         assert!(
             memory.recent_reads.is_empty(),
             "stale LINE#HASH must never survive an edit: {:?}",
@@ -2418,7 +2507,8 @@ mod tests {
             "packet collapsed to {} tokens",
             budget.peak_budget
         );
-    }    #[test]
+    }
+    #[test]
     fn step_budget_resolves_per_model_with_overrides() {
         let mut config = StatelessConfig::new("gpt-4o", "/tmp");
         config.model_profiles.insert(
@@ -2665,7 +2755,10 @@ mod tests {
         .expect("loop must return an outcome");
         match outcome {
             RunOutcome::Aborted { reason } => {
-                assert!(reason.contains("no progress"), "unexpected reason: {reason}");
+                assert!(
+                    reason.contains("no progress"),
+                    "unexpected reason: {reason}"
+                );
             }
             other => panic!("expected Aborted, got {other:?}"),
         }
@@ -2901,7 +2994,14 @@ mod tests {
         let mut sizes = Vec::new();
         for step in 1..=10usize {
             memory.ephemeral.clear();
-            update_state(&mut ledger, &mut memory, std::path::Path::new("/nonexistent"), step as u32, &call, &outcome);
+            update_state(
+                &mut ledger,
+                &mut memory,
+                std::path::Path::new("/nonexistent"),
+                step as u32,
+                &call,
+                &outcome,
+            );
             let packet = ContextAssembler::new(BudgetProfile::Balanced).assemble(
                 "HEADER",
                 &ledger,
@@ -2966,10 +3066,7 @@ mod tests {
         };
         assert_eq!(auto_stateless_policy(signals(false, true, 200_000)), Free);
         // A narrow window needs guided packing even for a strong model.
-        assert_eq!(
-            auto_stateless_policy(signals(false, true, 16_000)),
-            Guided
-        );
+        assert_eq!(auto_stateless_policy(signals(false, true, 16_000)), Guided);
         // No prompt cache means every step re-sends everything.
         assert_eq!(
             auto_stateless_policy(signals(false, false, 100_000)),
@@ -2988,11 +3085,23 @@ mod tests {
             model_class: Some(class),
         };
         use crate::core::model_profiles::ModelClass;
-        assert_eq!(auto_stateless_policy(classed(ModelClass::Weak, 128_000)), Guided);
-        assert_eq!(auto_stateless_policy(classed(ModelClass::Strong, 128_000)), Free);
-        assert_eq!(auto_stateless_policy(classed(ModelClass::Frontier, 1_000_000)), Free);
+        assert_eq!(
+            auto_stateless_policy(classed(ModelClass::Weak, 128_000)),
+            Guided
+        );
+        assert_eq!(
+            auto_stateless_policy(classed(ModelClass::Strong, 128_000)),
+            Free
+        );
+        assert_eq!(
+            auto_stateless_policy(classed(ModelClass::Frontier, 1_000_000)),
+            Free
+        );
         // A strong model on a tiny window still needs guided packing.
-        assert_eq!(auto_stateless_policy(classed(ModelClass::Strong, 16_000)), Guided);
+        assert_eq!(
+            auto_stateless_policy(classed(ModelClass::Strong, 16_000)),
+            Guided
+        );
     }
 
     #[tokio::test]
@@ -3154,7 +3263,14 @@ mod tests {
             is_error: false,
             file_diff: None,
         };
-        update_state(&mut ledger, &mut memory, dir.path(), 2, &edit, &edit_outcome);
+        update_state(
+            &mut ledger,
+            &mut memory,
+            dir.path(),
+            2,
+            &edit,
+            &edit_outcome,
+        );
 
         let rendered = memory
             .slices_for(2)

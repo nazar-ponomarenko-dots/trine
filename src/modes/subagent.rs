@@ -129,7 +129,10 @@ impl SubagentExecutor {
             };
             let brief = OracleBrief::new(
                 OracleTaskKind::Plan,
-                format!("Subagent task (answer directly, no tools):\n{}", spec.prompt),
+                format!(
+                    "Subagent task (answer directly, no tools):\n{}",
+                    spec.prompt
+                ),
             );
             let answer = oracle
                 .ask_blocking(&brief)
@@ -194,18 +197,15 @@ impl SubagentExecutor {
                 .map_err(|error| error.to_string())
             }
             "hybrid" => {
-                let mut config = crate::modes::hybrid::HybridConfig::new(
-                    model.clone(),
-                    &self.workspace,
-                )
-                .with_max_steps(max_steps)
-                .with_epoch_percent(spec.epoch_percent.unwrap_or(
-                    crate::modes::hybrid::DEFAULT_EPOCH_PERCENT,
-                ));
-                config.system_prompt = Some(format!(
-                    "{prompt}{}",
-                    crate::modes::hybrid::HYBRID_SUFFIX
-                ));
+                let mut config =
+                    crate::modes::hybrid::HybridConfig::new(model.clone(), &self.workspace)
+                        .with_max_steps(max_steps)
+                        .with_epoch_percent(
+                            spec.epoch_percent
+                                .unwrap_or(crate::modes::hybrid::DEFAULT_EPOCH_PERCENT),
+                        );
+                config.system_prompt =
+                    Some(format!("{prompt}{}", crate::modes::hybrid::HYBRID_SUFFIX));
                 config.model_profiles = crate::core::config::Config::load().model_profiles;
                 config.model_class = model_class;
                 crate::modes::hybrid::run_hybrid_loop(
@@ -222,14 +222,12 @@ impl SubagentExecutor {
                 .map_err(|error| error.to_string())
             }
             _ => {
-                let mut config = crate::modes::stateless::StatelessConfig::new(
-                    model.clone(),
-                    &self.workspace,
-                );
+                let mut config =
+                    crate::modes::stateless::StatelessConfig::new(model.clone(), &self.workspace);
                 config.max_steps = max_steps;
-                config.system_prompt = Some(
-                    crate::modes::stateless::stateless_header_from(prompt, false),
-                );
+                config.system_prompt = Some(crate::modes::stateless::stateless_header_from(
+                    prompt, false,
+                ));
                 config.model_profiles = crate::core::config::Config::load().model_profiles;
                 config.model_class = model_class;
                 config.oracle = self.oracle.clone();

@@ -1,4 +1,9 @@
-use std::io::{BufWriter, Write};
+//! JSONL session transcript and replay.
+//!
+//! The on-disk format, parsing, truncation and replay budget live in the
+//! shared C core (`colo-core/src/trine-transcript.c`); this module keeps the
+//! public Rust API and converts entries into trine's `Message`/`Usage` types.
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -16,34 +21,36 @@ pub struct TranscriptEntry {
     pub usage: Option<Usage>,
 }
 
-fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+fn usage_array(usage: &Usage) -> [u64; 5] {
+    [
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.cache_write_tokens,
+        usage.output_tokens,
+        usage.thinking_tokens,
+    ]
+}
+
+fn usage_from_array(values: [u64; 5]) -> Usage {
+    Usage {
+        input_tokens: values[0],
+        cached_input_tokens: values[1],
+        cache_write_tokens: values[2],
+        output_tokens: values[3],
+        thinking_tokens: values[4],
+    }
 }
 
 pub struct TranscriptLogger {
     path: PathBuf,
-    writer: BufWriter<std::fs::File>,
 }
 
 pub type JsonlTranscript = TranscriptLogger;
 
 impl TranscriptLogger {
     pub fn new(session_id: &str, dir: &Path) -> Result<Self, std::io::Error> {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let path = dir.join(format!("{}.jsonl", session_id));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        Ok(Self {
-            path,
-            writer: BufWriter::new(file),
-        })
+        let path = colo_core_sys::transcript_prepare(session_id, dir)?;
+        Ok(Self { path })
     }
 
     pub fn path(&self) -> &Path {
@@ -51,11 +58,15 @@ impl TranscriptLogger {
     }
 
     pub fn read_entries(&self) -> Vec<TranscriptEntry> {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
+        colo_core_sys::transcript_read_entries(&self.path)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(ts, role, content, usage)| TranscriptEntry {
+                ts,
+                role,
+                content,
+                usage: usage.map(usage_from_array),
+            })
             .collect()
     }
 
@@ -65,82 +76,25 @@ impl TranscriptLogger {
         content: &str,
         usage: Option<Usage>,
     ) -> Result<(), std::io::Error> {
-        let entry = TranscriptEntry {
-            ts: unix_now_secs(),
-            role: role.to_string(),
-            content: content.to_string(),
-            usage,
-        };
-        let mut line = serde_json::to_string(&entry)?;
-        line.push('\n');
-        self.writer.write_all(line.as_bytes())?;
-        self.writer.flush()?;
-        Ok(())
+        colo_core_sys::transcript_log(&self.path, role, content, usage.as_ref().map(usage_array))
     }
 }
 
 pub fn truncate_before_last_user(path: &Path) -> std::io::Result<usize> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(0);
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    let Some(keep) = lines.iter().rposition(|line| {
-        serde_json::from_str::<TranscriptEntry>(line)
-            .map(|entry| entry.role == "user")
-            .unwrap_or(false)
-    }) else {
-        return Ok(0);
-    };
-    let removed = lines.len() - keep;
-    let mut out = String::new();
-    for line in &lines[..keep] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    std::fs::write(path, out)?;
-    Ok(removed)
+    colo_core_sys::transcript_truncate_before_last_user(path)
 }
 
 pub fn replay_history(path: &Path, max_chars: usize) -> Vec<Message> {
-    let entries: Vec<TranscriptEntry> = match std::fs::read_to_string(path) {
-        Ok(text) => text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    let mut picked: Vec<TranscriptEntry> = Vec::new();
-    let mut budget = max_chars;
-    for entry in entries.iter().rev() {
-        let role = entry.role.as_str();
-        if (role == "user" || role == "assistant") && !entry.content.trim().is_empty() {
-            let chars = entry.content.chars().count();
-            if chars > budget {
-                break;
-            }
-            budget -= chars;
-            picked.push(entry.clone());
-        }
-    }
-    picked.reverse();
-    while picked
-        .first()
-        .map(|e| e.role.as_str() != "user")
-        .unwrap_or(false)
-    {
-        picked.remove(0);
-    }
-    picked
+    colo_core_sys::transcript_replay_history(path, max_chars)
+        .unwrap_or_default()
         .into_iter()
-        .map(|entry| Message {
-            role: if entry.role == "user" {
+        .map(|(role, content)| Message {
+            role: if role == "user" {
                 Role::User
             } else {
                 Role::Assistant
             },
-            content: vec![ContentBlock::Text {
-                text: entry.content,
-            }],
+            content: vec![ContentBlock::Text { text: content }],
             tool_calls: None,
         })
         .collect()
@@ -249,6 +203,7 @@ mod tests {
             Some(Usage {
                 input_tokens: 3,
                 cached_input_tokens: 0,
+                cache_write_tokens: 0,
                 output_tokens: 1,
                 thinking_tokens: 0,
             }),
@@ -263,5 +218,9 @@ mod tests {
         assert!(first.usage.is_none());
         let second: TranscriptEntry = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second.usage.unwrap().input_tokens, 3);
+        // read_entries parses the same file through the C core.
+        let entries = log.read_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].usage.as_ref().unwrap().output_tokens, 1);
     }
 }

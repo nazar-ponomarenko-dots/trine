@@ -20,6 +20,10 @@ pub struct TextProtocolResponse {
     pub thought: Option<String>,
     pub actions: Vec<ContentBlock>,
     pub done: Option<String>,
+    /// Set when the reply ended inside an unclosed `<trine_action>` or
+    /// `<trine_done>` block. Complete preceding actions are preserved and
+    /// the incomplete trailing block is dropped (completion gate).
+    pub truncated: Option<String>,
 }
 
 impl TextProtocolResponse {
@@ -57,8 +61,9 @@ impl TextActionParser {
     pub fn parse(&self, text: &str) -> Result<TextProtocolResponse, TextParseError> {
         let thought = find_tag_body(text, "trine_thought");
         let mut actions = Vec::new();
+        let (blocks, mut truncated) = find_action_blocks(text);
 
-        for (index, attrs, body) in find_action_blocks(text) {
+        for (index, attrs, body) in blocks {
             let Some(tool) = attrs.get("tool").filter(|tool| !tool.trim().is_empty()) else {
                 return Err(TextParseError::MalformedOutput);
             };
@@ -74,6 +79,9 @@ impl TextActionParser {
         }
 
         let done = find_tag_body(text, "trine_done").map(|body| body.trim().to_string());
+        if done.is_none() && text.contains("<trine_done") && !text.contains("</trine_done>") {
+            truncated.get_or_insert_with(|| "unclosed <trine_done> block".to_string());
+        }
 
         if actions.is_empty() {
             match done {
@@ -81,6 +89,13 @@ impl TextActionParser {
                     thought,
                     actions,
                     done: Some(report),
+                    truncated,
+                }),
+                None if truncated.is_some() => Ok(TextProtocolResponse {
+                    thought,
+                    actions,
+                    done: None,
+                    truncated,
                 }),
                 None => Err(TextParseError::MalformedOutput),
             }
@@ -89,6 +104,7 @@ impl TextActionParser {
                 thought,
                 actions,
                 done: None,
+                truncated,
             })
         }
     }
@@ -135,27 +151,56 @@ fn find_tag_body(text: &str, tag: &str) -> Option<String> {
     Some(strip_fences(&text[start..end]))
 }
 
-fn find_action_blocks(text: &str) -> Vec<(usize, BTreeMap<String, String>, &str)> {
+fn find_action_open(text: &str) -> Option<usize> {
+    const OPEN: &str = "<trine_action";
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find(OPEN) {
+        let absolute = offset + pos;
+        let after = absolute + OPEN.len();
+        let boundary = text[after..]
+            .chars()
+            .next()
+            .map(|c| c.is_whitespace() || c == '>')
+            .unwrap_or(true);
+        if boundary {
+            return Some(absolute);
+        }
+        offset = after;
+    }
+    None
+}
+
+type ActionBlock<'a> = (usize, BTreeMap<String, String>, &'a str);
+type ActionBlocks<'a> = (Vec<ActionBlock<'a>>, Option<String>);
+
+fn find_action_blocks(text: &str) -> ActionBlocks<'_> {
     const OPEN: &str = "<trine_action";
     const CLOSE: &str = "</trine_action>";
     let mut blocks = Vec::new();
     let mut rest = text;
     let mut index = 0usize;
-    while let Some(start) = rest.find(OPEN) {
+    let mut truncated = None;
+    while let Some(start) = find_action_open(rest) {
         let after_open = &rest[start + OPEN.len()..];
         let Some(tag_end) = after_open.find('>') else {
+            truncated = Some("unclosed <trine_action tag".to_string());
             break;
         };
         let attrs = parse_attrs(&after_open[..tag_end]);
+        let tool = attrs
+            .get("tool")
+            .cloned()
+            .unwrap_or_else(|| "?".to_string());
         let after_tag = &after_open[tag_end + 1..];
         let Some(close_at) = after_tag.find(CLOSE) else {
+            truncated = Some(format!("unclosed <trine_action tool=\"{tool}\"> block"));
             break;
         };
         blocks.push((index, attrs, after_tag[..close_at].trim()));
         index += 1;
         rest = &after_tag[close_at + CLOSE.len()..];
     }
-    blocks
+    (blocks, truncated)
 }
 
 fn strip_fences(body: &str) -> String {
@@ -318,11 +363,122 @@ The typo is on line 1.
     }
 
     #[test]
+    fn drops_unclosed_trailing_action_and_names_it() {
+        let text = "<trine_action tool=\"read\">{\"path\":\"a.rs\"}</trine_action>\n<trine_action tool=\"write\">{\"path\":\"b.rs\",\"content\":\"hal";
+        let response = TextActionParser::new().parse(text).unwrap();
+        assert_eq!(calls(&response).len(), 1);
+        assert_eq!(calls(&response)[0].name, "read");
+        let note = response.truncated.expect("truncation must be reported");
+        assert!(note.contains("write"), "{note}");
+    }
+
+    #[test]
+    fn unclosed_done_is_reported_as_truncated() {
+        let response = TextActionParser::new()
+            .parse("<trine_done>almost done")
+            .unwrap();
+        assert!(response.actions.is_empty());
+        assert!(response.done.is_none());
+        assert!(response.truncated.is_some());
+    }
+
+    #[test]
     fn path_attribute_fills_missing_path_only() {
         let text = r#"<trine_action tool="read" path="b.rs">{"start_line": 3}</trine_action>"#;
         let response = TextActionParser::new().parse(text).unwrap();
         let args = &calls(&response)[0].arguments;
         assert_eq!(args["path"], "b.rs");
         assert_eq!(args["start_line"], 3);
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() as usize) % n
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_random_protocol_text_never_panics() {
+        let pieces = [
+            "<trine_action",
+            " tool=\"read\"",
+            " tool=\"edit\"",
+            " tool=edit",
+            " path=\"a.rs\"",
+            ">",
+            "</trine_action>",
+            "<trine_thought>",
+            "</trine_thought>",
+            "<trine_done>",
+            "</trine_done>",
+            "\x60\x60\x60",
+            "{\"path\":\"a.rs\"}",
+            "[{\"op\":\"replace\",\"start\":\"1#AB\",\"content\":\"x\"}]",
+            "{",
+            "}",
+            "[",
+            "]",
+            "not json",
+            "\n",
+            " ",
+            "Привет 🚀",
+        ];
+        let mut rng = FuzzRng(0x243F_6A88_85A3_08D3);
+        for _ in 0..400 {
+            let count = rng.below(30);
+            let mut text = String::new();
+            for _ in 0..count {
+                text.push_str(pieces[rng.below(pieces.len())]);
+            }
+            if let Ok(response) = TextActionParser::new().parse(&text)
+                && let Some(note) = response.truncated
+            {
+                assert!(!note.trim().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_generated_action_streams_preserve_complete_prefix() {
+        let mut rng = FuzzRng(0x1319_8A2E_0370_7344);
+        for _ in 0..120 {
+            let count = 1 + rng.below(5);
+            let mut text = String::new();
+            for index in 0..count {
+                if rng.below(2) == 0 {
+                    text.push_str(&format!(
+                        "<trine_action tool=\"read\" id=\"{index}\">{{\"path\":\"src/{index}.rs\"}}</trine_action>\n"
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "<trine_action tool=\"bash\">\n\x60\x60\x60json\n{{\"command\":\"echo {index}\"}}\n\x60\x60\x60\n</trine_action>\n"
+                    ));
+                }
+            }
+            let truncated = rng.below(3) == 0;
+            if truncated {
+                text.push_str("<trine_action tool=\"write\">{\"path\":\"b.rs\",\"content\":\"hal");
+            }
+            let response = TextActionParser::new()
+                .parse(&text)
+                .unwrap_or_else(|error| panic!("generated stream rejected: {error:?}\n{text}"));
+            assert_eq!(calls(&response).len(), count);
+            assert_eq!(response.truncated.is_some(), truncated);
+        }
     }
 }

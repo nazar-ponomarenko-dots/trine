@@ -80,6 +80,7 @@ impl FallbackPool {
             capabilities.tpm_limit = min_option(capabilities.tpm_limit, caps.tpm_limit);
             capabilities.supports_native_tools &= caps.supports_native_tools;
             capabilities.supports_prompt_cache &= caps.supports_prompt_cache;
+            capabilities.supports_native_compaction &= caps.supports_native_compaction;
             capabilities.supports_stream_options &= caps.supports_stream_options;
             capabilities.reasoning_dialect = ReasoningDialect::None;
         }
@@ -567,6 +568,7 @@ mod tests {
                 is_local: false,
                 supports_native_tools: true,
                 supports_prompt_cache: true,
+                supports_native_compaction: false,
                 reasoning_dialect: ReasoningDialect::None,
                 supports_stream_options: true,
             };
@@ -760,8 +762,14 @@ mod tests {
             first >= Duration::from_millis(1700) && first <= Duration::from_millis(2300),
             "first cooldown should be ~2s with jitter, got {first:?}"
         );
-        assert!(second > first, "second {second:?} should exceed first {first:?}");
-        assert!(third > second, "third {third:?} should exceed second {second:?}");
+        assert!(
+            second > first,
+            "second {second:?} should exceed first {first:?}"
+        );
+        assert!(
+            third > second,
+            "third {third:?} should exceed second {second:?}"
+        );
         assert!(
             backoff_delay(base, u32::MAX) <= MAX_PROVIDER_BACKOFF.mul_f64(1.15),
             "the cap must hold even after many failures"
@@ -774,7 +782,10 @@ mod tests {
         error.retry_after = Some(Duration::from_millis(1));
         let flaky = Arc::new(FakeProvider::new(
             "flaky",
-            vec![error, ProviderError::new(ProviderErrorKind::TransportBroken, "again")],
+            vec![
+                error,
+                ProviderError::new(ProviderErrorKind::TransportBroken, "again"),
+            ],
         ));
         let backup = Arc::new(FakeProvider::healthy("backup"));
         let pool = FallbackPool::new(vec![flaky, backup]);

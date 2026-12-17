@@ -44,6 +44,10 @@ globset = "0.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Общее C-ядро (colo-core) через тонкий FFI-мост.
+[dependencies.colo-core-sys]
+path = "colo-core-sys"
+
 # Опциональные зависимости для Срезов 3-4
 [dependencies.rusqlite]
 version = "0.40"

@@ -345,7 +345,10 @@ mod tests {
         assert_eq!(written, repo.join(".gitignore"));
         let text = std::fs::read_to_string(repo.join(".gitignore")).unwrap();
         assert!(text.contains(".trine/"));
-        assert!(text.contains("node_modules\n"), "missing trailing newline fixed");
+        assert!(
+            text.contains("node_modules\n"),
+            "missing trailing newline fixed"
+        );
 
         // A workspace inside the repo writes to the repo root .gitignore.
         let nested = repo.join("crates/app");
@@ -374,7 +377,15 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("code.txt"), "v1").unwrap();
         // A user repository that must stay untouched.
-        assert!(Command::new("git").arg("-C").arg(&ws).args(["init", "-q"]).status().unwrap().success());
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let mut ck = temp.checkpoints();
         let head = ck.ensure_repo(&ws).expect("repo ready");

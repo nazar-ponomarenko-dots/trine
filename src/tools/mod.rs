@@ -5,3 +5,4 @@ pub mod fs;
 pub mod hashline;
 pub mod snapshots;
 pub mod todo;
+pub mod tool_search;

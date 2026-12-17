@@ -9,6 +9,7 @@ pub use crate::core::model_profiles::ModelPricing;
 pub struct RunMetrics {
     pub uncached_in: u64,
     pub cached_in: u64,
+    pub cache_write_in: u64,
     pub output_tokens: u64,
     pub steps: usize,
     pub tool_calls: usize,
@@ -76,15 +77,18 @@ impl EventSink for MetricsEventSink {
                 AgentEvent::UsageUpdated {
                     uncached_in,
                     cached_in,
+                    cache_write_in,
                     output,
                 } => {
                     if self.cumulative_usage {
                         st.metrics.uncached_in = *uncached_in;
                         st.metrics.cached_in = *cached_in;
+                        st.metrics.cache_write_in = *cache_write_in;
                         st.metrics.output_tokens = *output;
                     } else {
                         st.metrics.uncached_in += *uncached_in;
                         st.metrics.cached_in += *cached_in;
+                        st.metrics.cache_write_in += *cache_write_in;
                         st.metrics.output_tokens += *output;
                     }
                 }
@@ -144,8 +148,10 @@ impl EventSink for MetricsEventSink {
                 AgentEvent::ContextStats(stats) => {
                     st.metrics.packet_samples += 1;
                     st.metrics.packet_tokens_sum += stats.packet_used_tokens as u64;
-                    st.metrics.peak_packet_tokens =
-                        st.metrics.peak_packet_tokens.max(stats.packet_used_tokens as u64);
+                    st.metrics.peak_packet_tokens = st
+                        .metrics
+                        .peak_packet_tokens
+                        .max(stats.packet_used_tokens as u64);
                     if stats.budget_level > 0 {
                         st.metrics.budget_degraded_steps += 1;
                     }
@@ -173,12 +179,14 @@ mod tests {
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 100,
             cached_in: 20,
+            cache_write_in: 0,
             output: 30,
         });
         sink.emit(AgentEvent::StepCompleted);
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 50,
             cached_in: 40,
+            cache_write_in: 0,
             output: 10,
         });
 
@@ -221,12 +229,14 @@ mod tests {
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 100,
             cached_in: 0,
+            cache_write_in: 0,
             output: 20,
         });
         sink.emit(AgentEvent::StepCompleted);
         sink.emit(AgentEvent::UsageUpdated {
             uncached_in: 250,
             cached_in: 50,
+            cache_write_in: 0,
             output: 45,
         });
         let m = sink.snapshot();

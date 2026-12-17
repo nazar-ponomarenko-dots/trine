@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub const HASH_ALPHABET: [u8; 16] = *b"ZPMQVRWSNKTXJBYH";
+#[cfg(test)]
 const HASH_SEED: u32 = 0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,18 +110,9 @@ pub enum HashlineError {
 }
 
 pub fn compute_line_hash(content: &str, line_number: usize) -> String {
-    let trimmed = content.trim_end_matches([' ', '\t', '\r']);
-    let hash_input: &str = if trimmed.is_empty() {
-        &line_number.to_string()
-    } else {
-        trimmed
-    };
-    let bytes = hash_input.as_bytes();
-    let h = xxhash_rust::xxh32::xxh32(bytes, HASH_SEED);
-    let b = h as u8;
-    let hi = (b >> 4) as usize;
-    let lo = (b & 0x0f) as usize;
-    format!("{}{}", HASH_ALPHABET[hi] as char, HASH_ALPHABET[lo] as char)
+    // The hash lives in the shared C core (`colo-core/src/trine-hashline.c`)
+    // so both harnesses agree on what an anchor means.
+    colo_core_sys::line_hash(content, line_number)
 }
 
 pub fn format_line(line_number: usize, content: &str) -> String {
@@ -780,7 +772,7 @@ impl<S: FileStore> HashlineEditor<S> {
                     applied_count += 1;
                 }
                 ResolvedOp::InsertBefore { target, content } => {
-                    let first_new = target - content.len() + 1;
+                    let first_new = target;
                     for (i, c) in content.iter().enumerate() {
                         diff.push(format!("+ {}", format_line(first_new + i, c)));
                     }
@@ -975,7 +967,7 @@ fn resolve_op(
             };
             let mut content = c;
             let mut auto_stripped = None;
-            if should_strip_echo(&content, &state.lines[t - 1], true) {
+            if t <= n && should_strip_echo(&content, &state.lines[t - 1], true) {
                 auto_stripped = Some(t);
                 content.pop();
             }
@@ -1021,6 +1013,46 @@ mod tests {
     fn empty_lines_get_line_seeded_hash() {
         assert_ne!(compute_line_hash("", 1), compute_line_hash("", 2));
         assert_ne!(compute_line_hash("   ", 1), compute_line_hash("   ", 2));
+    }
+
+    #[test]
+    fn c_hash_matches_the_rust_xxh32_reference() {
+        // The hash now lives in C; keep a Rust reference implementation in
+        // the test to prove the port is faithful for every shape.
+        fn reference(content: &str, line_number: usize) -> String {
+            let trimmed = content.trim_end_matches([' ', '\t', '\r']);
+            let input = if trimmed.is_empty() {
+                line_number.to_string()
+            } else {
+                trimmed.to_string()
+            };
+            let h = xxhash_rust::xxh32::xxh32(input.as_bytes(), HASH_SEED);
+            let b = h as u8;
+            format!(
+                "{}{}",
+                HASH_ALPHABET[(b >> 4) as usize] as char,
+                HASH_ALPHABET[(b & 0x0f) as usize] as char
+            )
+        }
+        let long = "x".repeat(300);
+        for line_number in 1..=40 {
+            for content in [
+                "",
+                " ",
+                "fn main() {}",
+                "let x = 1;   ",
+                "// комментарий",
+                "日本語のテキスト",
+                long.as_str(),
+                "\ttabbed\t",
+            ] {
+                assert_eq!(
+                    compute_line_hash(content, line_number),
+                    reference(content, line_number),
+                    "line {line_number}: {content:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1417,5 +1449,202 @@ mod tests {
         };
         let out = e.edit("src/t.rs", &[del]).unwrap();
         assert_eq!(out.applied_count, 1);
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() as usize) % n
+            }
+        }
+    }
+
+    #[test]
+    fn insert_before_many_lines_numbers_diff_without_underflow() {
+        let mut e = HashlineEditor::<MemoryStore>::with_memory();
+        e.store
+            .files
+            .insert("f.txt".to_string(), "one\ntwo\n".to_string());
+        e.mark_seen("f.txt", 1, 2);
+        let out = e
+            .edit(
+                "f.txt",
+                &[EditOp::InsertBefore {
+                    target: format_line(1, "one"),
+                    content: "a\nb\nc".to_string(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(e.store.files["f.txt"], "a\nb\nc\none\ntwo\n");
+        assert!(
+            out.diff.iter().any(|line| line.starts_with("+ 1#")),
+            "{:?}",
+            out.diff
+        );
+        assert!(
+            out.diff.iter().any(|line| line.starts_with("+ 3#")),
+            "{:?}",
+            out.diff
+        );
+    }
+
+    #[test]
+    fn fuzz_anchor_parsing_and_sanitize_never_panic() {
+        let pieces = [
+            "0",
+            "1",
+            "42",
+            "999999999999999999999999",
+            "-1",
+            "#",
+            "##",
+            "#ZP",
+            "7#",
+            "7#Z",
+            "7#ZP",
+            "7#ZZ",
+            "7#ZP:content",
+            "1#ZP:",
+            " 3#AB ",
+            "1|line",
+            "2|line",
+            "1#AB:2#CD:x",
+            "\r\n",
+            "\n",
+            "\t",
+            "Привет",
+            "\u{FEFF}",
+            "\u{0}",
+            "abc",
+            ":",
+            "|",
+        ];
+        let mut rng = FuzzRng(0xA409_3822_299F_31D0);
+        for _ in 0..500 {
+            let count = rng.below(12);
+            let mut input = String::new();
+            for _ in 0..count {
+                input.push_str(pieces[rng.below(pieces.len())]);
+            }
+            let _ = parse_anchor_lenient(&input);
+            let _ = parse_anchor(&input);
+            let _ = strip_anchor_prefix(&input);
+            let _ = sanitize_content(&input);
+            let _ = FileState::from_text(&input).to_text();
+        }
+    }
+
+    #[test]
+    fn fuzz_random_edits_never_panic_and_failed_edits_are_atomic() {
+        let mut rng = FuzzRng(0x082E_FA98_EC4E_6C89);
+        for case in 0..250 {
+            let line_count = rng.below(8);
+            let mut file = String::new();
+            for index in 0..line_count {
+                file.push_str(&format!("line {case} {index} v{}\n", rng.below(10)));
+            }
+            let original = file.clone();
+            let mut editor = HashlineEditor::<MemoryStore>::with_memory();
+            editor.store.files.insert("f.txt".to_string(), file.clone());
+            let state = FileState::from_text(&file);
+            let lines = state.lines.len();
+            if lines > 0 {
+                editor.mark_seen("f.txt", 1, lines);
+            }
+            editor.set_lenient(rng.below(2) == 0);
+
+            let op_count = rng.below(4);
+            let mut ops = Vec::new();
+            let random_anchor = |rng: &mut FuzzRng, lines: usize, state: &FileState| -> String {
+                if lines == 0 {
+                    return "1#ZP".to_string();
+                }
+                let line = 1 + rng.below(lines);
+                match rng.below(5) {
+                    0 => line.to_string(),
+                    1 => format!(
+                        "{}#{}",
+                        line,
+                        compute_line_hash(&state.lines[line - 1], line)
+                    ),
+                    2 => format!("{line}#ZZ"),
+                    3 => format!("{}#", line),
+                    4 => match rng.below(4) {
+                        0 => "garbage".to_string(),
+                        1 => "0#ZP".to_string(),
+                        2 => format!("{}#ZP", lines + 5),
+                        _ => "99999999999999999999999#AB".to_string(),
+                    },
+                    _ => unreachable!(),
+                }
+            };
+            for _ in 0..op_count {
+                let anchor = random_anchor(&mut rng, lines, &state);
+                let content = match rng.below(5) {
+                    0 => String::new(),
+                    1 => "x".to_string(),
+                    2 => "one\ntwo".to_string(),
+                    3 => "1#ZP:echoed".to_string(),
+                    _ => format!("value {}", rng.below(50)),
+                };
+                let op = match rng.below(4) {
+                    0 => {
+                        let end = if rng.below(2) == 0 {
+                            None
+                        } else {
+                            Some(random_anchor(&mut rng, lines, &state))
+                        };
+                        EditOp::Replace {
+                            start: anchor,
+                            end,
+                            content,
+                        }
+                    }
+                    1 => EditOp::InsertAfter {
+                        target: anchor,
+                        content,
+                    },
+                    2 => EditOp::InsertBefore {
+                        target: anchor,
+                        content,
+                    },
+                    _ => {
+                        let end = if rng.below(2) == 0 {
+                            None
+                        } else {
+                            Some(random_anchor(&mut rng, lines, &state))
+                        };
+                        EditOp::Delete { start: anchor, end }
+                    }
+                };
+                ops.push(op);
+            }
+            match editor.edit("f.txt", &ops) {
+                Ok(outcome) => {
+                    assert!(outcome.applied_count <= ops.len());
+                    assert!(editor.store.files.contains_key("f.txt"));
+                }
+                Err(_) => {
+                    assert_eq!(
+                        editor.store.files.get("f.txt").map(String::as_str),
+                        Some(original.as_str()),
+                        "failed edit mutated file in case {case}"
+                    );
+                }
+            }
+        }
     }
 }

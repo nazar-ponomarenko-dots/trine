@@ -63,6 +63,13 @@ pub struct HybridConfig {
     pub model_class: Option<crate::core::model_profiles::ModelClass>,
     /// AUTO: aggressively self-summarize and keep the epoch tiny.
     pub auto: bool,
+    /// Budget-aware pruning of old tool results before compaction.
+    pub prune_tool_results: bool,
+    /// Structured checkpoint instead of a free-form epoch summary.
+    pub checkpoint_compaction: bool,
+    /// Let a capable provider compact its own context when the request fits
+    /// the native-compaction branch.
+    pub native_compaction: bool,
 }
 
 impl HybridConfig {
@@ -82,6 +89,11 @@ impl HybridConfig {
             model_profiles: HashMap::new(),
             model_class: None,
             auto: false,
+            prune_tool_results: true,
+            checkpoint_compaction: true,
+            // Opt-in: providers that support it compact server-side, but the
+            // harness keeps its own threshold compaction by default.
+            native_compaction: false,
         }
     }
 
@@ -233,10 +245,8 @@ pub async fn run_hybrid_loop(
         config.model_class,
     );
     let window = config.effective_window(&profile);
-    let history = crate::core::transcript::replay_history(
-        transcript.path(),
-        replay_budget_chars(window),
-    );
+    let history =
+        crate::core::transcript::replay_history(transcript.path(), replay_budget_chars(window));
     let _ = transcript.log("user", prompt, None);
 
     let header = config
@@ -263,9 +273,7 @@ pub async fn run_hybrid_loop(
     let ledger = shared_ledger.get_or_insert_with(|| StateLedger::new(session_id, prompt));
     // Scale the ledger caps to the same window the epoch uses; otherwise a
     // frontier model keeps the tiny defaults meant for a local model.
-    ledger.set_limits(
-        crate::core::context::ContextLimits::for_budget(epoch_threshold(0)).ledger(),
-    );
+    ledger.set_limits(crate::core::context::ContextLimits::for_budget(epoch_threshold(0)).ledger());
     let ledger_was_known = ledger_has_state(ledger);
     let mut epoch = if config.start_new_epoch && !history.is_empty() {
         let mut handoff = Epoch::with_messages(1, history);
@@ -298,6 +306,16 @@ pub async fn run_hybrid_loop(
     let mut fresh_epoch = true;
     let mut continuations = 0usize;
     let mut summary_nudges = 0usize;
+    let mut repeat_guard = crate::core::loop_guard::ToolRepeatGuard::new();
+    // Prompt-cache discipline: the system prompt and tool schemas are pinned
+    // for the lifetime of a run, so every request in an epoch shares the same
+    // cacheable prefix.
+    let mut pinned = crate::core::prompt_cache::PinnedPrompt::new(header.clone(), tools.clone());
+    let mut calibrator = crate::core::calibration::OverheadCalibrator::new();
+    let mut breaker = crate::core::triggers::CompactionCircuitBreaker::default();
+    let prune_policy = crate::core::prune::PrunePolicy::default();
+    let native_supported = provider.capabilities().supports_native_compaction;
+    let use_native_compaction = config.native_compaction && native_supported;
 
     for step in 1..=config.max_steps.max(1) {
         let step_id = step as u32;
@@ -312,51 +330,140 @@ pub async fn run_hybrid_loop(
                 ledger,
                 sink,
                 config,
-                    window,
+                window,
                 "Provider switched: starting a clean epoch from the ledger (no foreign thinking signatures)",
             );
             own_history = false;
             fresh_epoch = true;
-        } else if !fresh_epoch && needs_compaction(&epoch, &header, &tools, epoch_threshold(overflow_level))
-        {
+        } else if !pinned.matches(&header, &tools) {
+            // A changed system prompt or tool set invalidates the cached
+            // prefix; start a new epoch so the cache is written once.
+            pinned = crate::core::prompt_cache::PinnedPrompt::new(header.clone(), tools.clone());
             compact_epoch(
                 &mut epoch,
                 ledger,
                 sink,
                 config,
-                    window,
-                "Epoch threshold reached: starting a new epoch from the ledger",
+                window,
+                "Pinned prompt changed: starting a new epoch to keep the cache prefix stable",
             );
             own_history = false;
             fresh_epoch = true;
         }
+        if !fresh_epoch
+            && !use_native_compaction
+            && needs_compaction_calibrated(
+                &epoch,
+                &header,
+                &tools,
+                epoch_threshold(overflow_level),
+                // Only correct an undercount: an overestimate is safe (it
+                // compacts early), a shrink could let a request overflow.
+                calibrator.factor().max(1.0),
+            )
+        {
+            let hook = registry
+                .hooks()
+                .run_pre_compact("epoch_threshold", epoch_tokens(&epoch.messages))
+                .await;
+            if hook.denied() {
+                sink.emit(AgentEvent::StepError {
+                    message: format!(
+                        "PreCompact hook denied compaction: {}",
+                        hook.deny_reason().unwrap_or("no reason given")
+                    ),
+                });
+            } else {
+                for note in &hook.notes {
+                    sink.emit(AgentEvent::StepError {
+                        message: note.clone(),
+                    });
+                }
+                compact_epoch(
+                    &mut epoch,
+                    ledger,
+                    sink,
+                    config,
+                    window,
+                    "Epoch threshold reached: starting a new epoch from the ledger",
+                );
+                own_history = false;
+                fresh_epoch = true;
+            }
+        } else if config.prune_tool_results {
+            // Not at the cliff yet: skeletonize bulky old tool results so
+            // the epoch grows slower and the next compaction comes later.
+            crate::core::prune::prune_tool_messages(
+                &mut epoch.messages,
+                &prune_policy,
+                epoch_threshold(overflow_level),
+            );
+        }
 
+        crate::core::reliability::sanitize_tool_messages(&mut epoch.messages);
+        // Warm the cache only when the expected reads make the write premium
+        // pay off; a fresh epoch has a single read and stays cold.
+        let expected_reads = if epoch
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant)
+        {
+            4
+        } else {
+            1
+        };
+        let warmer = crate::core::prompt_cache::decide_cache_warmer(
+            pinned.prefix_tokens(),
+            expected_reads,
+            &profile.pricing,
+        );
         let request = ProviderRequest {
             model: config.model.clone(),
-            system_prompt: header.clone(),
+            system_prompt: pinned.system_prompt.clone(),
             messages: epoch.messages.clone(),
-            tools: tools.clone(),
+            tools: pinned.tools.clone(),
             temperature: config.temperature,
             // Keep threshold + reply inside the window. Reserving a flat half
             // of it (or the whole profile max-output) guaranteed an overflow
             // long before the epoch threshold and forced early compaction.
-            max_tokens: Some(
-                reply_max_tokens(
-                    profile.max_output_tokens,
-                    window,
-                    epoch_threshold(overflow_level),
-                ) as u32,
-            ),
+            max_tokens: Some(reply_max_tokens(
+                profile.max_output_tokens,
+                window,
+                epoch_threshold(overflow_level),
+            ) as u32),
             num_ctx: config.num_ctx.or_else(|| {
                 provider
                     .is_local()
                     .then(|| profile.context_window.min(u32::MAX as usize) as u32)
             }),
             allow_failover_replay: !own_history,
+            prompt_cache: warmer.warm && provider.capabilities().supports_prompt_cache,
+            native_compaction: use_native_compaction,
+            prompt_cache_key: Some(crate::core::prompt_cache::prompt_cache_key(&ledger.task_id)),
         };
 
         let reply = match stream_step(provider, sink, request).await {
-            Ok(reply) => {
+            Ok(mut reply) => {
+                breaker.record_success();
+                // Calibrate the estimator against the provider's actual
+                // prompt count so the pre-request trigger stays honest.
+                let estimated_prompt = estimate_tokens(&pinned.system_prompt)
+                    + estimate_tools_tokens(&pinned.tools)
+                    + epoch_tokens(&epoch.messages);
+                calibrator.observe(estimated_prompt, reply.usage.input_tokens);
+                let gate = crate::core::reliability::completion_gate(
+                    &mut reply.message,
+                    reply.stop_reason,
+                );
+                reply.stop_reason = gate.stop_reason;
+                if !gate.dropped.is_empty() {
+                    sink.emit(AgentEvent::StepError {
+                        message: format!(
+                            "output limit reached; dropped incomplete trailing tool call(s): {}",
+                            gate.dropped.join(", ")
+                        ),
+                    });
+                }
                 if overflow_level > 0 {
                     ok_steps_at_level += 1;
                     if ok_steps_at_level >= EPOCH_RECOVER_AFTER_STEPS
@@ -380,19 +487,39 @@ pub async fn run_hybrid_loop(
                     message: error.to_string(),
                 });
                 let _ = transcript.log("error", &error.to_string(), None);
-                if is_context_overflow(&error) {
+                if crate::core::triggers::overflow_trigger(&error).is_some() {
                     // Shrink the epoch budget and compact now; retrying the
-                    // same oversized tape would only burn steps.
+                    // same oversized tape would only burn steps. The circuit
+                    // breaker stops the retry storm after repeated failures.
+                    if !breaker.allows_attempt() {
+                        sink.emit(AgentEvent::StepError {
+                            message:
+                                "compaction circuit open after repeated failures; stopping the turn"
+                                    .to_string(),
+                        });
+                        last_error = Some(error);
+                        break;
+                    }
+                    breaker.record_failure();
                     if overflow_level + 1 < BUDGET_DEGRADE_PERCENT.len() {
                         overflow_level += 1;
                     }
                     ok_steps_at_level = 0;
+                    // Skeletonize bulky old results before the full reset so
+                    // the retried request starts as small as possible.
+                    if config.prune_tool_results {
+                        crate::core::prune::prune_tool_messages(
+                            &mut epoch.messages,
+                            &prune_policy,
+                            epoch_threshold(overflow_level),
+                        );
+                    }
                     compact_epoch(
                         &mut epoch,
                         ledger,
                         sink,
                         config,
-                    window,
+                        window,
                         &format!(
                             "Context overflow: epoch threshold shrunk to level {overflow_level}; dropping the old dialogue"
                         ),
@@ -410,11 +537,9 @@ pub async fn run_hybrid_loop(
         sink.emit(AgentEvent::StepCompleted);
         if reply.usage != Usage::default() {
             sink.emit(AgentEvent::UsageUpdated {
-                uncached_in: reply
-                    .usage
-                    .input_tokens
-                    .saturating_sub(reply.usage.cached_input_tokens),
+                uncached_in: reply.usage.uncached_input_tokens(),
                 cached_in: reply.usage.cached_input_tokens,
+                cache_write_in: reply.usage.cache_write_tokens,
                 output: reply.usage.output_tokens,
             });
         }
@@ -426,8 +551,7 @@ pub async fn run_hybrid_loop(
         }
         // Only prose without a summary is worth nudging; a pure tool call has
         // nothing to summarize and its result is compressed by the harness.
-        let missing_summary =
-            config.auto && summary.is_none() && !reply.text.trim().is_empty();
+        let missing_summary = config.auto && summary.is_none() && !reply.text.trim().is_empty();
 
         let message = reply.message;
         let calls = message.tool_calls.clone().unwrap_or_else(|| {
@@ -454,6 +578,16 @@ pub async fn run_hybrid_loop(
         });
 
         if calls.is_empty() {
+            if crate::core::loop_guard::is_repetition_dominated(&reply.text) {
+                sink.emit(AgentEvent::StepError {
+                    message: "assistant reply degenerated into repetition; abandoning the turn"
+                        .to_string(),
+                });
+                sink.emit(AgentEvent::TurnFinished);
+                return Ok(RunOutcome::Aborted {
+                    reason: "assistant reply was repetition-dominated".to_string(),
+                });
+            }
             epoch.push(message.clone());
 
             if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
@@ -556,7 +690,52 @@ pub async fn run_hybrid_loop(
         drop_stale_thinking(&mut epoch);
         own_history = true;
         let mut results: Vec<ContentBlock> = Vec::with_capacity(calls.len());
+        let mut repeat_notes: Vec<String> = Vec::new();
+        let mut repeat_abort: Option<String> = None;
         for call in &calls {
+            if repeat_abort.is_some() {
+                let outcome = ToolOutcome {
+                    tool_call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: serde_json::json!({
+                        "error": "tool call skipped: turn aborted after repeated identical calls"
+                    })
+                    .to_string(),
+                    is_error: true,
+                    file_diff: None,
+                };
+                finish_tool(sink, transcript, &outcome);
+                update_ledger(ledger, step_id, call, &outcome);
+                results.push(outcome.to_block());
+                continue;
+            }
+            match repeat_guard.observe(call) {
+                crate::core::loop_guard::RepeatAction::Stop { name, count } => {
+                    let reason = crate::core::loop_guard::repeat_stop_reason(&name, count);
+                    sink.emit(AgentEvent::StepError {
+                        message: format!("{reason}; stopping the turn"),
+                    });
+                    repeat_abort = Some(reason);
+                    let outcome = ToolOutcome {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content: serde_json::json!({
+                            "error": "blocked: identical arguments were repeated too many times"
+                        })
+                        .to_string(),
+                        is_error: true,
+                        file_diff: None,
+                    };
+                    finish_tool(sink, transcript, &outcome);
+                    update_ledger(ledger, step_id, call, &outcome);
+                    results.push(outcome.to_block());
+                    continue;
+                }
+                crate::core::loop_guard::RepeatAction::Note { name, count } => {
+                    repeat_notes.push(crate::core::loop_guard::repeat_note(&name, count));
+                }
+                crate::core::loop_guard::RepeatAction::None => {}
+            }
             let outcome = execute_tool(sink, transcript, registry, call).await;
             update_ledger(ledger, step_id, call, &outcome);
             results.push(outcome.to_block());
@@ -569,6 +748,19 @@ pub async fn run_hybrid_loop(
             content: results,
             tool_calls: None,
         });
+        if let Some(reason) = repeat_abort {
+            sink.emit(AgentEvent::TurnFinished);
+            return Ok(RunOutcome::Aborted { reason });
+        }
+        if !repeat_notes.is_empty() {
+            epoch.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: repeat_notes.join("\n"),
+                }],
+                tool_calls: None,
+            });
+        }
         if config.auto {
             // Ask once (twice at most) for the missing <summary> tag.
             if missing_summary && summary_nudges < 2 {
@@ -652,24 +844,32 @@ fn estimate_message_tokens(message: &Message) -> usize {
     (chars / 4).max(1)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn needs_compaction(
     epoch: &Epoch,
     header: &str,
     tools: &[crate::core::types::ToolDefinition],
     threshold_tokens: usize,
 ) -> bool {
+    needs_compaction_calibrated(epoch, header, tools, threshold_tokens, 1.0)
+}
+
+/// Same check with the estimator calibrated against actual provider usage.
+fn needs_compaction_calibrated(
+    epoch: &Epoch,
+    header: &str,
+    tools: &[crate::core::types::ToolDefinition],
+    threshold_tokens: usize,
+    factor: f32,
+) -> bool {
     let used =
         estimate_tokens(header) + estimate_tools_tokens(tools) + epoch_tokens(&epoch.messages);
-    used >= threshold_tokens
+    let calibrated = ((used as f32) * factor).round() as usize;
+    crate::core::triggers::pre_request_trigger(calibrated, threshold_tokens).is_some()
 }
 
 /// Overflow by error kind first (413/400 + provider text), text matching as
 /// a fallback for proxies that hide the status code.
-fn is_context_overflow(error: &ProviderError) -> bool {
-    matches!(error.kind, ProviderErrorKind::ContextOverflow)
-        || crate::core::types::is_context_overflow_text(&error.message)
-}
-
 fn estimate_tools_tokens(tools: &[crate::core::types::ToolDefinition]) -> usize {
     tools
         .iter()
@@ -726,17 +926,14 @@ fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
         if message.role != Role::Tool {
             continue;
         }
-        let is_recent =
-            seen_tool_messages + TRIM_KEEP_RECENT_RESULTS >= total_tool_messages;
+        let is_recent = seen_tool_messages + TRIM_KEEP_RECENT_RESULTS >= total_tool_messages;
         seen_tool_messages += 1;
         if is_recent {
             continue;
         }
         for block in &mut message.content {
             let ContentBlock::ToolResult {
-                content,
-                is_error,
-                ..
+                content, is_error, ..
             } = block
             else {
                 continue;
@@ -805,7 +1002,9 @@ fn auto_compress_history(epoch: &mut Epoch) {
     if turn_starts.len() <= AUTO_HISTORY_KEEP_TURNS {
         return;
     }
-    let keep_from = turn_starts[turn_starts.len() - AUTO_HISTORY_KEEP_TURNS];
+    let desired = turn_starts[turn_starts.len() - AUTO_HISTORY_KEEP_TURNS];
+    // Snap to a safe boundary: never split an assistant tool-call/result pair.
+    let keep_from = crate::core::cutpoint::safe_cut_index(&epoch.messages, desired);
     for message in epoch.messages.iter_mut().take(keep_from) {
         let is_assistant = message.role == Role::Assistant;
         for block in &mut message.content {
@@ -832,11 +1031,8 @@ fn auto_compress_history(epoch: &mut Epoch) {
                     is_error: false,
                     ..
                 } if content.chars().count() > 800 => {
-                    *content = trim_tool_content_with(
-                        content,
-                        AUTO_TOOL_HEAD_LINES,
-                        AUTO_TOOL_TAIL_LINES,
-                    );
+                    *content =
+                        trim_tool_content_with(content, AUTO_TOOL_HEAD_LINES, AUTO_TOOL_TAIL_LINES);
                 }
                 _ => {}
             }
@@ -885,11 +1081,21 @@ fn compact_epoch(
         text.push_str("\n\n## CURRENT DIFF\n");
         text.push_str(diff.trim_end());
     }
+    // Structured checkpoint when the dialogue is pair-valid; the free-form
+    // summary stays as the fallback so compaction never loses the handoff.
+    let handoff = if config.checkpoint_compaction {
+        match crate::core::checkpoint::Checkpoint::from_ledger_and_messages(ledger, &epoch.messages)
+        {
+            Ok(checkpoint) => checkpoint.render(),
+            Err(_) => compact_messages(&epoch.messages),
+        }
+    } else {
+        compact_messages(&epoch.messages)
+    };
     text.push_str(&format!(
         "\n\n## EPOCH {} SUMMARY\n{}\n\nПродолжай задачу: this is a fresh epoch. The old \
          dialogue was dropped on purpose; rely on the ledger and the diff above.",
-        epoch.number,
-        compact_messages(&epoch.messages)
+        epoch.number, handoff
     ));
 
     epoch.number += 1;
@@ -1382,6 +1588,130 @@ mod tests {
         }
     }
 
+    fn assistant_call(id: &str) -> Message {
+        let call = ToolCall {
+            id: id.to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "src/parser.rs"}),
+            raw_arguments: None,
+            thought_signature: None,
+        };
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolCall {
+                id: id.to_string(),
+                name: "read".to_string(),
+                arguments: call.arguments.clone(),
+                raw_arguments: None,
+                thought_signature: None,
+            }],
+            tool_calls: Some(vec![call]),
+        }
+    }
+
+    fn paired_tool_message(id: &str, body: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::ToolResult {
+                tool_call_id: id.to_string(),
+                name: "read".to_string(),
+                content: body.to_string(),
+                is_error: false,
+            }],
+            tool_calls: None,
+        }
+    }
+
+    #[test]
+    fn compaction_emits_structured_checkpoint_for_paired_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path());
+        let mut epoch = Epoch::new(1, user("fix the parser"));
+        epoch.push(assistant_call("c1"));
+        epoch.push(paired_tool_message(
+            "c1",
+            "--- src/parser.rs (lines 1-2 of 2) ---\n1#AA:fn parse() {}\n2#AB:",
+        ));
+        let mut ledger = StateLedger::new("t", "fix the parser");
+        ledger
+            .plan
+            .push(crate::core::ledger::PlanItem::new(1, "port the lexer"));
+        let sink = MemorySink::default();
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "test",
+        );
+        let text = match &epoch.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert!(text.contains("## CHECKPOINT"), "{text}");
+        assert!(text.contains("## Goal\n- fix the parser"), "{text}");
+        assert!(text.contains("## Pending\n- port the lexer"), "{text}");
+        assert!(text.contains("## Identifiers\n- src/parser.rs"), "{text}");
+        // The checkpoint is the rendered summary, and it round-trips.
+        let checkpoint_text = text
+            .split("## CHECKPOINT")
+            .nth(1)
+            .and_then(|rest| rest.split("Продолжай задачу").next())
+            .expect("checkpoint section");
+        crate::core::checkpoint::Checkpoint::parse(&format!("## CHECKPOINT{checkpoint_text}"))
+            .expect("checkpoint must validate");
+    }
+
+    #[test]
+    fn checkpoint_falls_back_to_summary_for_unpaired_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HybridConfig::new("m", dir.path());
+        let mut epoch = Epoch::new(1, user("goal"));
+        // A tool result with no matching call: the checkpoint refuses, the
+        // free-form summary is used instead.
+        epoch.push(tool_message("orphan observation"));
+        let mut ledger = StateLedger::new("t", "goal");
+        let sink = MemorySink::default();
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "test",
+        );
+        let text = match &epoch.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            _ => panic!("expected text"),
+        };
+        assert!(!text.contains("## CHECKPOINT"), "{text}");
+        assert!(text.contains("read result"), "{text}");
+    }
+
+    #[test]
+    fn pruning_old_results_keeps_tool_pairs_valid() {
+        let mut epoch = Epoch::new(1, user("goal"));
+        for turn in 0..4 {
+            let id = format!("c{turn}");
+            epoch.push(assistant_call(&id));
+            epoch.push(paired_tool_message(
+                &id,
+                &"1#AA:heavy observation line\n".repeat(400),
+            ));
+        }
+        let before = epoch_tokens(&epoch.messages);
+        let stats = crate::core::prune::prune_tool_messages(
+            &mut epoch.messages,
+            &crate::core::prune::PrunePolicy::default(),
+            before / 2,
+        );
+        assert!(stats.pruned_blocks >= 1, "{stats:?}");
+        assert!(epoch_tokens(&epoch.messages) < before);
+        crate::core::cutpoint::validate_tool_pairs(&epoch.messages)
+            .expect("pruning must never break a tool-call/result pair");
+    }
+
     #[test]
     fn ledger_plan_syncs_from_todo_outcome() {
         let mut ledger = StateLedger::new("t", "goal");
@@ -1428,7 +1758,8 @@ mod tests {
     #[test]
     fn effective_window_prefers_profile_until_user_pins_one() {
         let config = HybridConfig::new("gemini-2.5-pro", "/tmp");
-        let profile = crate::core::model_profiles::builtin_profile("gemini-2.5-pro", false).unwrap();
+        let profile =
+            crate::core::model_profiles::builtin_profile("gemini-2.5-pro", false).unwrap();
         // Default 128k is just a placeholder — the 1M profile window wins.
         assert_eq!(config.effective_window(&profile), 1_000_000);
 
@@ -1483,7 +1814,10 @@ mod tests {
         let ContentBlock::Text { text } = &epoch.messages[3].content[0] else {
             panic!("expected text");
         };
-        assert!(text.starts_with("still working turn 2"), "inside the window stays intact");
+        assert!(
+            text.starts_with("still working turn 2"),
+            "inside the window stays intact"
+        );
         let ContentBlock::Text { text } = &epoch.messages[21].content[0] else {
             panic!("expected text");
         };
@@ -1552,7 +1886,10 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Thinking { .. }))
         };
         assert!(!has_thinking(&epoch.messages[1]), "old thinking must go");
-        assert!(has_thinking(&epoch.messages[2]), "newest thinking must stay");
+        assert!(
+            has_thinking(&epoch.messages[2]),
+            "newest thinking must stay"
+        );
         assert!(matches!(
             &epoch.messages[1].content[0],
             ContentBlock::Text { .. }
@@ -1583,11 +1920,16 @@ mod tests {
     #[test]
     fn epoch_tape_trims_old_tool_results_but_keeps_recent_and_errors() {
         let mut epoch = Epoch::new(1, user("goal"));
-        let heavy = (0..20).map(|_| format!("x{}", ".".repeat(100))).collect::<Vec<_>>().join("\n");
+        let heavy = (0..20)
+            .map(|_| format!("x{}", ".".repeat(100)))
+            .collect::<Vec<_>>()
+            .join("\n");
         // Three old heavy tool results…
         for id in 1..=3 {
             epoch.push(assistant_with_thinking("run", &format!("sig-{id}")));
-            epoch.push(tool_message(&format!("line one of {id}\n{heavy}\nlast line")));
+            epoch.push(tool_message(&format!(
+                "line one of {id}\n{heavy}\nlast line"
+            )));
         }
         // …plus one error and two fresh results that must survive.
         epoch.push(assistant_with_thinking("fail", "sig-err"));
@@ -1596,7 +1938,10 @@ mod tests {
             content: vec![ContentBlock::ToolResult {
                 tool_call_id: "bash-err".into(),
                 name: "bash".into(),
-                content: (0..20).map(|_| "x".repeat(80)).collect::<Vec<_>>().join("\n"),
+                content: (0..20)
+                    .map(|_| "x".repeat(80))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 is_error: true,
             }],
             tool_calls: None,
@@ -1623,7 +1968,10 @@ mod tests {
         let error_body = tool_bodies.iter().find(|body| body.len() > 1_000);
         assert!(error_body.is_some(), "error result must stay intact");
         let fresh = tool_bodies.last().unwrap();
-        assert!(fresh.contains("fresh content"), "recent results stay intact");
+        assert!(
+            fresh.contains("fresh content"),
+            "recent results stay intact"
+        );
         assert!(
             tool_bodies
                 .iter()
@@ -1640,7 +1988,12 @@ mod tests {
             .with_max_context_tokens(2_000);
         let header = default_hybrid_header(dir.path());
         let epoch = Epoch::new(1, user("fix the typo"));
-        assert!(!needs_compaction(&epoch, &header, &[], config.epoch_budget()));
+        assert!(!needs_compaction(
+            &epoch,
+            &header,
+            &[],
+            config.epoch_budget()
+        ));
 
         let tools = vec![crate::core::types::ToolDefinition {
             name: "edit".to_string(),
@@ -1660,7 +2013,12 @@ mod tests {
             needs_compaction(&epoch, &header, &[heavy], config.epoch_budget()),
             "tool schemas go on the wire and must count toward epoch fill"
         );
-        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
+        assert!(!needs_compaction(
+            &epoch,
+            &header,
+            &tools,
+            config.epoch_budget()
+        ));
     }
 
     #[test]
@@ -1693,7 +2051,12 @@ mod tests {
         let header = default_hybrid_header(dir.path());
         let tools = Vec::new();
         let mut epoch = Epoch::new(1, user("fix the typo"));
-        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
+        assert!(!needs_compaction(
+            &epoch,
+            &header,
+            &tools,
+            config.epoch_budget()
+        ));
 
         epoch.push(assistant_with_thinking("reading", "sig-heavy"));
         epoch.push(tool_message(&"1#AB:heavy observation line\n".repeat(200)));
@@ -1704,7 +2067,14 @@ mod tests {
 
         let mut ledger = StateLedger::new("task-1", "fix the typo");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "test",
+        );
 
         assert_eq!(epoch.number, 2);
         assert_eq!(
@@ -1752,7 +2122,12 @@ mod tests {
             "compaction must emit EpochCompacted, got {names:?}"
         );
 
-        assert!(!needs_compaction(&epoch, &header, &tools, config.epoch_budget()));
+        assert!(!needs_compaction(
+            &epoch,
+            &header,
+            &tools,
+            config.epoch_budget()
+        ));
     }
 
     #[cfg(feature = "memory")]
@@ -1764,7 +2139,14 @@ mod tests {
         epoch.push(assistant_with_thinking("read parse_response", "sig"));
         let mut ledger = StateLedger::new("run-epoch", "goal");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "test",
+        );
 
         let store = MemoryStore::open(dir.path()).unwrap();
         let hits = store.search_notes("parse_response", 5);
@@ -1796,7 +2178,14 @@ mod tests {
         let mut ledger = StateLedger::new("t", "fix the typo");
         let sink = MemorySink::default();
 
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "test");
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "test",
+        );
 
         assert_eq!(epoch.messages.len(), 1);
         let text = match &epoch.messages[0].content[0] {
@@ -1825,7 +2214,14 @@ mod tests {
         let mut epoch2 = Epoch::new(1, user("goal"));
         epoch2.push(tool_message(&format!("1#AA:{}\n", "x".repeat(4_000))));
         let mut ledger2 = StateLedger::new("t", "goal");
-        compact_epoch(&mut epoch2, &mut ledger2, &sink, &small, small.max_context_tokens, "test");
+        compact_epoch(
+            &mut epoch2,
+            &mut ledger2,
+            &sink,
+            &small,
+            small.max_context_tokens,
+            "test",
+        );
         let text2 = match &epoch2.messages[0].content[0] {
             ContentBlock::Text { text } => text.clone(),
             _ => panic!("expected text"),
@@ -1849,7 +2245,14 @@ mod tests {
         let mut ledger = StateLedger::new("t", "fix the timeout");
         ledger.record_confirmed_fact("src/a.rs:42 has the timeout");
         let sink = MemorySink::default();
-        compact_epoch(&mut epoch, &mut ledger, &sink, &config, config.max_context_tokens, "Handoff");
+        compact_epoch(
+            &mut epoch,
+            &mut ledger,
+            &sink,
+            &config,
+            config.max_context_tokens,
+            "Handoff",
+        );
         assert_eq!(epoch.number, 2);
         let text = match &epoch.messages[0].content[0] {
             ContentBlock::Text { text } => text.clone(),

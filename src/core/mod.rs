@@ -1,12 +1,21 @@
+pub mod calibration;
+pub mod checkpoint;
 pub mod config;
 pub mod context;
+pub mod cutpoint;
 pub mod events;
 pub mod git;
 pub mod ledger;
+pub mod loop_guard;
 pub mod model_profiles;
+pub mod pattern;
 pub mod preferences;
+pub mod prompt_cache;
+pub mod prune;
+pub mod reliability;
 pub mod secrets;
 pub mod transcript;
+pub mod triggers;
 pub mod types;
 
 pub use context::{BudgetProfile, ContextAssembler, ContextSlice, StepPacket};

@@ -44,62 +44,15 @@ fn io_err(path: &str, source: std::io::Error) -> FsError {
     }
 }
 
-fn lexical_clean(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 pub fn resolve_workspace_path(root: &Path, user_path: &str) -> Result<PathBuf, FsError> {
-    let root_canon = root
-        .canonicalize()
-        .map_err(|source| io_err(&root.display().to_string(), source))?;
-
-    let joined = if Path::new(user_path).is_absolute() {
-        lexical_clean(Path::new(user_path))
-    } else {
-        lexical_clean(&root_canon.join(user_path))
-    };
-
-    let resolved = match joined.canonicalize() {
-        Ok(p) => p,
-        Err(_) => {
-            let mut existing = joined.as_path();
-            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-            let base = loop {
-                if let Ok(c) = existing.canonicalize() {
-                    break c;
-                }
-                match existing.file_name() {
-                    Some(name) => {
-                        suffix.push(name.to_os_string());
-                        existing = existing.parent().unwrap_or_else(|| Path::new("/"));
-                    }
-                    None => break existing.to_path_buf(),
-                }
-            };
-            let mut p = base;
-            for part in suffix.into_iter().rev() {
-                p.push(part);
-            }
-            lexical_clean(&p)
+    // Path policy and canonicalization live in the shared C core.
+    match colo_core_sys::resolve_workspace_path(root, user_path) {
+        Ok(path) => Ok(path),
+        Err(colo_core_sys::ResolveError::Escape) => Err(FsError::PathEscape(user_path.to_string())),
+        Err(colo_core_sys::ResolveError::Io(source)) => {
+            Err(io_err(&root.display().to_string(), source))
         }
-    };
-
-    if !resolved.starts_with(&root_canon) {
-        return Err(FsError::PathEscape(user_path.to_string()));
     }
-    Ok(resolved)
 }
 
 const SKIPPED_DIRS: [&str; 4] = [".git", ".trine", "target", "node_modules"];
@@ -248,7 +201,7 @@ impl FsTools {
     ) -> Result<ReadOutput, FsError> {
         let path = self.resolve(user_path)?;
         let rel = self.rel(&path);
-        let text = std::fs::read_to_string(&path)
+        let text = colo_core_sys::read_text(&path)
             .map_err(|_| FsError::BinaryOrNonUtf8File(rel.clone()))?;
         if crate::tools::hashline::is_binary(text.as_bytes()) {
             return Err(FsError::BinaryOrNonUtf8File(rel));
@@ -310,7 +263,7 @@ impl FsTools {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| io_err(&rel, source))?;
         }
-        std::fs::write(&path, content).map_err(|source| io_err(&rel, source))?;
+        colo_core_sys::write_text(&path, content).map_err(|source| io_err(&rel, source))?;
         self.seen.invalidate(&rel);
         Ok(format!("Wrote {} ({} bytes).", rel, content.len()))
     }

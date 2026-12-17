@@ -7,13 +7,13 @@ use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use crate::core::types::{
-    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
-    StopReason, ToolCall, Usage,
+    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    WatchdogKind, is_context_overflow_text,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
     ChunkOutcome, LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream,
-    ReasoningDialect, StreamEvent, next_chunk,
+    ReasoningDialect, StreamEvent, StreamWatchdog, next_chunk,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -75,6 +75,7 @@ impl GeminiProvider {
             is_local: false,
             supports_native_tools: true,
             supports_prompt_cache: true,
+            supports_native_compaction: false,
             reasoning_dialect: ReasoningDialect::GeminiThoughtSig,
             supports_stream_options: false,
         };
@@ -202,7 +203,7 @@ impl LlmProvider for GeminiProvider {
             finish_reason: None,
             finished: false,
             finalized: false,
-            idle_timeout: self.config.idle_timeout,
+            watchdog: StreamWatchdog::new(self.config.idle_timeout),
         };
         let events = stream::unfold(Some(state), |state| async move {
             let mut st = state?;
@@ -215,19 +216,32 @@ impl LlmProvider for GeminiProvider {
                 if st.finished {
                     return None;
                 }
-                match next_chunk(&mut st.bytes, st.idle_timeout).await {
+                match next_chunk(&mut st.bytes, &mut st.watchdog).await {
                     ChunkOutcome::Data(bytes) => {
                         st.decoder.feed(&bytes);
                         st.drain();
                     }
                     ChunkOutcome::Eof => st.finalize(),
-                    ChunkOutcome::Timeout => st.fail(ProviderError::new(
-                        ProviderErrorKind::TransportBroken,
-                        format!(
-                            "gemini SSE idle timeout: no chunk for {:?}",
-                            st.idle_timeout
-                        ),
-                    )),
+                    ChunkOutcome::Timeout => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "gemini SSE idle timeout: no chunk for {:?}",
+                                st.watchdog.idle_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::Idle),
+                    ),
+                    ChunkOutcome::NoProgress => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "gemini SSE no-progress watchdog: stream alive but no model progress for {:?}",
+                                st.watchdog.progress_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::NoProgress),
+                    ),
                     ChunkOutcome::Error(message) => st.fail(ProviderError::new(
                         ProviderErrorKind::TransportBroken,
                         format!("gemini SSE transport error: {message}"),
@@ -253,7 +267,7 @@ struct GeminiStream {
     finish_reason: Option<String>,
     finished: bool,
     finalized: bool,
-    idle_timeout: Duration,
+    watchdog: StreamWatchdog,
 }
 
 impl GeminiStream {
@@ -273,7 +287,7 @@ impl GeminiStream {
             finish_reason: None,
             finished: false,
             finalized: false,
-            idle_timeout: Duration::from_secs(1),
+            watchdog: StreamWatchdog::new(Duration::from_secs(1)),
         }
     }
 
@@ -302,6 +316,7 @@ impl GeminiStream {
 
     fn handle_payload(&mut self, payload: &Value) {
         if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
+            self.watchdog.progress();
             self.pending
                 .push_back(StreamEvent::Error(classify_error_value(error)));
             self.finished = true;
@@ -313,6 +328,7 @@ impl GeminiStream {
             let usage = parse_usage(metadata);
             self.usage = Some(usage.clone());
             self.pending.push_back(StreamEvent::Usage(usage));
+            self.watchdog.progress();
         }
 
         let Some(candidate) = payload
@@ -334,6 +350,7 @@ impl GeminiStream {
 
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
+            self.watchdog.progress();
         }
     }
 
@@ -350,6 +367,7 @@ impl GeminiStream {
             .unwrap_or(false);
 
         if let Some(call) = part.get("functionCall").filter(|v| !v.is_null()) {
+            self.watchdog.progress();
             let name = call
                 .get("name")
                 .and_then(Value::as_str)
@@ -400,12 +418,14 @@ impl GeminiStream {
                 self.thinking_signature = Some(signature);
             }
             if !text.is_empty() {
+                self.watchdog.progress();
                 self.pending
                     .push_back(StreamEvent::ThinkingDelta(text.to_string()));
             }
         } else {
             self.text.push_str(text);
             if !text.is_empty() {
+                self.watchdog.progress();
                 self.pending
                     .push_back(StreamEvent::TextDelta(text.to_string()));
             }
@@ -448,13 +468,12 @@ impl GeminiStream {
         }
 
         let calls = std::mem::take(&mut self.calls);
-        let stop_reason = if !calls.is_empty() {
-            StopReason::ToolCalls
-        } else {
-            match self.finish_reason.as_deref() {
-                Some("MAX_TOKENS") | Some("max_tokens") => StopReason::MaxTokens,
-                _ => StopReason::EndTurn,
-            }
+        // MAX_TOKENS wins over partial tool calls: the completion gate
+        // salvages complete leading calls and drops the truncated tail.
+        let stop_reason = match self.finish_reason.as_deref() {
+            Some("MAX_TOKENS") | Some("max_tokens") => StopReason::MaxTokens,
+            _ if !calls.is_empty() => StopReason::ToolCalls,
+            _ => StopReason::EndTurn,
         };
         let message = Message {
             role: Role::Assistant,
@@ -601,6 +620,7 @@ fn parse_usage(metadata: &Value) -> Usage {
     Usage {
         input_tokens: get("promptTokenCount"),
         cached_input_tokens: get("cachedContentTokenCount"),
+        cache_write_tokens: 0,
         output_tokens: get("candidatesTokenCount"),
         thinking_tokens: get("thoughtsTokenCount"),
     }

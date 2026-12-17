@@ -150,10 +150,7 @@ impl DriveSink {
     }
 
     fn last_context_stats(&self) -> Option<crate::core::context::ContextStats> {
-        self.context_stats
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
+        self.context_stats.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -199,6 +196,7 @@ impl EventSink for DriveSink {
             AgentEvent::UsageUpdated {
                 uncached_in,
                 cached_in,
+                cache_write_in,
                 output,
             } => {
                 if let Ok(mut totals) = self.usage.lock() {
@@ -206,7 +204,7 @@ impl EventSink for DriveSink {
                     totals.1 += cached_in;
                     totals.2 += output;
                 }
-                json!({"type": "usage", "in": uncached_in, "cached": cached_in, "out": output})
+                json!({"type": "usage", "in": uncached_in, "cached": cached_in, "cache_write": cache_write_in, "out": output})
             }
             AgentEvent::FileChanged {
                 path,
@@ -217,7 +215,12 @@ impl EventSink for DriveSink {
                 json!({"type": "file_changed", "path": path, "added": added, "removed": removed, "patch": patch})
             }
             AgentEvent::TodosUpdated { items } => json!({"type": "todos", "items": items}),
-            AgentEvent::ApprovalRequired { id, command, detail, reply } => {
+            AgentEvent::ApprovalRequired {
+                id,
+                command,
+                detail,
+                reply,
+            } => {
                 let tool = command.split(' ').next().unwrap_or("").to_string();
                 let auto = self
                     .allowed
@@ -448,10 +451,7 @@ fn oracle_bridge_for(cfg: &ProviderConfig, model: &str) -> crate::oracle::Oracle
         .unwrap_or_else(|| cfg.kind.default_base_url().to_string());
     let base = base.trim_end_matches('/');
     let (url, format) = match cfg.kind {
-        ProviderKind::Anthropic => (
-            format!("{base}/messages"),
-            BridgeFormat::AnthropicMessages,
-        ),
+        ProviderKind::Anthropic => (format!("{base}/messages"), BridgeFormat::AnthropicMessages),
         ProviderKind::Gemini => (
             format!("{base}/openai/chat/completions"),
             BridgeFormat::OpenAiChat,
@@ -512,7 +512,7 @@ fn load_last_choice(workspace: &std::path::Path) -> Option<(String, String)> {
     Some((provider, model))
 }
 
-async fn drive_loop<R: AsyncRead + Unpin>(
+pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
     reader: BufReader<R>,
     sink: Arc<DriveSink>,
     mut options: DriveOptions,
@@ -555,7 +555,8 @@ async fn drive_loop<R: AsyncRead + Unpin>(
         sink.notice("error", &error);
     }
     // Restore the oracle model independently of the main model.
-    if let (Some(client), Some(saved)) = (options.oracle.as_ref(), preferences.oracle_model.as_ref())
+    if let (Some(client), Some(saved)) =
+        (options.oracle.as_ref(), preferences.oracle_model.as_ref())
     {
         client.set_model(Some(saved.clone()));
     }
@@ -1466,8 +1467,11 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                         ("epoch", value) => match value.trim().parse::<u8>() {
                             Ok(percent) => {
                                 epoch_percent_override = Some(percent.clamp(1, 95));
-                                let mode_name =
-                                    if mode == DriveMode::Auto { "auto" } else { "hybrid" };
+                                let mode_name = if mode == DriveMode::Auto {
+                                    "auto"
+                                } else {
+                                    "hybrid"
+                                };
                                 sink.send(json!({
                                     "type": "profile",
                                     "mode": mode_name,
@@ -1730,9 +1734,15 @@ async fn drive_loop<R: AsyncRead + Unpin>(
                         ("checkpoints", _) => {
                             let items = checkpoints.list(&options.workspace, 10);
                             if items.is_empty() {
-                                sink.notice("error", "no checkpoints yet — they are created per turn");
+                                sink.notice(
+                                    "error",
+                                    "no checkpoints yet — they are created per turn",
+                                );
                             } else {
-                                sink.notice("info", &format!("recent checkpoints ({}/max 20):", items.len()));
+                                sink.notice(
+                                    "info",
+                                    &format!("recent checkpoints ({}/max 20):", items.len()),
+                                );
                                 for (hash, subject) in &items {
                                     sink.notice("info", &format!("  {hash}  {subject}"));
                                 }
@@ -1949,6 +1959,19 @@ async fn run_one_turn(
     registry.set_approvals(!knobs.turbo);
     registry.set_plan_mode(knobs.plan);
     registry.set_session(session_id);
+    let loaded_config = Config::load();
+    registry.set_hooks(loaded_config.hooks.clone());
+    if !loaded_config.mcp.is_empty() {
+        let mcp =
+            crate::mcp::McpManager::connect_all(&options.workspace, loaded_config.mcp.clone())
+                .await;
+        let statuses = mcp.statuses().await;
+        sink.send(json!({
+            "type": "mcp_status",
+            "servers": statuses.iter().map(|status| status.to_json()).collect::<Vec<_>>(),
+        }));
+        registry.set_mcp(std::sync::Arc::new(mcp));
+    }
     if let Some(client) = options.oracle.clone() {
         registry.set_oracle(client);
     }
@@ -1998,20 +2021,21 @@ async fn run_one_turn(
             .map_err(|e| e.to_string())
         }
         DriveMode::Stateless => {
-            let (structured, schemaless, _) =
-                stateless_choice(
-                    provider_name,
-                    model,
-                    provider.capabilities(),
-                    knobs,
-                    model_class,
-                );
+            let (structured, schemaless, _) = stateless_choice(
+                provider_name,
+                model,
+                provider.capabilities(),
+                knobs,
+                model_class,
+            );
             let mut config =
                 crate::modes::stateless::StatelessConfig::new(model, &options.workspace);
-            config.model_profiles = Config::load().model_profiles;
+            let loaded = Config::load();
+            config.model_profiles = loaded.model_profiles.clone();
             config.model_class = model_class;
             config.oracle = options.oracle.clone();
-            config.max_step_retries = Config::load().modes.stateless.max_step_retries;
+            config.max_step_retries = loaded.modes.stateless.max_step_retries;
+            config.prune_tool_results = loaded.modes.stateless.prune_tool_results;
             config.max_steps = options.max_steps.max(1);
             config.schemaless = schemaless;
             config.structured = structured;
@@ -2037,16 +2061,19 @@ async fn run_one_turn(
             let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
                 .with_max_steps(options.max_steps.max(1))
                 .with_auto(auto);
-            config.model_profiles = Config::load().model_profiles;
+            let loaded = Config::load();
+            config.model_profiles = loaded.model_profiles.clone();
             config.model_class = model_class;
+            config.prune_tool_results = loaded.modes.hybrid.prune_tool_results;
+            config.checkpoint_compaction = loaded.modes.hybrid.checkpoint_compaction;
+            config.native_compaction = loaded.modes.hybrid.native_compaction;
             let percent = knobs.epoch_percent.unwrap_or(if auto {
                 50
             } else {
                 crate::modes::hybrid::DEFAULT_EPOCH_PERCENT
             });
             config = config.with_epoch_percent(percent);
-            config.system_prompt =
-                Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
+            config.system_prompt = Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
             config.start_new_epoch = knobs.handoff;
             let mut guard = shared_ledger.lock().await;
             crate::modes::hybrid::run_hybrid_loop(
@@ -2126,7 +2153,11 @@ fn context_report(
             profile.context_window,
             profile.max_output_tokens,
             if profile.supports_tools { "yes" } else { "no" },
-            if profile.supports_prompt_cache { "yes" } else { "no" },
+            if profile.supports_prompt_cache {
+                "yes"
+            } else {
+                "no"
+            },
         ),
         format!(
             "ledger: ~{tokens} tokens ({chars} chars) · recent reads: {}",

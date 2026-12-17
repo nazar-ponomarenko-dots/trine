@@ -1,19 +1,23 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
 use crate::core::types::{
-    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
-    StopReason, ToolCall, Usage,
+    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    WatchdogKind, is_context_overflow_text,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
     ChunkOutcome, LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream,
-    ReasoningDialect, StreamEvent, next_chunk,
+    ReasoningDialect, StreamEvent, StreamWatchdog, next_chunk,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -33,6 +37,9 @@ pub struct AnthropicConfig {
     pub connect_timeout: Duration,
     pub max_tokens: u32,
     pub cache_control: bool,
+    /// Advertise and send Anthropic native context-management compaction
+    /// when a request opts in.
+    pub native_compaction: bool,
     pub echo_thinking: bool,
     pub thinking_budget: u32,
     pub rpm_limit: Option<u32>,
@@ -51,6 +58,7 @@ impl Default for AnthropicConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_tokens: DEFAULT_MAX_TOKENS,
             cache_control: true,
+            native_compaction: true,
             echo_thinking: false,
             thinking_budget: 0,
             rpm_limit: None,
@@ -87,6 +95,7 @@ impl AnthropicProvider {
             is_local: false,
             supports_native_tools: true,
             supports_prompt_cache: true,
+            supports_native_compaction: config.native_compaction,
             reasoning_dialect: ReasoningDialect::AnthropicSigned,
             supports_stream_options: false,
         };
@@ -126,14 +135,21 @@ impl AnthropicProvider {
         body.insert("stream".to_string(), json!(true));
 
         let system = system_text(req);
+        let cache_breakpoint = self.config.cache_control && req.prompt_cache;
         if !system.trim().is_empty() {
             let mut block = Map::new();
             block.insert("type".to_string(), json!("text"));
             block.insert("text".to_string(), json!(system));
-            if self.config.cache_control {
+            if cache_breakpoint {
                 block.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
             }
             body.insert("system".to_string(), json!([block]));
+        }
+        if self.config.native_compaction && req.native_compaction {
+            body.insert(
+                "context_management".to_string(),
+                json!({"edits": [{"type": "compact_20260112"}]}),
+            );
         }
 
         if self.config.thinking_budget > 0 {
@@ -144,15 +160,23 @@ impl AnthropicProvider {
         }
 
         if !req.tools.is_empty() {
+            let last = req.tools.len() - 1;
             let tools: Vec<Value> = req
                 .tools
                 .iter()
-                .map(|tool| {
-                    json!({
+                .enumerate()
+                .map(|(index, tool)| {
+                    let mut value = json!({
                         "name": tool.name,
                         "description": tool.description,
                         "input_schema": tool.parameters,
-                    })
+                    });
+                    // One breakpoint on the last tool caches the whole
+                    // immutable tool schema prefix for the epoch.
+                    if cache_breakpoint && index == last {
+                        value["cache_control"] = json!({"type": "ephemeral"});
+                    }
+                    value
                 })
                 .collect();
             body.insert("tools".to_string(), Value::Array(tools));
@@ -178,6 +202,15 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+        if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+            return self.stream_sse(req).await;
+        }
+        self.stream_colo(req).await
+    }
+}
+
+impl AnthropicProvider {
+    async fn stream_sse(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         let body = self.build_body(&req);
         let mut builder = self
             .client
@@ -189,7 +222,17 @@ impl LlmProvider for AnthropicProvider {
         if let Some(key) = self.config.api_key.as_deref() {
             builder = builder.header("x-api-key", key);
         }
-        if let Some(beta) = self.config.beta.as_deref() {
+        let mut beta = self.config.beta.clone().unwrap_or_default();
+        if self.config.native_compaction && req.native_compaction {
+            const COMPACTION_BETA: &str = "context-management-2025-06-27";
+            if !beta.contains(COMPACTION_BETA) {
+                if !beta.is_empty() {
+                    beta.push(',');
+                }
+                beta.push_str(COMPACTION_BETA);
+            }
+        }
+        if !beta.is_empty() {
             builder = builder.header("anthropic-beta", beta);
         }
         let resp = builder.send().await.map_err(|e| {
@@ -215,7 +258,7 @@ impl LlmProvider for AnthropicProvider {
             stop_reason: None,
             finished: false,
             finalized: false,
-            idle_timeout: self.config.idle_timeout,
+            watchdog: StreamWatchdog::new(self.config.idle_timeout),
         };
         let events = stream::unfold(Some(state), |state| async move {
             let mut st = state?;
@@ -228,19 +271,32 @@ impl LlmProvider for AnthropicProvider {
                 if st.finished {
                     return None;
                 }
-                match next_chunk(&mut st.bytes, st.idle_timeout).await {
+                match next_chunk(&mut st.bytes, &mut st.watchdog).await {
                     ChunkOutcome::Data(bytes) => {
                         st.decoder.feed(&bytes);
                         st.drain();
                     }
                     ChunkOutcome::Eof => st.finalize(),
-                    ChunkOutcome::Timeout => st.fail(ProviderError::new(
-                        ProviderErrorKind::TransportBroken,
-                        format!(
-                            "anthropic SSE idle timeout: no chunk for {:?}",
-                            st.idle_timeout
-                        ),
-                    )),
+                    ChunkOutcome::Timeout => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "anthropic SSE idle timeout: no chunk for {:?}",
+                                st.watchdog.idle_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::Idle),
+                    ),
+                    ChunkOutcome::NoProgress => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "anthropic SSE no-progress watchdog: stream alive but no model progress for {:?}",
+                                st.watchdog.progress_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::NoProgress),
+                    ),
                     ChunkOutcome::Error(message) => st.fail(ProviderError::new(
                         ProviderErrorKind::TransportBroken,
                         format!("anthropic SSE transport error: {message}"),
@@ -249,6 +305,98 @@ impl LlmProvider for AnthropicProvider {
             }
         });
         Ok(Box::pin(events))
+    }
+}
+
+impl AnthropicProvider {
+    async fn stream_colo(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+        // The shared C core owns the Anthropic SSE dialect (text, thinking,
+        // signatures, tool_use, usage). This side feeds the parsed deltas back
+        // into AnthropicStream, which keeps the final message assembly.
+        let body = self.build_body(&req);
+        let mut beta = self.config.beta.clone().unwrap_or_default();
+        if self.config.native_compaction && req.native_compaction {
+            const COMPACTION_BETA: &str = "context-management-2025-06-27";
+            if !beta.contains(COMPACTION_BETA) {
+                if !beta.is_empty() {
+                    beta.push(',');
+                }
+                beta.push_str(COMPACTION_BETA);
+            }
+        }
+        let idle = self.config.idle_timeout;
+        let progress = StreamWatchdog::new(idle).progress_timeout();
+        let base_url = self.config.base_url.clone();
+        let api_key = self.config.api_key.clone();
+        let body_json = body.to_string();
+
+        let (sender, mut receiver) = mpsc::unbounded_channel::<StreamEvent>();
+        let http_error = std::sync::Arc::new(AtomicBool::new(false));
+        let bridge_flag = http_error.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = |value: &str| CString::new(value.as_bytes()).unwrap_or_default();
+            let base = c(&base_url);
+            let api_key = api_key.as_deref().map(c);
+            let body = c(&body_json);
+            let beta = (!beta.is_empty()).then(|| c(&beta));
+            let request = colo_core_sys::AnthropicRequest {
+                base_url: base.as_ptr(),
+                api_key: api_key
+                    .as_ref()
+                    .map(|value| value.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                body_json: body.as_ptr(),
+                beta: beta
+                    .as_ref()
+                    .map(|value| value.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                idle_timeout_ms: idle.as_millis().min(u32::MAX as u128) as u32,
+                progress_timeout_ms: progress.as_millis().min(u32::MAX as u128) as u32,
+            };
+            let bridge = AnthropicBridge {
+                sender: sender.clone(),
+                state: Mutex::new(AnthropicBridgeState {
+                    stream: anthropic_bridge_state(idle),
+                    next_index: 0,
+                    text_index: None,
+                    thinking_index: None,
+                }),
+                http_error: bridge_flag,
+            };
+            let callbacks = colo_core_sys::LlmCallbacks {
+                on_text: Some(anthro_on_text),
+                on_reasoning: Some(anthro_on_reasoning),
+                on_tool_call: Some(anthro_on_tool_call),
+                on_usage: Some(anthro_on_usage),
+                on_signature: Some(anthro_on_signature),
+                on_finish: Some(anthro_on_finish),
+                on_error: Some(anthro_on_error),
+                should_cancel: Some(anthro_should_cancel),
+                userdata: (&bridge as *const AnthropicBridge).cast_mut().cast(),
+            };
+            let _ = colo_core_sys::llm_anthropic_stream(&request, &callbacks);
+            let events: Vec<StreamEvent> = {
+                let mut state = bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                state.stream.finalize();
+                state.stream.pending.drain(..).collect()
+            };
+            for event in events {
+                let _ = sender.send(event);
+            }
+        });
+        match receiver.recv().await {
+            Some(StreamEvent::Error(error)) if http_error.load(Ordering::SeqCst) => Err(error),
+            Some(event) => {
+                let rest = stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|event| (event, receiver))
+                });
+                Ok(Box::pin(stream::once(async move { event }).chain(rest)))
+            }
+            None => Ok(Box::pin(stream::empty())),
+        }
     }
 }
 
@@ -274,7 +422,7 @@ struct AnthropicStream {
     stop_reason: Option<String>,
     finished: bool,
     finalized: bool,
-    idle_timeout: Duration,
+    watchdog: StreamWatchdog,
 }
 
 impl AnthropicStream {
@@ -289,7 +437,7 @@ impl AnthropicStream {
             stop_reason: None,
             finished: false,
             finalized: false,
-            idle_timeout: Duration::from_secs(1),
+            watchdog: StreamWatchdog::new(Duration::from_secs(1)),
         }
     }
 
@@ -324,6 +472,18 @@ impl AnthropicStream {
             })
             .unwrap_or_default();
 
+        if matches!(
+            name.as_str(),
+            "message_start"
+                | "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop"
+                | "error"
+        ) {
+            self.watchdog.progress();
+        }
         match name.as_str() {
             "message_start" => self.on_message_start(&payload),
             "content_block_start" => self.on_block_start(&payload),
@@ -358,8 +518,11 @@ impl AnthropicStream {
                 .get("output_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            self.usage.input_tokens = input + cache_write;
+            // Normalize to total prompt tokens like the other providers so
+            // uncached = total - cache_read - cache_write is consistent.
+            self.usage.input_tokens = input + cache_write + cache_read;
             self.usage.cached_input_tokens = cache_read;
+            self.usage.cache_write_tokens = cache_write;
             self.usage.output_tokens = output;
             self.pending
                 .push_back(StreamEvent::Usage(self.usage.clone()));
@@ -557,10 +720,12 @@ impl AnthropicStream {
             }
         }
 
-        let stop_reason = if !calls.is_empty() || self.stop_reason.as_deref() == Some("tool_use") {
-            StopReason::ToolCalls
-        } else if self.stop_reason.as_deref() == Some("max_tokens") {
+        // max_tokens wins over partial tool_use: the completion gate keeps
+        // complete leading calls and drops the truncated tail.
+        let stop_reason = if self.stop_reason.as_deref() == Some("max_tokens") {
             StopReason::MaxTokens
+        } else if !calls.is_empty() || self.stop_reason.as_deref() == Some("tool_use") {
+            StopReason::ToolCalls
         } else {
             StopReason::EndTurn
         };
@@ -756,6 +921,296 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     value.parse::<f64>().ok().map(Duration::from_secs_f64)
 }
 
+// ---- bridge from the C Anthropic stream back into AnthropicStream ----
+
+struct AnthropicBridge {
+    sender: mpsc::UnboundedSender<StreamEvent>,
+    state: Mutex<AnthropicBridgeState>,
+    http_error: std::sync::Arc<AtomicBool>,
+}
+
+struct AnthropicBridgeState {
+    stream: AnthropicStream,
+    next_index: u32,
+    text_index: Option<u32>,
+    thinking_index: Option<u32>,
+}
+
+fn anthropic_bridge_state(idle: Duration) -> AnthropicStream {
+    AnthropicStream {
+        bytes: stream::empty().boxed(),
+        decoder: SseDecoder::new(),
+        pending: VecDeque::new(),
+        blocks: BTreeMap::new(),
+        usage: Usage::default(),
+        stop_reason: None,
+        finished: false,
+        finalized: false,
+        watchdog: StreamWatchdog::new(idle),
+    }
+}
+
+fn feed_anthropic(
+    state: &mut AnthropicBridgeState,
+    sender: &mpsc::UnboundedSender<StreamEvent>,
+    event: &str,
+    payload: Value,
+) {
+    state.stream.handle_event(&SseEvent {
+        event: Some(event.to_string()),
+        data: payload.to_string(),
+    });
+    while let Some(event) = state.stream.pending.pop_front() {
+        let _ = sender.send(event);
+    }
+}
+
+fn ensure_anthro_block(
+    state: &mut AnthropicBridgeState,
+    sender: &mpsc::UnboundedSender<StreamEvent>,
+    kind: &str,
+) -> u32 {
+    let existing = if kind == "text" {
+        state.text_index
+    } else {
+        state.thinking_index
+    };
+    if let Some(index) = existing {
+        return index;
+    }
+    let index = state.next_index;
+    state.next_index += 1;
+    if kind == "text" {
+        state.text_index = Some(index);
+        feed_anthropic(
+            state,
+            sender,
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index,
+                   "content_block": {"type": "text", "text": ""}}),
+        );
+    } else {
+        state.thinking_index = Some(index);
+        feed_anthropic(
+            state,
+            sender,
+            "content_block_start",
+            json!({"type": "content_block_start", "index": index,
+                   "content_block": {"type": "thinking", "thinking": ""}}),
+        );
+    }
+    index
+}
+
+fn anthro_userdata<'a>(userdata: *mut c_void) -> &'a AnthropicBridge {
+    unsafe { &*(userdata as *const AnthropicBridge) }
+}
+
+fn c_text(pointer: *const c_char, len: usize) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), len) })
+        .into_owned()
+}
+
+fn c_owned(pointer: *const c_char) -> Option<String> {
+    (!pointer.is_null()).then(|| {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+unsafe extern "C" fn anthro_on_text(delta: *const c_char, len: usize, userdata: *mut c_void) {
+    let bridge = anthro_userdata(userdata);
+    let text = c_text(delta, len);
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = ensure_anthro_block(&mut state, &bridge.sender, "text");
+    feed_anthropic(
+        &mut state,
+        &bridge.sender,
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": index,
+               "delta": {"type": "text_delta", "text": text}}),
+    );
+}
+
+unsafe extern "C" fn anthro_on_reasoning(delta: *const c_char, len: usize, userdata: *mut c_void) {
+    let bridge = anthro_userdata(userdata);
+    let text = c_text(delta, len);
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = ensure_anthro_block(&mut state, &bridge.sender, "thinking");
+    feed_anthropic(
+        &mut state,
+        &bridge.sender,
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": index,
+               "delta": {"type": "thinking_delta", "thinking": text}}),
+    );
+}
+
+unsafe extern "C" fn anthro_on_signature(signature: *const c_char, userdata: *mut c_void) {
+    let bridge = anthro_userdata(userdata);
+    let signature = c_owned(signature).unwrap_or_default();
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = ensure_anthro_block(&mut state, &bridge.sender, "thinking");
+    feed_anthropic(
+        &mut state,
+        &bridge.sender,
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": index,
+               "delta": {"type": "signature_delta", "signature": signature}}),
+    );
+}
+
+unsafe extern "C" fn anthro_on_tool_call(
+    index: u32,
+    id: *const c_char,
+    name: *const c_char,
+    arguments: *const c_char,
+    len: usize,
+    _signature: *const c_char,
+    userdata: *mut c_void,
+) {
+    let bridge = anthro_userdata(userdata);
+    let id = c_owned(id);
+    let name = c_owned(name);
+    let arguments = c_text(arguments, len);
+    // Synthetic indices never collide with tool_use blocks.
+    let block = 1_000 + index;
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if id.is_some() || name.is_some() {
+        feed_anthropic(
+            &mut state,
+            &bridge.sender,
+            "content_block_start",
+            json!({"type": "content_block_start", "index": block,
+                   "content_block": {"type": "tool_use", "id": id.unwrap_or_default(),
+                                     "name": name.unwrap_or_default(), "input": {}}}),
+        );
+    }
+    if !arguments.is_empty() {
+        feed_anthropic(
+            &mut state,
+            &bridge.sender,
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": block,
+                   "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+        );
+    }
+}
+
+unsafe extern "C" fn anthro_on_usage(
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+    _reasoning: u64,
+    userdata: *mut c_void,
+) {
+    let bridge = anthro_userdata(userdata);
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if input > 0 {
+        feed_anthropic(
+            &mut state,
+            &bridge.sender,
+            "message_start",
+            json!({"type": "message_start", "message": {"usage": {
+                "input_tokens": input,
+                "cache_creation_input_tokens": cache_write,
+                "cache_read_input_tokens": cached,
+                "output_tokens": output,
+            }}}),
+        );
+    } else if output > 0 {
+        feed_anthropic(
+            &mut state,
+            &bridge.sender,
+            "message_delta",
+            json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": output}}),
+        );
+    }
+}
+
+unsafe extern "C" fn anthro_on_finish(reason: *const c_char, userdata: *mut c_void) {
+    let bridge = anthro_userdata(userdata);
+    let reason = c_owned(reason).unwrap_or_default();
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    feed_anthropic(
+        &mut state,
+        &bridge.sender,
+        "message_delta",
+        json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+    );
+}
+
+unsafe extern "C" fn anthro_on_error(
+    kind: c_int,
+    _retryable: c_int,
+    watchdog: c_int,
+    stage: c_int,
+    retry_after_ms: c_int,
+    message: *const c_char,
+    userdata: *mut c_void,
+) {
+    let bridge = anthro_userdata(userdata);
+    let message = c_owned(message).unwrap_or_else(|| "provider error".to_string());
+    let mut error = ProviderError::new(anthropic_error_kind(kind), message);
+    if watchdog == 1 {
+        error = error.with_watchdog(crate::core::types::WatchdogKind::Idle);
+    } else if watchdog == 2 {
+        error = error.with_watchdog(crate::core::types::WatchdogKind::NoProgress);
+    }
+    if retry_after_ms > 0 {
+        error.retry_after = Some(Duration::from_millis(retry_after_ms as u64));
+    }
+    if stage == 1 {
+        bridge.http_error.store(true, Ordering::SeqCst);
+    }
+    let mut state = bridge
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.stream.fail(error);
+}
+
+unsafe extern "C" fn anthro_should_cancel(userdata: *mut c_void) -> c_int {
+    let bridge = anthro_userdata(userdata);
+    c_int::from(bridge.sender.is_closed())
+}
+
+/// Map `LlmErrorKind` numbers from `llm.h` onto trine's provider errors.
+fn anthropic_error_kind(kind: c_int) -> ProviderErrorKind {
+    match kind {
+        3 => ProviderErrorKind::AuthFailed,
+        4 => ProviderErrorKind::QuotaExhausted,
+        6 | 7 => ProviderErrorKind::ContextOverflow,
+        10 => ProviderErrorKind::RateLimited,
+        11 => ProviderErrorKind::Overloaded,
+        12 => ProviderErrorKind::TransportBroken,
+        _ => ProviderErrorKind::InvalidRequest,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +1359,70 @@ mod tests {
         assert_eq!(
             body["system"][0]["cache_control"]["type"],
             json!("ephemeral")
+        );
+    }
+
+    #[test]
+    fn cache_breakpoints_follow_the_warmer_and_tools_are_pinned() {
+        let provider = AnthropicProvider::new("http://unused", None);
+        let tools = vec![
+            crate::core::types::ToolDefinition {
+                name: "read".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            },
+            crate::core::types::ToolDefinition {
+                name: "bash".into(),
+                description: "bash".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        let request = ProviderRequest::new("claude", "sys", vec![])
+            .with_tools(tools)
+            .with_prompt_cache(false);
+        let body = provider.build_body(&request);
+        assert!(
+            body["system"][0].get("cache_control").is_none(),
+            "no breakpoint when the warmer says the cache is not worth it"
+        );
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool.get("cache_control").is_none())
+        );
+        let cached = provider.build_body(
+            &ProviderRequest::new("claude", "sys", vec![]).with_tools(vec![
+                crate::core::types::ToolDefinition {
+                    name: "read".into(),
+                    description: "read".into(),
+                    parameters: json!({"type": "object"}),
+                },
+            ]),
+        );
+        assert_eq!(
+            cached["tools"][0]["cache_control"]["type"],
+            json!("ephemeral"),
+            "the last tool carries the breakpoint that caches the whole schema prefix"
+        );
+    }
+
+    #[test]
+    fn native_compaction_branch_adds_context_management_only_when_asked() {
+        let provider = AnthropicProvider::new("http://unused", None);
+        assert!(
+            provider.capabilities().supports_native_compaction,
+            "anthropic advertises native compaction"
+        );
+        let plain = provider.build_body(&ProviderRequest::new("claude", "sys", vec![]));
+        assert!(plain.get("context_management").is_none());
+        let native = provider.build_body(
+            &ProviderRequest::new("claude", "sys", vec![]).with_native_compaction(true),
+        );
+        assert_eq!(
+            native["context_management"]["edits"][0]["type"],
+            json!("compact_20260112")
         );
     }
 }

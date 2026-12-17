@@ -1,7 +1,5 @@
-use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::path::Path;
-
-use crate::tools::fs::resolve_workspace_path;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -17,26 +15,79 @@ pub enum SnapshotError {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SavedState {
-    Bytes(Vec<u8>),
-    DidNotExist,
+#[repr(C)]
+struct TrineSnapshotStore {
+    _private: [u8; 0],
 }
 
-#[derive(Debug, Clone)]
-struct FileSnapshot {
-    rel_path: String,
-    state: SavedState,
+unsafe extern "C" {
+    fn trine_snapshot_new() -> *mut TrineSnapshotStore;
+    fn trine_snapshot_free(store: *mut TrineSnapshotStore);
+    fn trine_snapshot_capture(
+        store: *mut TrineSnapshotStore,
+        step: c_uint,
+        rel_path: *const c_char,
+        abs_path: *const c_char,
+    ) -> c_int;
+    fn trine_snapshot_has_step(store: *const TrineSnapshotStore, step: c_uint) -> c_int;
+    fn trine_snapshot_pre_image(
+        store: *const TrineSnapshotStore,
+        step: c_uint,
+        rel_path: *const c_char,
+        out_len: *mut usize,
+        existed: *mut c_int,
+    ) -> *mut c_char;
+    fn trine_snapshot_rollback(
+        store: *mut TrineSnapshotStore,
+        step: c_uint,
+        workspace_root: *const c_char,
+        restored_out: *mut *mut *mut c_char,
+    ) -> c_int;
+    fn trine_snapshot_undo_last(
+        store: *mut TrineSnapshotStore,
+        workspace_root: *const c_char,
+        step_out: *mut c_uint,
+    ) -> c_int;
+    fn trine_snapshot_steps(store: *const TrineSnapshotStore, steps_out: *mut *mut c_uint)
+    -> usize;
+    fn trine_string_array_free(array: *mut *mut c_char, count: usize);
+    fn trine_free(pointer: *mut c_void);
 }
 
-#[derive(Debug, Default)]
+fn c_path(path: &Path) -> Result<CString, SnapshotError> {
+    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| SnapshotError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"),
+    })
+}
+
+/// Per-step file pre-images for atomic rollback. The data lives in the shared
+/// C core (`colo-core/src/trine-snapshot.c`); this is a thin owner.
+#[derive(Debug)]
 pub struct SnapshotStore {
-    steps: BTreeMap<u32, Vec<FileSnapshot>>,
+    raw: *mut TrineSnapshotStore,
+}
+
+// The C store is only touched through &mut/&self under a Mutex.
+unsafe impl Send for SnapshotStore {}
+
+impl Drop for SnapshotStore {
+    fn drop(&mut self) {
+        unsafe { trine_snapshot_free(self.raw) };
+    }
+}
+
+impl Default for SnapshotStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SnapshotStore {
     pub fn new() -> Self {
-        Self::default()
+        let raw = unsafe { trine_snapshot_new() };
+        assert!(!raw.is_null(), "colo-core: snapshot allocation failed");
+        Self { raw }
     }
 
     pub fn capture_before_write(
@@ -45,38 +96,43 @@ impl SnapshotStore {
         rel_path: &str,
         abs_path: &Path,
     ) -> Result<(), SnapshotError> {
-        let entries = self.steps.entry(step_id).or_default();
-        if entries.iter().any(|e| e.rel_path == rel_path) {
-            return Ok(());
+        let rel = CString::new(rel_path).map_err(|_| SnapshotError::Io {
+            path: rel_path.to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"),
+        })?;
+        let abs = c_path(abs_path)?;
+        let code = unsafe { trine_snapshot_capture(self.raw, step_id, rel.as_ptr(), abs.as_ptr()) };
+        if code < 0 {
+            return Err(SnapshotError::Io {
+                path: abs_path.display().to_string(),
+                source: std::io::Error::from_raw_os_error(-code),
+            });
         }
-        let state = match std::fs::read(abs_path) {
-            Ok(bytes) => SavedState::Bytes(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SavedState::DidNotExist,
-            Err(source) => {
-                return Err(SnapshotError::Io {
-                    path: abs_path.display().to_string(),
-                    source,
-                });
-            }
-        };
-        entries.push(FileSnapshot {
-            rel_path: rel_path.to_string(),
-            state,
-        });
         Ok(())
     }
 
     pub fn pre_image(&self, step_id: u32, rel_path: &str) -> Option<String> {
-        let entries = self.steps.get(&step_id)?;
-        let entry = entries.iter().rev().find(|e| e.rel_path == rel_path)?;
-        Some(match &entry.state {
-            SavedState::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            SavedState::DidNotExist => String::new(),
-        })
+        let rel = CString::new(rel_path).ok()?;
+        let mut len = 0usize;
+        let pointer = unsafe {
+            trine_snapshot_pre_image(
+                self.raw,
+                step_id,
+                rel.as_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+            )
+        };
+        if pointer.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), len) }.to_vec();
+        unsafe { trine_free(pointer.cast::<c_void>()) };
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn has_step(&self, step_id: u32) -> bool {
-        self.steps.contains_key(&step_id)
+        unsafe { trine_snapshot_has_step(self.raw, step_id) != 0 }
     }
 
     pub fn rollback_step(
@@ -84,60 +140,64 @@ impl SnapshotStore {
         step_id: u32,
         workspace_root: &Path,
     ) -> Result<Vec<String>, SnapshotError> {
-        let Some(entries) = self.steps.remove(&step_id) else {
-            return Ok(Vec::new());
-        };
-        let mut restored = Vec::with_capacity(entries.len());
-        for entry in entries.iter().rev() {
-            restore(entry, workspace_root)?;
+        let root = c_path(workspace_root)?;
+        let mut restored: *mut *mut c_char = std::ptr::null_mut();
+        let code =
+            unsafe { trine_snapshot_rollback(self.raw, step_id, root.as_ptr(), &mut restored) };
+        if code < 0 {
+            const EPERM: c_int = 1;
+            return Err(if code == -EPERM {
+                SnapshotError::Path {
+                    path: step_id.to_string(),
+                    source: crate::tools::fs::FsError::PathEscape(step_id.to_string()),
+                }
+            } else {
+                SnapshotError::Io {
+                    path: workspace_root.display().to_string(),
+                    source: std::io::Error::from_raw_os_error(-code),
+                }
+            });
         }
-        for entry in &entries {
-            restored.push(entry.rel_path.clone());
+        let count = code as usize;
+        let mut out = Vec::with_capacity(count);
+        if !restored.is_null() {
+            for index in 0..count {
+                let pointer = unsafe { *restored.add(index) };
+                if !pointer.is_null() {
+                    out.push(
+                        unsafe { CStr::from_ptr(pointer) }
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            unsafe { trine_string_array_free(restored, count) };
         }
-        Ok(restored)
+        Ok(out)
     }
 
     pub fn undo_last_step(&mut self, workspace_root: &Path) -> Result<Option<u32>, SnapshotError> {
-        let Some(step_id) = self.steps.keys().next_back().copied() else {
-            return Ok(None);
-        };
-        self.rollback_step(step_id, workspace_root)?;
-        Ok(Some(step_id))
+        let root = c_path(workspace_root)?;
+        let mut step: c_uint = 0;
+        let code = unsafe { trine_snapshot_undo_last(self.raw, root.as_ptr(), &mut step) };
+        if code < 0 {
+            return Err(SnapshotError::Io {
+                path: workspace_root.display().to_string(),
+                source: std::io::Error::from_raw_os_error(-code),
+            });
+        }
+        Ok((code == 1).then_some(step))
     }
 
     pub fn steps(&self) -> Vec<u32> {
-        self.steps.keys().copied().collect()
-    }
-}
-
-fn restore(entry: &FileSnapshot, workspace_root: &Path) -> Result<(), SnapshotError> {
-    let target = resolve_workspace_path(workspace_root, &entry.rel_path).map_err(|source| {
-        SnapshotError::Path {
-            path: entry.rel_path.clone(),
-            source,
+        let mut steps: *mut c_uint = std::ptr::null_mut();
+        let count = unsafe { trine_snapshot_steps(self.raw, &mut steps) };
+        if steps.is_null() {
+            return Vec::new();
         }
-    })?;
-    match &entry.state {
-        SavedState::Bytes(bytes) => {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|source| SnapshotError::Io {
-                    path: target.display().to_string(),
-                    source,
-                })?;
-            }
-            std::fs::write(&target, bytes).map_err(|source| SnapshotError::Io {
-                path: target.display().to_string(),
-                source,
-            })
-        }
-        SavedState::DidNotExist => match std::fs::remove_file(&target) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(SnapshotError::Io {
-                path: target.display().to_string(),
-                source,
-            }),
-        },
+        let out = unsafe { std::slice::from_raw_parts(steps, count) }.to_vec();
+        unsafe { trine_free(steps.cast::<c_void>()) };
+        out
     }
 }
 
@@ -208,5 +268,18 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), b"v2");
         assert_eq!(store.undo_last_step(root).unwrap(), Some(3));
         assert_eq!(store.undo_last_step(root).unwrap(), None);
+    }
+
+    #[test]
+    fn pre_image_and_steps_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt");
+        std::fs::write(&path, "before").unwrap();
+        let mut store = SnapshotStore::new();
+        store.capture_before_write(4, "x.txt", &path).unwrap();
+        store.capture_before_write(2, "x.txt", &path).unwrap();
+        assert_eq!(store.pre_image(4, "x.txt").as_deref(), Some("before"));
+        assert_eq!(store.pre_image(9, "x.txt"), None);
+        assert_eq!(store.steps(), vec![2, 4]);
     }
 }

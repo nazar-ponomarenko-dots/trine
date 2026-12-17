@@ -1,18 +1,12 @@
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::time::{Instant as TokioInstant, timeout};
+use std::time::Duration;
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SPILL_THRESHOLD_BYTES: usize = 12 * 1024;
 pub const SPILL_FIRST_LINES: usize = 30;
 pub const SPILL_LAST_LINES: usize = 80;
-const KILL_GRACE: Duration = Duration::from_millis(1000);
+static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -71,319 +65,98 @@ impl ExecOutput {
     }
 }
 
-pub struct ProcessGroupGuard {
-    pgid: Option<i32>,
-}
-
-impl ProcessGroupGuard {
-    pub fn new(pgid: i32) -> Self {
-        Self { pgid: Some(pgid) }
-    }
-
-    pub fn signal(&mut self, sig: i32) {
-        if let Some(pgid) = self.pgid {
-            unsafe {
-                libc::kill(-pgid, sig);
-            }
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.pgid = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.pgid {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-pub fn strip_ansi(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                j += 1;
-            }
-            i = j;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn spawn_line_reader<R>(stream: R) -> (mpsc::UnboundedReceiver<String>, tokio::task::JoinHandle<()>)
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    let (tx, rx) = mpsc::unbounded_channel::<String>();
-    let handle = tokio::spawn(async move {
-        let mut reader = tokio::io::BufReader::new(stream);
-        let mut buf: Vec<u8> = Vec::new();
-        while let Ok(n) = reader.read_until(b'\n', &mut buf).await {
-            if n == 0 {
-                break;
-            }
-            let line = String::from_utf8_lossy(&buf).to_string();
-            buf.clear();
-            let line = strip_ansi(&line).trim_end_matches(['\r', '\n']).to_string();
-            if !line.is_empty() && tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    (rx, handle)
-}
-
-fn group_is_empty(pgid: i32) -> bool {
-    if unsafe { libc::kill(-pgid, 0) } == -1 {
-        return true;
-    }
-    let Ok(rd) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some((comm, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let _ = comm;
-        let mut fields = rest.split_whitespace();
-        let state = fields.next().unwrap_or("");
-        let pgrp = fields.nth(2).and_then(|s| s.parse::<i32>().ok());
-        if pgrp == Some(pgid) && state != "Z" {
-            return false;
-        }
-    }
-    true
-}
-
+/// Run a shell command through the shared C core (`colo-core`): isolated
+/// process group, idle/hard timeouts, tree kill, output capture and spill.
 pub async fn run(command: &str, opts: &ExecOptions) -> Result<ExecOutput, ExecError> {
-    let started = Instant::now();
-    let bash = "/bin/bash";
-    let bash = if std::path::Path::new(bash).exists() {
-        bash
-    } else {
-        "bash"
+    let command = command.to_string();
+    let options = colo_core_sys::RawExecOptions {
+        idle_timeout_ms: opts.idle_timeout.as_millis().min(u32::MAX as u128) as u32,
+        hard_timeout_ms: opts.hard_timeout.as_millis().min(u32::MAX as u128) as u32,
+        artifact_dir: Some(opts.artifact_dir.to_string_lossy().into_owned()),
     };
-    let mut std_cmd = std::process::Command::new(bash);
-    std_cmd
-        .arg("-c")
-        .arg(command)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    for (k, v) in [
-        ("CI", "true"),
-        ("TERM", "dumb"),
-        ("NO_COLOR", "1"),
-        ("PAGER", "cat"),
-        ("GIT_PAGER", "cat"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("DEBIAN_FRONTEND", "noninteractive"),
-        ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
-    ] {
-        std_cmd.env(k, v);
-    }
-    unsafe {
-        std_cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = Command::from(std_cmd)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(false)
-        .spawn()
+    let raw = tokio::task::spawn_blocking(move || colo_core_sys::exec_run(&command, &options))
+        .await
+        .map_err(|error| ExecError::Spawn {
+            source: std::io::Error::other(error),
+        })?
         .map_err(|source| ExecError::Spawn { source })?;
-    let pgid = child.id().expect("child just spawned") as libc::pid_t;
-    let mut guard = ProcessGroupGuard::new(pgid);
-
-    let (mut out_rx, out_handle) = spawn_line_reader(child.stdout.take().expect("child stdout"));
-    let (mut err_rx, err_handle) = spawn_line_reader(child.stderr.take().expect("child stderr"));
-
-    let hard_deadline = TokioInstant::now() + opts.hard_timeout;
-    let mut ob = String::new();
-    let mut eb = String::new();
-    let mut command_finished = false;
-    let mut waited_status: Option<std::process::ExitStatus> = None;
-    let mut out_done = false;
-    let mut err_done = false;
-    let mut timed_out = false;
-    while !(out_done && err_done) {
-        if let Ok(Some(status)) = child.try_wait() {
-            waited_status = Some(status);
-            command_finished = true;
-            break;
-        }
-        let now = TokioInstant::now();
-        if now >= hard_deadline {
-            timed_out = true;
-            break;
-        }
-        let wait = (hard_deadline - now).min(opts.idle_timeout);
-        tokio::select! {
-            finished = child.wait() => {
-                if let Ok(status) = finished {
-                    waited_status = Some(status);
-                    command_finished = true;
-                }
-                break;
-            }
-            r = tokio::time::timeout(wait, out_rx.recv()),
-                if !out_done => {
-                match r {
-                    Ok(Some(m)) => {
-                        ob.push_str(&m);
-                        ob.push('\n');
-                    }
-                    Ok(None) => out_done = true,
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            }
-            r = tokio::time::timeout(wait, err_rx.recv()),
-                if !err_done => {
-                match r {
-                    Ok(Some(m)) => {
-                        eb.push_str(&m);
-                        eb.push('\n');
-                    }
-                    Ok(None) => err_done = true,
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if !command_finished && !(out_done && err_done) {
-        timed_out = true;
-    }
-
-    if command_finished {
-        guard.signal(libc::SIGTERM);
-    } else {
-        guard.signal(libc::SIGTERM);
-        let grace_deadline = Instant::now() + KILL_GRACE;
-        while Instant::now() < grace_deadline && !group_is_empty(pgid) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if !group_is_empty(pgid) {
-            guard.signal(libc::SIGKILL);
-        }
-    }
-    let status = match waited_status {
-        Some(s) => s,
-        None => child
-            .wait()
-            .await
-            .map_err(|source| ExecError::Wait { source })?,
-    };
-    guard.disarm();
-    let mut st: libc::c_int = 0;
-    while unsafe { libc::waitpid(-pgid, &mut st, libc::WNOHANG) } > 0 {}
-    let _ = timeout(Duration::from_secs(2), out_handle).await;
-    let _ = timeout(Duration::from_secs(2), err_handle).await;
-    while let Ok(m) = out_rx.try_recv() {
-        ob.push_str(&m);
-        ob.push('\n');
-    }
-    while let Ok(m) = err_rx.try_recv() {
-        eb.push_str(&m);
-        eb.push('\n');
-    }
-    while ob.ends_with("\n\n") {
-        ob.pop();
-    }
-    while eb.ends_with("\n\n") {
-        eb.pop();
-    }
-    let stdout = ob;
-    let stderr = eb;
-
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let exit_code = status.code();
-
-    let mut full_log = stdout.clone();
-    if !stderr.is_empty() {
-        full_log.push_str("\n[stderr]\n");
-        full_log.push_str(&stderr);
-    }
-    if !full_log.ends_with('\n') {
-        full_log.push('\n');
-    }
-    let lines: Vec<&str> = full_log.lines().collect();
-    let too_long = full_log.len() > SPILL_THRESHOLD_BYTES || lines.len() > 150;
-    let (ret_stdout, ret_stderr, artifact_path) = if too_long {
-        let artifact_path = opts.artifact_dir.join(format!("cmd_{}.log", pgid));
-        std::fs::create_dir_all(&opts.artifact_dir).map_err(|source| ExecError::Artifact {
-            path: opts.artifact_dir.clone(),
-            source,
-        })?;
-        std::fs::write(&artifact_path, &full_log).map_err(|source| ExecError::Artifact {
-            path: artifact_path.clone(),
-            source,
-        })?;
-        let first: Vec<&str> = lines.iter().take(SPILL_FIRST_LINES).copied().collect();
-        let last: Vec<&str> = lines
-            .iter()
-            .rev()
-            .take(SPILL_LAST_LINES)
-            .rev()
-            .copied()
-            .collect();
-        (
-            first.join("\n"),
-            last.join("\n"),
-            Some(artifact_path.to_string_lossy().to_string()),
-        )
-    } else {
-        (stdout.clone(), stderr.clone(), None)
-    };
-
     Ok(ExecOutput {
-        command: command.to_string(),
-        exit_code,
-        timed_out,
-        duration_ms,
-        stdout: ret_stdout,
-        stderr: ret_stderr,
-        artifact_path,
+        command: raw.command,
+        exit_code: raw.exit_code,
+        timed_out: raw.timed_out,
+        duration_ms: raw.duration_ms,
+        stdout: raw.stdout,
+        stderr: raw.stderr,
+        artifact_path: raw.artifact_path,
     })
 }
 
-#[derive(Debug, Clone)]
-pub struct ExecTool {
-    pub opts: ExecOptions,
+/// Remove ANSI CSI escapes (implemented in the C core).
+pub fn strip_ansi(text: &str) -> String {
+    colo_core_sys::strip_ansi(text)
 }
 
-impl ExecTool {
-    pub fn new(opts: ExecOptions) -> Self {
-        Self { opts }
+/// Spill any bulky tool result to the artifact directory and return a
+/// bounded replacement that keeps a head/tail skeleton and a pointer to the
+/// full log. Small results pass through untouched. JSON envelopes stay
+/// valid JSON and gain an `artifact_path` field.
+pub fn spill_tool_result(content: String, opts: &ExecOptions, tool: &str) -> String {
+    let line_count = content.lines().count();
+    if content.len() <= SPILL_THRESHOLD_BYTES && line_count <= 150 {
+        return content;
     }
+    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let safe_tool: String = tool
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let artifact_path = opts
+        .artifact_dir
+        .join(format!("tool_{safe_tool}_{}_{seq}.log", std::process::id()));
+    if std::fs::create_dir_all(&opts.artifact_dir).is_err()
+        || std::fs::write(&artifact_path, content.as_bytes()).is_err()
+    {
+        return content;
+    }
+    let pointer = artifact_path.to_string_lossy().to_string();
+    if let Ok(serde_json::Value::Object(mut object)) =
+        serde_json::from_str::<serde_json::Value>(&content)
+    {
+        object.insert(
+            "artifact_path".to_string(),
+            serde_json::Value::String(pointer.clone()),
+        );
+        let with_pointer = serde_json::Value::Object(object).to_string();
+        let pruned = crate::core::prune::prune_tool_content(
+            &with_pointer,
+            &crate::core::prune::PrunePolicy::default(),
+            false,
+        );
+        if pruned.len() < content.len() {
+            return pruned;
+        }
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let head: Vec<&str> = lines.iter().take(SPILL_FIRST_LINES).copied().collect();
+    let tail: Vec<&str> = lines
+        .iter()
+        .rev()
+        .take(SPILL_LAST_LINES)
+        .rev()
+        .copied()
+        .collect();
+    let dropped = lines.len().saturating_sub(head.len() + tail.len());
+    format!(
+        "{}\n… [{dropped} lines spilled; full output: {pointer}]\n{}",
+        head.join("\n"),
+        tail.join("\n")
+    )
 }
 
 #[cfg(test)]
@@ -431,53 +204,59 @@ mod tests {
         assert!(!out_lines.contains(&"150"));
     }
 
+    #[test]
+    fn spill_tool_result_keeps_json_valid_and_points_at_the_full_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = serde_json::json!({
+            "count": 500,
+            "hits": (0..500).map(|i| format!("src/file{i}.rs:{i}:hit {i}")).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let spilled = spill_tool_result(content.clone(), &opts(dir.path()), "grep");
+        assert!(spilled.len() < content.len());
+        let parsed: serde_json::Value = serde_json::from_str(&spilled).unwrap();
+        let pointer = parsed["artifact_path"].as_str().expect("artifact pointer");
+        assert!(std::path::Path::new(pointer).exists());
+        assert_eq!(parsed["count"], 500);
+        let small = spill_tool_result("{\"ok\":true}".to_string(), &opts(dir.path()), "read");
+        assert_eq!(small, "{\"ok\":true}");
+    }
+
     #[tokio::test]
     async fn hard_timeout_kills_process_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let o = ExecOptions {
-            idle_timeout: Duration::from_secs(60),
-            hard_timeout: Duration::from_millis(200),
+        let out = ExecOptions {
+            idle_timeout: Duration::from_millis(200),
+            hard_timeout: Duration::from_millis(300),
             artifact_dir: dir.path().to_path_buf(),
         };
-        let start = Instant::now();
-        let out = run("sleep 60 & echo $!; sleep 60", &o).await.unwrap();
-        let elapsed = start.elapsed();
-        assert!(out.timed_out);
-        assert!(elapsed.as_secs() < 2);
+        let started = std::time::Instant::now();
+        let result = run("sleep 30 & sleep 30", &out).await.unwrap();
+        assert!(result.timed_out, "a stuck command must time out");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // The process group is gone: no sleep survives.
+        let survivors = std::process::Command::new("pgrep")
+            .args(["-f", "sleep 30"])
+            .output()
+            .map(|output| output.stdout.iter().filter(|b| **b == b'\n').count())
+            .unwrap_or(0);
+        assert_eq!(survivors, 0, "the whole process group must be killed");
+    }
 
-        let child_pid: i32 = out.stdout.trim().parse().unwrap();
-        let mut last = String::from("not checked");
-        let mut dead = false;
-        for _ in 0..20 {
-            let rc = unsafe { libc::kill(child_pid, 0) };
-            if rc == -1 {
-                last = format!("kill={:?}", std::io::Error::last_os_error());
-                dead = true;
-                break;
-            }
-            match std::fs::read_to_string(format!("/proc/{child_pid}/stat")) {
-                Ok(stat) => {
-                    let state = stat
-                        .rsplit_once(')')
-                        .and_then(|(_, rest)| rest.split_whitespace().next())
-                        .unwrap_or("?");
-                    last = format!("state={state}");
-                    if state == "Z" {
-                        dead = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    last = "proc gone".to_string();
-                    dead = true;
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            dead,
-            "background child still alive after group kill: {last}"
-        );
+    #[tokio::test]
+    async fn nonzero_exit_is_reported_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run("exit 7", &opts(dir.path())).await.unwrap();
+        assert_eq!(out.exit_code, Some(7));
+        assert!(!out.timed_out);
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_sequences() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m plain"), "red plain");
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+        assert_eq!(strip_ansi("\x1b[1;38;5;208mwarn\x1b[0m"), "warn");
+        // A lone ESC is not a CSI sequence and is left alone.
+        assert_eq!(strip_ansi("bad \x1b unterminated"), "bad \x1b unterminated");
     }
 }

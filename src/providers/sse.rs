@@ -165,4 +165,98 @@ mod tests {
         assert_eq!(events[0].data, "one");
         assert_eq!(events[1].data, "two");
     }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next() as usize) % n
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_random_bytes_never_panic_and_match_whole_feed() {
+        let mut rng = FuzzRng(0x9E37_79B9_7F4A_7C15);
+        for case in 0..300 {
+            let len = rng.below(160);
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push((rng.next() & 0xff) as u8);
+            }
+            let mut whole = SseDecoder::new();
+            whole.feed(&bytes);
+            let expected = collect_all(&mut whole);
+            let mut incremental = SseDecoder::new();
+            let mut actual = Vec::new();
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let step = 1 + rng.below(8);
+                let end = (offset + step).min(bytes.len());
+                incremental.feed(&bytes[offset..end]);
+                actual.extend(collect_all(&mut incremental));
+                offset = end;
+            }
+            actual.extend(collect_all(&mut incremental));
+            assert_eq!(actual, expected, "chunk divergence in case {case}");
+            assert_eq!(
+                incremental.buffered(),
+                whole.buffered(),
+                "buffered divergence in case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuzz_structured_sse_frames_match_single_byte_streaming() {
+        let pieces = [
+            "data: hello",
+            "data:{\"a\":1}",
+            "event: delta",
+            ": keepalive",
+            "",
+            "data: [DONE]",
+            "\r",
+            "\n",
+            "\n\n",
+            "\r\n\r\n",
+            "data: Привет 🚀",
+            "\u{0}",
+        ];
+        let mut rng = FuzzRng(0xD1B5_4A32_D192_ED03);
+        for _ in 0..200 {
+            let mut body = String::new();
+            let count = rng.below(25);
+            for _ in 0..count {
+                body.push_str(pieces[rng.below(pieces.len())]);
+                if rng.below(2) == 0 {
+                    body.push('\n');
+                }
+            }
+            let bytes = body.as_bytes();
+            let mut whole = SseDecoder::new();
+            whole.feed(bytes);
+            let expected = collect_all(&mut whole);
+            let mut bytewise = SseDecoder::new();
+            let mut actual = Vec::new();
+            for byte in bytes {
+                bytewise.feed(std::slice::from_ref(byte));
+                actual.extend(collect_all(&mut bytewise));
+            }
+            actual.extend(collect_all(&mut bytewise));
+            assert_eq!(actual, expected);
+        }
+    }
 }

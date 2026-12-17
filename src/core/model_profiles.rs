@@ -298,12 +298,14 @@ pub fn builtin_profile(model: &str, is_local: bool) -> Option<ModelProfile> {
 
 fn generic_profile(provider_window: Option<usize>, is_local: bool) -> ModelProfile {
     let window = provider_window.unwrap_or(if is_local { 8_192 } else { 131_072 });
-    let output = if is_local {
-        window.min(4_096)
-    } else {
-        8_192
-    };
+    let output = if is_local { window.min(4_096) } else { 8_192 };
     free(window, output)
+}
+
+/// Context window from the shared C core's embedded models.dev catalog
+/// (`models_db.c`), or 0 when the catalog has no entry.
+pub fn catalog_context_window(model: &str) -> usize {
+    colo_core_sys::catalog_context_window(model).max(0) as usize
 }
 
 fn override_matches(key: &str, model: &str) -> bool {
@@ -323,20 +325,38 @@ pub fn resolve_model_profile(
     overrides: &HashMap<String, ModelProfileOverride>,
     class: Option<ModelClass>,
 ) -> ModelProfile {
-    // Priority: user's class choice -> built-in registry -> generic window.
-    // Explicit `[models.profiles]` entries are applied last and win over all.
+    // Priority: user's class choice -> built-in registry -> shared model
+    // catalog -> generic window. Explicit `[models.profiles]` entries are
+    // applied last and win over all.
+    let catalog_window = if class.is_none() && !is_local && builtin_profile(model, false).is_none()
+    {
+        let window = catalog_context_window(model);
+        (window >= 4_096).then_some(window)
+    } else {
+        None
+    };
     let mut profile = match class {
         Some(class) => class.profile(is_local),
-        None => builtin_profile(model, is_local)
-            .unwrap_or_else(|| generic_profile(provider_window, is_local)),
+        None => match builtin_profile(model, is_local) {
+            Some(profile) => profile,
+            None => {
+                let mut profile = generic_profile(provider_window, is_local);
+                if let Some(window) = catalog_window {
+                    profile.context_window = window;
+                }
+                profile
+            }
+        },
     };
     // A provider window is a hard fact for local runtimes (it is the num_ctx
     // we actually send) and the only signal when no class was chosen. For a
     // remote model with an explicit class it is just a provider-kind guess
     // (128k for openai-compat), so it must not silently shrink a frontier
-    // preset to a fifth of its window.
+    // preset to a fifth of its window. A catalog hit is more specific than
+    // the provider default, so it is not shrunk either.
     if let Some(window) = provider_window
         && (class.is_none() || is_local)
+        && catalog_window.is_none()
     {
         profile.context_window = profile.context_window.min(window);
     }
@@ -384,6 +404,50 @@ mod tests {
     }
 
     #[test]
+    fn catalog_fills_the_window_for_unknown_models() {
+        let overrides = HashMap::new();
+        // In the shared models.dev catalog, not in trine's hand-written set.
+        let profile = resolve_model_profile(
+            "deepseek-v4.1-flash-1214",
+            Some(128_000),
+            false,
+            &overrides,
+            None,
+        );
+        assert!(
+            profile.context_window > 128_000,
+            "catalog window must beat the provider default: {}",
+            profile.context_window
+        );
+        let fallback = resolve_model_profile(
+            "totally-unknown-model-xyz",
+            Some(128_000),
+            false,
+            &overrides,
+            None,
+        );
+        assert_eq!(fallback.context_window, 128_000);
+        // Local runtimes use num_ctx, never the catalog.
+        let local = resolve_model_profile(
+            "deepseek-v4.1-flash-1214",
+            Some(8_192),
+            true,
+            &overrides,
+            None,
+        );
+        assert_eq!(local.context_window, 8_192);
+        // An explicit class still wins.
+        let class = resolve_model_profile(
+            "deepseek-v4.1-flash-1214",
+            Some(128_000),
+            false,
+            &overrides,
+            Some(ModelClass::Weak),
+        );
+        assert_eq!(class.context_window, 16_384);
+    }
+
+    #[test]
     fn overrides_win_and_prefix_match() {
         let mut overrides = HashMap::new();
         overrides.insert(
@@ -394,8 +458,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        let profile =
-            resolve_model_profile("ollama/qwen2.5-coder:14b", Some(16_384), true, &overrides, None);
+        let profile = resolve_model_profile(
+            "ollama/qwen2.5-coder:14b",
+            Some(16_384),
+            true,
+            &overrides,
+            None,
+        );
         assert_eq!(profile.context_window, 8_192);
         assert_eq!(profile.max_output_tokens, 4_096);
     }
@@ -510,19 +579,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let capped = resolve_model_profile(
-            "mystery",
-            None,
-            false,
-            &overrides,
-            Some(ModelClass::Strong),
-        );
+        let capped =
+            resolve_model_profile("mystery", None, false, &overrides, Some(ModelClass::Strong));
         assert_eq!(capped.context_window, 8_192, "explicit override wins");
     }
 
     #[test]
     fn short_name_strips_provider_and_tag() {
-        assert_eq!(short_model_name("ollama/qwen2.5-coder:14b"), "qwen2.5-coder");
+        assert_eq!(
+            short_model_name("ollama/qwen2.5-coder:14b"),
+            "qwen2.5-coder"
+        );
         assert_eq!(short_model_name("gpt-4o"), "gpt-4o");
     }
 }

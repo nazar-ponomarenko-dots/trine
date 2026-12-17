@@ -178,7 +178,11 @@ pub fn strip_summary_tags(text: &str) -> String {
             Some(tag) => {
                 out.push_str(&rest[..start]);
                 let body = &rest[start + tag.len()..];
-                let close = if tag == "<summary>" { "</summary>" } else { "</trine_summary>" };
+                let close = if tag == "<summary>" {
+                    "</summary>"
+                } else {
+                    "</trine_summary>"
+                };
                 match body.find(close) {
                     Some(end) => rest = &body[end + close.len()..],
                     None => {
@@ -224,7 +228,10 @@ mod tests {
 
     #[test]
     fn extract_summary_requires_a_tag() {
-        assert_eq!(extract_summary("done <summary>fixed it</summary>"), Some("fixed it".to_string()));
+        assert_eq!(
+            extract_summary("done <summary>fixed it</summary>"),
+            Some("fixed it".to_string())
+        );
         assert_eq!(
             extract_summary("<trine_summary>ran tests</trine_summary>"),
             Some("ran tests".to_string())
@@ -300,29 +307,34 @@ mod tests {
         assert!(text.contains("parent rules"));
     }
 
-
     #[test]
     fn gemini_and_cursor_rules_are_recognized() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("GEMINI.md"), "gemini rules").unwrap();
-        assert!(load_project_instructions(dir.path())
-            .unwrap()
-            .contains("gemini rules"));
+        assert!(
+            load_project_instructions(dir.path())
+                .unwrap()
+                .contains("gemini rules")
+        );
 
         std::fs::remove_file(dir.path().join("GEMINI.md")).unwrap();
         std::fs::write(dir.path().join(".cursorrules"), "cursor rules").unwrap();
-        assert!(load_project_instructions(dir.path())
-            .unwrap()
-            .contains("cursor rules"));
+        assert!(
+            load_project_instructions(dir.path())
+                .unwrap()
+                .contains("cursor rules")
+        );
     }
 
     #[test]
     fn claude_local_md_is_recognized() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("CLAUDE.local.md"), "local rules").unwrap();
-        assert!(load_project_instructions(dir.path())
-            .unwrap()
-            .contains("local rules"));
+        assert!(
+            load_project_instructions(dir.path())
+                .unwrap()
+                .contains("local rules")
+        );
     }
 
     #[test]
@@ -334,9 +346,11 @@ mod tests {
             "copilot rules",
         )
         .unwrap();
-        assert!(load_project_instructions(dir.path())
-            .unwrap()
-            .contains("copilot rules"));
+        assert!(
+            load_project_instructions(dir.path())
+                .unwrap()
+                .contains("copilot rules")
+        );
     }
 
     #[test]

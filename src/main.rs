@@ -71,6 +71,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     Run(Box<RunArgs>),
+    /// Classic line-oriented terminal UI: no full-screen drawing, no mouse.
+    Cli(Box<TuiArgs>),
     Tui(Box<TuiArgs>),
     Drive(Box<TuiArgs>),
     Web(Box<WebArgs>),
@@ -150,6 +152,10 @@ struct TuiArgs {
     /// Optional hard cap on agent steps. Unlimited by default.
     #[arg(long = "max-steps")]
     max_steps: Option<usize>,
+
+    /// Show `<summary>` blocks in the classic CLI (hidden by default).
+    #[arg(long)]
+    summary: bool,
 }
 
 #[derive(Debug, Args)]
@@ -345,6 +351,13 @@ async fn main() {
                 1
             }
         },
+        Commands::Cli(args) => match run_cli_command(*args).await {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("error: {message}");
+                1
+            }
+        },
         Commands::Tui(args) => match run_tui_command(*args).await {
             Ok(()) => 0,
             Err(message) => {
@@ -535,6 +548,12 @@ fn opentui_available() -> bool {
             .is_ok_and(|s| s.success())
 }
 
+async fn run_cli_command(args: TuiArgs) -> Result<(), String> {
+    let show_summary = args.summary;
+    let (options, primary, fallbacks) = build_tui_engine(args)?;
+    trine::cli::run_classic_cli(options, primary, fallbacks, show_summary).await
+}
+
 async fn run_tui_command(args: TuiArgs) -> Result<(), String> {
     let (options, primary, fallbacks) = build_tui_engine(args)?;
     if !opentui_available() {
@@ -557,7 +576,8 @@ async fn run_drive_command(args: TuiArgs) -> Result<(), String> {
 async fn run_web_command(args: WebArgs) -> Result<(), String> {
     if !opentui_available() {
         return Err(
-            "web UI needs bun: install bun (https://bun.sh) and run `bun install` in tui/".to_string(),
+            "web UI needs bun: install bun (https://bun.sh) and run `bun install` in tui/"
+                .to_string(),
         );
     }
     let app_dir = std::env::var("TRINE_TUI_DIR")
@@ -573,7 +593,10 @@ async fn run_web_command(args: WebArgs) -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if !workspace.is_dir() {
-        return Err(format!("workspace is not a directory: {}", workspace.display()));
+        return Err(format!(
+            "workspace is not a directory: {}",
+            workspace.display()
+        ));
     }
     let _ = ensure_trine_ignored(&workspace);
     let mut command = tokio::process::Command::new("bun");
@@ -780,6 +803,25 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
     let oracle = resolve_oracle(&args, &cfg, &workspace)?;
     let mut registry = ToolRegistry::new(&workspace);
     registry.set_hashline_legacy(args.hashline_legacy);
+    registry.set_hooks(cfg.hooks.clone());
+    if !cfg.mcp.is_empty() {
+        let mcp = trine::mcp::McpManager::connect_all(&workspace, cfg.mcp.clone()).await;
+        for status in mcp.statuses().await {
+            eprintln!(
+                "[mcp {}] {} tools={} resources={} prompts={}{}",
+                status.name,
+                status.status,
+                status.tools,
+                status.resources,
+                status.prompts,
+                status
+                    .error
+                    .map(|error| format!(" ({error})"))
+                    .unwrap_or_default()
+            );
+        }
+        registry.set_mcp(std::sync::Arc::new(mcp));
+    }
     if let Some(client) = oracle.clone() {
         registry.set_oracle(client);
     }
@@ -857,6 +899,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
                 reserve_output_tokens: cfg.modes.stateless.reserve_output_tokens,
                 model_profiles: cfg.model_profiles.clone(),
                 model_class,
+                prune_tool_results: cfg.modes.stateless.prune_tool_results,
             };
             run_stateless_loop(
                 provider.as_ref(),
@@ -884,6 +927,9 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
             config.verify_cmd = args.verify_cmd.clone();
             config.model_profiles = cfg.model_profiles.clone();
             config.model_class = model_class;
+            config.prune_tool_results = hybrid.prune_tool_results;
+            config.checkpoint_compaction = hybrid.checkpoint_compaction;
+            config.native_compaction = hybrid.native_compaction;
             config.system_prompt =
                 legacy_prompt.map(|base| format!("{base}{}", trine::modes::hybrid::HYBRID_SUFFIX));
             run_hybrid_loop(

@@ -1,19 +1,22 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
 use crate::core::types::{
-    is_context_overflow_text, ContentBlock, Message, ProviderError, ProviderErrorKind, Role,
-    StopReason, ToolCall, Usage,
+    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
+    WatchdogKind, is_context_overflow_text,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
-    LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream, ReasoningDialect,
-    StreamEvent,
+    ChunkOutcome, LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream,
+    ReasoningDialect, StreamEvent, StreamWatchdog, next_chunk,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -83,6 +86,7 @@ impl OpenAiProvider {
             is_local: crate::core::config::is_local_base_url(&config.base_url),
             supports_native_tools: config.supports_native_tools,
             supports_prompt_cache: config.supports_prompt_cache,
+            supports_native_compaction: false,
             reasoning_dialect: config.reasoning_dialect,
             supports_stream_options: config.supports_stream_options,
         };
@@ -141,6 +145,13 @@ impl OpenAiProvider {
         if let Some(max_tokens) = req.max_tokens {
             body.insert("max_tokens".to_string(), json!(max_tokens));
         }
+        if let Some(key) = req.prompt_cache_key.as_deref()
+            && !key.is_empty()
+        {
+            // Stable per-session key: keeps the provider's prefix cache warm
+            // across steps and epochs.
+            body.insert("prompt_cache_key".to_string(), json!(key));
+        }
         if self.config.supports_native_tools && !req.tools.is_empty() {
             let tools: Vec<Value> = req
                 .tools
@@ -177,6 +188,132 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+        // Migration switch: `TRINE_SSE_BACKEND=rust` keeps the old pure-Rust
+        // SSE path while the C native tool-call client is validated.
+        if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+            return self.stream_sse(req).await;
+        }
+        self.stream_colo(req).await
+    }
+}
+
+impl OpenAiProvider {
+    async fn stream_colo(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
+        // The C core owns the SSE transport and native tool-call parsing;
+        // this side only assembles the final message with StreamState.
+        let body = self.build_body(&req);
+        let mut messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if messages
+            .first()
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            == Some("system")
+        {
+            // The C request carries the system prompt separately.
+            messages.remove(0);
+        }
+        let messages_json = Value::Array(messages).to_string();
+        let tools_json = body.get("tools").map(Value::to_string);
+        let idle = self.config.idle_timeout;
+        let progress = StreamWatchdog::new(idle).progress_timeout();
+        let base_url = self.config.base_url.clone();
+        let api_key = self.config.api_key.clone();
+        let model = req.model.clone();
+        let system_prompt = req.system_prompt.clone();
+        let prompt_cache_key = req.prompt_cache_key.clone();
+        let max_tokens = req.max_tokens.map(|value| value as c_int).unwrap_or(0);
+        let temperature = req.temperature.map(f64::from);
+        let stream_options = self.config.supports_stream_options;
+
+        let (sender, mut receiver) = mpsc::unbounded_channel::<StreamEvent>();
+        let http_error = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_flag = http_error.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = |value: &str| CString::new(value.as_bytes()).unwrap_or_default();
+            let base = c(&base_url);
+            let model = c(&model);
+            let system = c(&system_prompt);
+            let messages = c(&messages_json);
+            let api_key = api_key.as_deref().map(c);
+            let tools = tools_json.as_deref().map(c);
+            let cache = prompt_cache_key.as_deref().map(c);
+            let request = colo_core_sys::LlmRequest {
+                base_url: base.as_ptr(),
+                api_key: api_key
+                    .as_ref()
+                    .map(|value| value.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                model: model.as_ptr(),
+                system_prompt: system.as_ptr(),
+                messages_json: messages.as_ptr(),
+                tools_json: tools
+                    .as_ref()
+                    .map(|value| value.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                prompt_cache_key: cache
+                    .as_ref()
+                    .map(|value| value.as_ptr())
+                    .unwrap_or(std::ptr::null()),
+                max_tokens,
+                has_temperature: c_int::from(temperature.is_some()),
+                temperature: temperature.unwrap_or(0.0),
+                stream_options: c_int::from(stream_options),
+                idle_timeout_ms: idle.as_millis().min(u32::MAX as u128) as u32,
+                progress_timeout_ms: progress.as_millis().min(u32::MAX as u128) as u32,
+            };
+            let bridge = ColoBridge {
+                sender: sender.clone(),
+                state: Mutex::new(bridge_state(idle)),
+                http_error: bridge_flag,
+            };
+            let callbacks = colo_core_sys::LlmCallbacks {
+                on_text: Some(colo_on_text),
+                on_reasoning: Some(colo_on_reasoning),
+                on_tool_call: Some(colo_on_tool_call),
+                on_usage: Some(colo_on_usage),
+                on_signature: None,
+                on_finish: Some(colo_on_finish),
+                on_error: Some(colo_on_error),
+                should_cancel: Some(colo_should_cancel),
+                userdata: (&bridge as *const ColoBridge).cast_mut().cast(),
+            };
+            let _ = colo_core_sys::llm_openai_stream(&request, &callbacks);
+            let events: Vec<StreamEvent> = {
+                let mut state = bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                state.finalize();
+                state.pending.drain(..).collect()
+            };
+            for event in events {
+                let _ = sender.send(event);
+            }
+        });
+        // Wait for the first event: an HTTP status error becomes `Err` here
+        // (so provider failover still works), everything else stays a
+        // stream event.
+        match receiver.recv().await {
+            Some(StreamEvent::Error(error))
+                if http_error.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                Err(error)
+            }
+            Some(event) => {
+                let rest = stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|event| (event, receiver))
+                });
+                Ok(Box::pin(stream::once(async move { event }).chain(rest)))
+            }
+            None => Ok(Box::pin(stream::empty())),
+        }
+    }
+
+    async fn stream_sse(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         let body = self.build_body(&req);
         let mut builder = self
             .client
@@ -211,7 +348,7 @@ impl LlmProvider for OpenAiProvider {
             finish_reason: None,
             finished: false,
             finalized: false,
-            idle_timeout: self.config.idle_timeout,
+            watchdog: StreamWatchdog::new(self.config.idle_timeout),
         };
         let events = stream::unfold(Some(state), |state| async move {
             let mut st = state?;
@@ -224,16 +361,32 @@ impl LlmProvider for OpenAiProvider {
                 if st.finished {
                     return None;
                 }
-                match next_chunk(&mut st.bytes, st.idle_timeout).await {
+                match next_chunk(&mut st.bytes, &mut st.watchdog).await {
                     ChunkOutcome::Data(bytes) => {
                         st.decoder.feed(&bytes);
                         st.drain();
                     }
                     ChunkOutcome::Eof => st.finalize(),
-                    ChunkOutcome::Timeout => st.fail(ProviderError::new(
-                        ProviderErrorKind::TransportBroken,
-                        format!("SSE idle timeout: no chunk for {:?}", st.idle_timeout),
-                    )),
+                    ChunkOutcome::Timeout => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "SSE idle timeout: no chunk for {:?}",
+                                st.watchdog.idle_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::Idle),
+                    ),
+                    ChunkOutcome::NoProgress => st.fail(
+                        ProviderError::new(
+                            ProviderErrorKind::TransportBroken,
+                            format!(
+                                "SSE no-progress watchdog: stream alive but no model progress for {:?}",
+                                st.watchdog.progress_timeout()
+                            ),
+                        )
+                        .with_watchdog(WatchdogKind::NoProgress),
+                    ),
                     ChunkOutcome::Error(message) => st.fail(ProviderError::new(
                         ProviderErrorKind::TransportBroken,
                         format!("SSE transport error: {message}"),
@@ -256,7 +409,7 @@ struct StreamState {
     finish_reason: Option<String>,
     finished: bool,
     finalized: bool,
-    idle_timeout: Duration,
+    watchdog: StreamWatchdog,
 }
 
 struct PartialToolCall {
@@ -264,25 +417,6 @@ struct PartialToolCall {
     name: String,
     arguments: String,
     thought_signature: Option<String>,
-}
-
-enum ChunkOutcome {
-    Data(Bytes),
-    Eof,
-    Timeout,
-    Error(String),
-}
-
-async fn next_chunk(
-    bytes: &mut BoxStream<'static, Result<Bytes, reqwest::Error>>,
-    idle_timeout: Duration,
-) -> ChunkOutcome {
-    match tokio::time::timeout(idle_timeout, bytes.next()).await {
-        Err(_) => ChunkOutcome::Timeout,
-        Ok(None) => ChunkOutcome::Eof,
-        Ok(Some(Ok(chunk))) => ChunkOutcome::Data(chunk),
-        Ok(Some(Err(e))) => ChunkOutcome::Error(e.to_string()),
-    }
 }
 
 impl StreamState {
@@ -308,6 +442,7 @@ impl StreamState {
         };
 
         if let Some(err) = payload.get("error").filter(|v| !v.is_null()) {
+            self.watchdog.progress();
             self.pending
                 .push_back(StreamEvent::Error(payload_error(err)));
             self.finished = true;
@@ -315,13 +450,18 @@ impl StreamState {
             return;
         }
 
+        let mut progressed = false;
         if let Some(usage) = payload.get("usage").filter(|v| !v.is_null()) {
             let usage = parse_usage(usage);
             self.usage = Some(usage.clone());
             self.pending.push_back(StreamEvent::Usage(usage));
+            progressed = true;
         }
 
         let Some(choice) = payload.get("choices").and_then(|c| c.get(0)) else {
+            if progressed {
+                self.watchdog.progress();
+            }
             return;
         };
 
@@ -332,6 +472,7 @@ impl StreamState {
                 self.text.push_str(text);
                 self.pending
                     .push_back(StreamEvent::TextDelta(text.to_string()));
+                progressed = true;
             }
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(text) = delta.get(key).and_then(Value::as_str)
@@ -340,9 +481,13 @@ impl StreamState {
                     self.thinking.push_str(text);
                     self.pending
                         .push_back(StreamEvent::ThinkingDelta(text.to_string()));
+                    progressed = true;
                 }
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                if !calls.is_empty() {
+                    progressed = true;
+                }
                 for call in calls {
                     self.handle_tool_call_delta(call);
                 }
@@ -351,6 +496,10 @@ impl StreamState {
 
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
+            progressed = true;
+        }
+        if progressed {
+            self.watchdog.progress();
         }
     }
 
@@ -438,13 +587,15 @@ impl StreamState {
             });
         }
 
-        let stop_reason = if !calls.is_empty() {
+        // A length-truncated reply is never a clean tool-call turn: the
+        // completion gate in the mode salvages complete leading calls and
+        // drops/names any incomplete trailing block.
+        let stop_reason = if self.finish_reason.as_deref() == Some("length") {
+            StopReason::MaxTokens
+        } else if !calls.is_empty() {
             StopReason::ToolCalls
         } else {
-            match self.finish_reason.as_deref() {
-                Some("length") => StopReason::MaxTokens,
-                _ => StopReason::EndTurn,
-            }
+            StopReason::EndTurn
         };
 
         let mut content = Vec::new();
@@ -483,6 +634,188 @@ impl StreamState {
         self.finalized = true;
         self.finished = true;
         self.pending.push_back(StreamEvent::Error(error));
+    }
+}
+
+/// Shared state between the blocking C stream and the Rust stream consumer.
+struct ColoBridge {
+    sender: mpsc::UnboundedSender<StreamEvent>,
+    state: Mutex<StreamState>,
+    http_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn bridge_state(idle: Duration) -> StreamState {
+    StreamState {
+        bytes: stream::empty::<Result<Bytes, reqwest::Error>>().boxed(),
+        decoder: SseDecoder::new(),
+        pending: VecDeque::new(),
+        text: String::new(),
+        thinking: String::new(),
+        usage: None,
+        tool_calls: BTreeMap::new(),
+        finish_reason: None,
+        finished: false,
+        finalized: false,
+        watchdog: StreamWatchdog::new(idle),
+    }
+}
+
+/// # Safety
+/// `userdata` must be the `ColoBridge` pointer passed to the C call.
+unsafe fn bridge<'a>(userdata: *mut c_void) -> &'a ColoBridge {
+    unsafe { &*(userdata as *const ColoBridge) }
+}
+
+unsafe fn text_of(pointer: *const c_char, len: usize) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+unsafe fn optional_text(pointer: *const c_char) -> Option<String> {
+    (!pointer.is_null()).then(|| {
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+unsafe extern "C" fn colo_on_text(delta: *const c_char, len: usize, userdata: *mut c_void) {
+    let bridge = unsafe { bridge(userdata) };
+    let text = unsafe { text_of(delta, len) };
+    if let Ok(mut state) = bridge.state.lock() {
+        state.text.push_str(&text);
+    }
+    let _ = bridge.sender.send(StreamEvent::TextDelta(text));
+}
+
+unsafe extern "C" fn colo_on_reasoning(delta: *const c_char, len: usize, userdata: *mut c_void) {
+    let bridge = unsafe { bridge(userdata) };
+    let text = unsafe { text_of(delta, len) };
+    if let Ok(mut state) = bridge.state.lock() {
+        state.thinking.push_str(&text);
+    }
+    let _ = bridge.sender.send(StreamEvent::ThinkingDelta(text));
+}
+
+unsafe extern "C" fn colo_on_tool_call(
+    index: c_uint,
+    id: *const c_char,
+    name: *const c_char,
+    arguments: *const c_char,
+    len: usize,
+    signature: *const c_char,
+    userdata: *mut c_void,
+) {
+    let bridge = unsafe { bridge(userdata) };
+    let arguments = unsafe { text_of(arguments, len) };
+    let mut delta = Map::new();
+    delta.insert("index".to_string(), json!(index));
+    if let Some(id) = unsafe { optional_text(id) } {
+        delta.insert("id".to_string(), json!(id));
+    }
+    let mut function = Map::new();
+    if let Some(name) = unsafe { optional_text(name) } {
+        function.insert("name".to_string(), json!(name));
+    }
+    function.insert("arguments".to_string(), json!(arguments));
+    delta.insert("function".to_string(), Value::Object(function));
+    if let Some(signature) = unsafe { optional_text(signature) } {
+        delta.insert(
+            "extra_content".to_string(),
+            json!({"google": {"thought_signature": signature}}),
+        );
+    }
+    let event = {
+        let mut state = bridge
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.handle_tool_call_delta(&Value::Object(delta));
+        state.pending.pop_back()
+    };
+    if let Some(event) = event {
+        let _ = bridge.sender.send(event);
+    }
+}
+
+unsafe extern "C" fn colo_on_usage(
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+    reasoning: u64,
+    userdata: *mut c_void,
+) {
+    let bridge = unsafe { bridge(userdata) };
+    let usage = parse_usage(&json!({
+        "prompt_tokens": input,
+        "completion_tokens": output,
+        "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": cache_write},
+        "completion_tokens_details": {"reasoning_tokens": reasoning},
+    }));
+    if let Ok(mut state) = bridge.state.lock() {
+        state.usage = Some(usage.clone());
+    }
+    let _ = bridge.sender.send(StreamEvent::Usage(usage));
+}
+
+unsafe extern "C" fn colo_on_finish(reason: *const c_char, userdata: *mut c_void) {
+    let bridge = unsafe { bridge(userdata) };
+    let reason = unsafe { optional_text(reason) };
+    if let Ok(mut state) = bridge.state.lock() {
+        state.finish_reason = reason;
+    }
+}
+
+unsafe extern "C" fn colo_on_error(
+    kind: c_int,
+    _retryable: c_int,
+    watchdog: c_int,
+    stage: c_int,
+    retry_after_ms: c_int,
+    message: *const c_char,
+    userdata: *mut c_void,
+) {
+    let bridge = unsafe { bridge(userdata) };
+    let message = unsafe { optional_text(message) }.unwrap_or_else(|| "provider error".to_string());
+    let mut error = ProviderError::new(provider_kind(kind), message);
+    if watchdog == 1 {
+        error = error.with_watchdog(WatchdogKind::Idle);
+    } else if watchdog == 2 {
+        error = error.with_watchdog(WatchdogKind::NoProgress);
+    }
+    if retry_after_ms > 0 {
+        error.retry_after = Some(Duration::from_millis(retry_after_ms as u64));
+    }
+    if stage == 1 {
+        // HTTP status errors surface from `stream()` like the Rust path.
+        bridge
+            .http_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Ok(mut state) = bridge.state.lock() {
+        state.fail(error);
+    }
+}
+
+unsafe extern "C" fn colo_should_cancel(userdata: *mut c_void) -> c_int {
+    let bridge = unsafe { bridge(userdata) };
+    c_int::from(bridge.sender.is_closed())
+}
+
+/// Map `LlmErrorKind` numbers from `llm.h` onto trine's provider errors.
+fn provider_kind(kind: c_int) -> ProviderErrorKind {
+    match kind {
+        3 => ProviderErrorKind::AuthFailed,
+        4 => ProviderErrorKind::QuotaExhausted,
+        6 | 7 => ProviderErrorKind::ContextOverflow,
+        10 => ProviderErrorKind::RateLimited,
+        11 => ProviderErrorKind::Overloaded,
+        12 => ProviderErrorKind::TransportBroken,
+        _ => ProviderErrorKind::InvalidRequest,
     }
 }
 
@@ -633,6 +966,10 @@ fn parse_usage(usage: &Value) -> Usage {
     Usage {
         input_tokens,
         cached_input_tokens,
+        cache_write_tokens: usage
+            .pointer("/prompt_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         output_tokens,
         thinking_tokens,
     }
@@ -749,6 +1086,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn prompt_cache_key_is_sent_only_when_set() {
+        let provider = OpenAiProvider::new("http://unused", None);
+        let plain = provider.build_body(&ProviderRequest::new("m", "sys", vec![]));
+        assert!(plain.get("prompt_cache_key").is_none());
+        let mut request = ProviderRequest::new("m", "sys", vec![]);
+        request.prompt_cache_key = Some("trine-sess-1".to_string());
+        let body = provider.build_body(&request);
+        assert_eq!(body["prompt_cache_key"], "trine-sess-1");
+        request.prompt_cache_key = Some(String::new());
+        assert!(
+            provider
+                .build_body(&request)
+                .get("prompt_cache_key")
+                .is_none()
+        );
     }
 
     #[test]

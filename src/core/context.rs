@@ -396,7 +396,8 @@ fn merge_file_lines(a: &ContextSlice, b: &ContextSlice) -> Option<ContextSlice> 
     if *a_start == 0 || *b_start == 0 {
         return None;
     }
-    let overlap_or_adjacent = *a_start <= b_end.saturating_add(1) && *b_start <= a_end.saturating_add(1);
+    let overlap_or_adjacent =
+        *a_start <= b_end.saturating_add(1) && *b_start <= a_end.saturating_add(1);
     if !overlap_or_adjacent {
         return None;
     }
@@ -526,7 +527,12 @@ pub struct SliceTierStat {
 }
 
 impl StepPacket {
-    pub fn context_stats(&self, step: u32, window_tokens: usize, budget_level: usize) -> ContextStats {
+    pub fn context_stats(
+        &self,
+        step: u32,
+        window_tokens: usize,
+        budget_level: usize,
+    ) -> ContextStats {
         let header_tokens = estimate_tokens(&self.static_header);
         let ledger_tokens = estimate_tokens(&self.ledger.render_compact());
         let directive_tokens = estimate_tokens(&self.step_directive);
@@ -554,10 +560,7 @@ impl StepPacket {
             step,
             window_tokens,
             packet_budget: self.token_budget,
-            packet_used_tokens: header_tokens
-                + ledger_tokens
-                + directive_tokens
-                + slice_tokens,
+            packet_used_tokens: header_tokens + ledger_tokens + directive_tokens + slice_tokens,
             budget_level,
             header_tokens,
             ledger_tokens,
@@ -602,6 +605,9 @@ impl StepPacket {
             max_tokens: None,
             num_ctx: None,
             allow_failover_replay: true,
+            prompt_cache: true,
+            native_compaction: false,
+            prompt_cache_key: None,
         }
     }
 }

@@ -69,6 +69,15 @@ fn err_content(msg: impl Into<String>) -> String {
     json!({ "error": msg.into() }).to_string()
 }
 
+/// Attach hook-provided context to a tool result without hiding the result.
+fn append_hook_context(content: &mut String, context: &[String]) {
+    if context.is_empty() {
+        return;
+    }
+    content.push_str("\n\n[hook context]\n");
+    content.push_str(&context.join("\n"));
+}
+
 fn edit_example(legacy: bool) -> &'static str {
     if legacy {
         "{\"path\":\"src/main.rs\",\"ops\":[{\"op\":\"replace\",\"start\":\"2#NY\",\"end\":\"2#NY\",\"content\":\"new line\"}]}"
@@ -195,16 +204,27 @@ pub struct ToolRegistry {
     session: Mutex<String>,
     oracle: Option<Arc<OracleClient>>,
     subagent: Option<Arc<dyn SubagentRunner>>,
+    skills: crate::skills::SkillCatalog,
+    hooks: crate::hooks::HookRegistry,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
+    /// Tools hidden from the prompt until `tool_search` reveals them.
+    deferred: Mutex<std::collections::HashSet<String>>,
+    revealed: Mutex<std::collections::HashSet<String>>,
     hashline_legacy: bool,
 }
 
 impl ToolRegistry {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let workspace_root = workspace_root.into();
+        let skills = crate::skills::SkillCatalog::discover(&workspace_root);
         let defs = Self::build_definitions();
         let mut by_name = HashMap::new();
         for d in defs {
             by_name.insert(d.name.clone(), d);
+        }
+        if !skills.is_empty() {
+            let def = skill_definition(&skills);
+            by_name.insert(def.name.clone(), def);
         }
         Self {
             approvals: std::sync::atomic::AtomicBool::new(false),
@@ -222,8 +242,98 @@ impl ToolRegistry {
             session: Mutex::new(String::new()),
             oracle: None,
             subagent: None,
+            skills,
+            hooks: crate::hooks::HookRegistry::default(),
+            mcp: None,
+            deferred: Mutex::new(std::collections::HashSet::new()),
+            revealed: Mutex::new(std::collections::HashSet::new()),
             hashline_legacy: false,
         }
+    }
+
+    /// Register the connected MCP servers. Their tools are deferred by
+    /// default: the prompt only carries `tool_search` until the model asks
+    /// for one by intent.
+    pub fn set_mcp(&mut self, manager: Arc<crate::mcp::McpManager>) {
+        let definitions = manager.cached_definitions();
+        let names: Vec<String> = definitions
+            .iter()
+            .map(|definition| definition.name.clone())
+            .collect();
+        for definition in definitions {
+            self.defs.insert(definition.name.clone(), definition);
+        }
+        self.mcp = Some(manager);
+        if !names.is_empty() {
+            self.defer_tools(names);
+        }
+    }
+
+    pub fn mcp(&self) -> Option<&Arc<crate::mcp::McpManager>> {
+        self.mcp.as_ref()
+    }
+
+    /// Hide tools behind `tool_search`.
+    pub fn defer_tools(&mut self, names: impl IntoIterator<Item = String>) {
+        let mut any = false;
+        if let Ok(mut deferred) = self.deferred.lock() {
+            for name in names {
+                if self.defs.contains_key(&name) {
+                    deferred.insert(name);
+                    any = true;
+                }
+            }
+        }
+        if any && !self.defs.contains_key("tool_search") {
+            let definition = tool_search_definition();
+            self.defs.insert(definition.name.clone(), definition);
+        }
+    }
+
+    pub fn deferred_tools(&self) -> Vec<String> {
+        self.deferred
+            .lock()
+            .map(|deferred| {
+                let mut names: Vec<String> = deferred.iter().cloned().collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn revealed_tools(&self) -> Vec<String> {
+        self.revealed
+            .lock()
+            .map(|revealed| {
+                let mut names: Vec<String> = revealed.iter().cloned().collect();
+                names.sort();
+                names
+            })
+            .unwrap_or_default()
+    }
+
+    /// Install lifecycle hooks (config-driven shell commands).
+    pub fn set_hooks(&mut self, specs: Vec<crate::hooks::HookSpec>) {
+        self.hooks = crate::hooks::HookRegistry::new(specs);
+    }
+
+    pub fn hooks(&self) -> &crate::hooks::HookRegistry {
+        &self.hooks
+    }
+
+    /// Replace the discovered skill catalog (used by tests and embedders).
+    pub fn set_skills(&mut self, skills: crate::skills::SkillCatalog) {
+        self.skills = skills;
+        if self.skills.is_empty() {
+            self.defs.remove("skill");
+        } else {
+            let def = skill_definition(&self.skills);
+            self.defs.insert(def.name.clone(), def);
+        }
+    }
+
+    pub fn skills(&self) -> &crate::skills::SkillCatalog {
+        &self.skills
     }
 
     pub fn set_hashline_legacy(&mut self, enable: bool) {
@@ -358,8 +468,60 @@ impl ToolRegistry {
             .map_err(|e| e.to_string())
     }
 
+    /// Rank the deferred tool catalog by intent and reveal the matches so
+    /// they become callable by name.
+    fn search_tools(&self, query: &str, limit: usize) -> Result<String, String> {
+        let deferred = self.deferred_tools();
+        let docs: Vec<crate::tools::tool_search::SearchDoc> = deferred
+            .iter()
+            .filter_map(|name| self.defs.get(name))
+            .map(crate::tools::tool_search::SearchDoc::from_definition)
+            .collect();
+        let hits = crate::tools::tool_search::rank(query, &docs, limit);
+        if hits.is_empty() {
+            return Ok(ok_content(json!({
+                "matches": [],
+                "note": "no deferred tool matched; try different words"
+            })));
+        }
+        let mut matches = Vec::with_capacity(hits.len());
+        if let Ok(mut revealed) = self.revealed.lock() {
+            for index in hits {
+                let name = &docs[index].name;
+                revealed.insert(name.clone());
+                if let Some(definition) = self.defs.get(name) {
+                    matches.push(definition.clone());
+                }
+            }
+        }
+        Ok(ok_content(json!({
+            "matches": matches,
+            "note": "these tools are now callable by name"
+        })))
+    }
+
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        let mut v: Vec<ToolDefinition> = self.defs.values().cloned().collect();
+        let deferred = self
+            .deferred
+            .lock()
+            .map(|deferred| deferred.clone())
+            .unwrap_or_default();
+        let revealed = self
+            .revealed
+            .lock()
+            .map(|revealed| revealed.clone())
+            .unwrap_or_default();
+        let mut v: Vec<ToolDefinition> = self
+            .defs
+            .values()
+            .filter(|definition| {
+                !deferred.contains(&definition.name) || revealed.contains(&definition.name)
+            })
+            .cloned()
+            .collect();
+        if !deferred.is_empty() && !v.iter().any(|definition| definition.name == "tool_search") {
+            v.push(tool_search_definition());
+        }
         if self.oracle.is_some()
             && let Some(def) = oracle_definition()
             && !v.iter().any(|existing| existing.name == def.name)
@@ -564,6 +726,39 @@ impl ToolRegistry {
     }
 
     pub async fn call(&self, tool_call_id: &str, name: &str, args: &Value) -> ToolOutcome {
+        // Hooks run before the harness permission check, as the policy layer
+        // above it: a hook may deny, require approval, rewrite the arguments
+        // or add context.
+        let mut owned_args = args.clone();
+        let mut hook_context: Vec<String> = Vec::new();
+        if !self.hooks.is_empty() {
+            let report = self.hooks.run_pre_tool(name, &owned_args).await;
+            hook_context.extend(report.context.iter().cloned());
+            if let Some(rewritten) = report.args_override.clone() {
+                owned_args = rewritten;
+            }
+            if let Some(reason) = report.deny_reason() {
+                return ToolOutcome {
+                    tool_call_id: tool_call_id.to_string(),
+                    name: name.to_string(),
+                    content: err_content(format!("blocked by hook: {reason}")),
+                    is_error: true,
+                    file_diff: None,
+                };
+            }
+            if let Some(reason) = report.ask_reason()
+                && !self.approvals_enabled()
+            {
+                return ToolOutcome {
+                    tool_call_id: tool_call_id.to_string(),
+                    name: name.to_string(),
+                    content: err_content(format!("hook requires approval: {reason}")),
+                    is_error: true,
+                    file_diff: None,
+                };
+            }
+        }
+        let args = &owned_args;
         if self.plan_enabled() && matches!(name, "edit" | "write") {
             return ToolOutcome {
                 tool_call_id: tool_call_id.to_string(),
@@ -624,7 +819,40 @@ impl ToolRegistry {
                 Some(client) => ask_oracle(client, args, self.workspace_root()).await,
                 None => Err("ask_oracle is not configured (run with --oracle bridge|relay)".into()),
             },
-            other => Err(format!("unknown tool: {other}")),
+            "skill" => match args.get("name").and_then(Value::as_str) {
+                Some(name) => self.skills.load(name),
+                None => Err("missing `name`".to_string()),
+            },
+            "tool_search" => match args.get("query").and_then(Value::as_str) {
+                Some(query) => {
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8)
+                        .clamp(1, 20) as usize;
+                    self.search_tools(query, limit)
+                }
+                None => Err("missing `query`".to_string()),
+            },
+            other if other.starts_with("mcp__") => match &self.mcp {
+                Some(manager) => manager.call(other, args).await,
+                None => Err(format!(
+                    "MCP tool `{other}` is not available: no MCP server connected"
+                )),
+            },
+            other => {
+                let definitions = self.definitions();
+                let names: Vec<&str> = definitions
+                    .iter()
+                    .map(|definition| definition.name.as_str())
+                    .collect();
+                match crate::core::reliability::closest_name(other, &names) {
+                    Some(suggestion) => Err(format!(
+                        "unknown tool: {other} (did you mean `{suggestion}`?)"
+                    )),
+                    None => Err(format!("unknown tool: {other}")),
+                }
+            }
         };
         match result {
             Ok(content) => {
@@ -633,21 +861,46 @@ impl ToolRegistry {
                 } else {
                     None
                 };
+                // bash already spills inside exec::run; every other bulky
+                // tool result goes through the same artifact pointer path.
+                let mut content = if name == "bash" {
+                    content
+                } else {
+                    crate::tools::exec::spill_tool_result(content, &self.exec_opts, name)
+                };
+                let mut is_error = false;
+                if !self.hooks.is_empty() {
+                    let report = self.hooks.run_post_tool(name, args, &content, false).await;
+                    hook_context.extend(report.context.iter().cloned());
+                    if let Some(reason) = report.deny_reason() {
+                        content = err_content(format!("result rejected by hook: {reason}"));
+                        is_error = true;
+                    }
+                }
+                append_hook_context(&mut content, &hook_context);
                 ToolOutcome {
                     tool_call_id: tool_call_id.to_string(),
                     name: name.to_string(),
                     content,
-                    is_error: false,
+                    is_error,
                     file_diff,
                 }
             }
-            Err(msg) => ToolOutcome {
-                tool_call_id: tool_call_id.to_string(),
-                name: name.to_string(),
-                content: err_content(msg),
-                is_error: true,
-                file_diff: None,
-            },
+            Err(msg) => {
+                let mut content = err_content(msg);
+                if !self.hooks.is_empty() {
+                    let report = self.hooks.run_post_tool(name, args, &content, true).await;
+                    hook_context.extend(report.context.iter().cloned());
+                }
+                append_hook_context(&mut content, &hook_context);
+                ToolOutcome {
+                    tool_call_id: tool_call_id.to_string(),
+                    name: name.to_string(),
+                    content,
+                    is_error: true,
+                    file_diff: None,
+                }
+            }
         }
     }
 
@@ -673,6 +926,44 @@ impl ToolRegistry {
             removed: stats.removed,
             patch: stats.patch,
         }))
+    }
+}
+
+fn tool_search_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "tool_search".into(),
+        description: "Search the deferred tool catalog by intent (for example \"send email\" \
+                      or \"query postgres\"). Matching tool definitions are returned and become \
+                      callable by name. Use it when you need a capability that is not in the \
+                      current tool list."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What you want to do, in plain words"},
+                "limit": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20}
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+fn skill_definition(catalog: &crate::skills::SkillCatalog) -> ToolDefinition {
+    let names = catalog.names().join(", ");
+    ToolDefinition {
+        name: "skill".into(),
+        description: format!(
+            "Load the full instructions of one installed skill by name. The catalog in your \
+             system prompt lists what each skill does; only load one when the task matches it. \
+             Available: {names}."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Exact skill name from the catalog"}
+            },
+            "required": ["name"]
+        }),
     }
 }
 
@@ -846,6 +1137,86 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn skill_tool_lists_and_loads_installed_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".trine/skills/pdf");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: pdf\ndescription: Work with PDF files\n---\nUse pdftotext first.\n",
+        )
+        .unwrap();
+        let mut reg = ToolRegistry::new(dir.path());
+        let catalog = crate::skills::SkillCatalog::discover_in(vec![(
+            dir.path().join(".trine/skills"),
+            crate::skills::SkillSource::Workspace,
+        )]);
+        reg.set_skills(catalog);
+        let definitions = reg.definitions();
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition.name == "skill"),
+            "the skill tool is advertised when skills exist"
+        );
+        let out = reg.call("c1", "skill", &json!({"name": "pdf"})).await;
+        assert!(!out.is_error, "{:?}", out.content);
+        assert!(out.content.contains("Use pdftotext first."));
+        let missing = reg.call("c2", "skill", &json!({"name": "nope"})).await;
+        assert!(missing.is_error);
+        assert!(missing.content.contains("unknown skill"));
+
+        // Dropping the catalog also removes the tool.
+        reg.set_skills(crate::skills::SkillCatalog::default());
+        assert!(
+            !reg.definitions()
+                .iter()
+                .any(|definition| definition.name == "skill")
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_tools_are_hidden_until_tool_search_reveals_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = ToolRegistry::new(dir.path());
+        reg.defer_tools(["grep".to_string()]);
+        let definitions = reg.definitions();
+        assert!(
+            !definitions
+                .iter()
+                .any(|definition| definition.name == "grep"),
+            "deferred tool must not be in the prompt"
+        );
+        assert!(
+            definitions
+                .iter()
+                .any(|definition| definition.name == "tool_search"),
+            "tool_search is advertised while tools are deferred"
+        );
+        assert_eq!(reg.deferred_tools(), vec!["grep".to_string()]);
+        let out = reg
+            .call("c1", "tool_search", &json!({"query": "regex search files"}))
+            .await;
+        assert!(!out.is_error, "{:?}", out.content);
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["matches"][0]["name"], "grep");
+        assert!(reg.revealed_tools().contains(&"grep".to_string()));
+        assert!(
+            reg.definitions()
+                .iter()
+                .any(|definition| definition.name == "grep"),
+            "a revealed tool becomes callable"
+        );
+        let miss = reg
+            .call("c2", "tool_search", &json!({"query": "send email"}))
+            .await;
+        let value: Value = serde_json::from_str(&miss.content).unwrap();
+        assert_eq!(value["matches"], json!([]));
+        let bad = reg.call("c3", "tool_search", &json!({})).await;
+        assert!(bad.is_error);
+    }
+
+    #[tokio::test]
     async fn write_records_file_diff_and_plan_gate_blocks_edit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f.txt"), "one\n").unwrap();
@@ -1001,7 +1372,17 @@ mod tests {
     async fn dispatcher_routes_read_write_edit() {
         let dir = tempfile::tempdir().unwrap();
         let reg = ToolRegistry::new(dir.path());
-        assert_eq!(reg.definitions().len(), 7);
+        let names: Vec<String> = reg
+            .definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        for core in ["read", "write", "edit", "todo", "bash", "glob", "grep"] {
+            assert!(
+                names.iter().any(|name| name == core),
+                "missing {core}: {names:?}"
+            );
+        }
 
         let w = reg
             .call(

@@ -581,7 +581,9 @@ struct RecordingSink {
 impl EventSink for RecordingSink {
     fn emit(&self, event: AgentEvent) {
         if let AgentEvent::UsageUpdated {
-            uncached_in, output, ..
+            uncached_in,
+            output,
+            ..
         } = &event
         {
             *self.last_usage.lock().unwrap() = Some((*uncached_in, *output));

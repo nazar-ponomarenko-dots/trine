@@ -83,8 +83,8 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
     }
 
     let mut out = String::from(
-        "| Scenario | Model | Mode | Runs | Pass% | Avg Time (ms) | Uncached In | Cached In | Out | Cost $ | Steps | Loops | Epoch↺ | Ctx avg/peak | Degraded |\n\
-         |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| Scenario | Model | Mode | Runs | Pass% | Avg Time (ms) | Uncached In | Cached In | Out | Cache% | Cost $ | Steps | Loops | Epoch↺ | Ctx avg/peak | Degraded |\n\
+         |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for ((scene, model, mode), rows) in groups {
         let count = rows.len() as f64;
@@ -109,8 +109,13 @@ pub fn render_markdown(results: &[BenchResult]) -> String {
             .map(|avg| format!("~{avg}/{peak}"))
             .unwrap_or_else(|| "—".to_string());
         let degraded: u32 = rows.iter().map(|r| r.budget_degraded_steps).sum();
+        let cache_pct = if uncached + cached == 0 {
+            0.0
+        } else {
+            100.0 * cached as f64 / (uncached + cached) as f64
+        };
         out.push_str(&format!(
-            "| {scene} | {model} | {mode} | {} | {pass_pct:.1}% | {avg_ms:.0} | {uncached} | {cached} | {output} | {cost:.4} | {steps} | {loops} | {epochs} | {ctx} | {degraded} |\n",
+            "| {scene} | {model} | {mode} | {} | {pass_pct:.1}% | {avg_ms:.0} | {uncached} | {cached} | {output} | {cache_pct:.1}% | {cost:.4} | {steps} | {loops} | {epochs} | {ctx} | {degraded} |\n",
             rows.len()
         ));
     }
