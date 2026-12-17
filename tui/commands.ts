@@ -236,8 +236,29 @@ export const COMMANDS: CommandSpec[] = [
     desc: "usage totals for this session",
     run: () => {
       addLine(
-        t`${fg(C.muted)("usage:")} ${fg(C.violet)(`in=${status.totalIn}`)} ${fg(C.muted)("cached=")}${status.totalCached}${fg(C.muted)(" out=")}${status.totalOut}`,
+        t`${fg(C.muted)("usage:")} ${fg(C.violet)(`in=${status.totalIn}`)} ${fg(C.muted)("cached=")}${status.totalCached}${fg(C.muted)(" write=")}${status.totalCacheWrite}${fg(C.muted)(" out=")}${status.totalOut}`,
       )
+    },
+  },
+  {
+    name: "/mcp",
+    args: "",
+    desc: "MCP servers and their tools",
+    run: () => {
+      if (status.mcpServers.length === 0) {
+        addLine(t`${fg(C.muted)("mcp:")} no MCP servers configured`)
+        return
+      }
+      for (const server of status.mcpServers) {
+        const state = server.error
+          ? fg(C.red)(`${server.status}: ${server.error}`)
+          : server.status === "ready"
+            ? fg(C.green)(server.status)
+            : fg(C.yellow)(server.status)
+        addLine(
+          t`${fg(C.violet)(server.name)} ${state}${fg(C.muted)(` · tools=${server.tools} resources=${server.resources} prompts=${server.prompts}`)}`,
+        )
+      }
     },
   },
   {

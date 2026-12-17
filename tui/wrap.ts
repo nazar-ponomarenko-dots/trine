@@ -101,6 +101,13 @@ export function sanitizeControl(text: string): string {
   return out
 }
 
+/** Pad text to a display-cell width (wide chars count 2, not 1). */
+export function padDisplay(text: string, width: number): string {
+  const target = Math.max(0, Math.floor(width))
+  const current = displayWidth(text)
+  return current >= target ? text : text + " ".repeat(target - current)
+}
+
 interface Cell {
   ch: string
   w: number

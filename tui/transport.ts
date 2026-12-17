@@ -1,4 +1,4 @@
-import { C, addLine, addToolStart, addUsage, appendDelta, applyBlockSummary, chat, finalizeDeltas, finishTurn, loadPromptHistory, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, removeQueuedLine, renderNotice, renderStatus, renderToolFinished, renderTodos, renderTurnFooter, renderUserMessage, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, status, thinkingVisible, views } from "./state.ts"
+import { C, addLine, addToolStart, addUsage, appendDelta, applyBlockSummary, chat, finalizeDeltas, finishTurn, loadPromptHistory, providers, renderComposerStatus, renderContextPanel, renderEpochCompacted, renderFileDiff, renderHistory, refreshGitPanel, removeQueuedLine, renderNotice, renderStatus, renderTodoCard, renderToolFinished, renderTodos, renderTurnFooter, renderUserMessage, restyleAnswerFences, restoreDraft, rolledBack, saveDraft, session, setBusy, setInputText, setLedgerText, setMcpServers, status, thinkingVisible, views } from "./state.ts"
 import { fg, t } from "./state.ts"
 import { onApproval, onModelsRefreshed, onSessions, openClassMenu } from "./menus.ts"
 import { onClipboardText, onUrlTest } from "./provider_form.ts"
@@ -130,7 +130,10 @@ const handlers: Record<string, Handler> = {
     addLine(t`${fg(C.yellow)(`[failover] ${event.from} -> ${event.to} (${event.reason})`)}`)
   },
   usage(event) {
-    addUsage({ in: Number(event.in ?? 0), cached: Number(event.cached ?? 0), out: Number(event.out ?? 0) })
+    addUsage({ in: Number(event.in ?? 0), cached: Number(event.cached ?? 0), cacheWrite: Number(event.cache_write ?? 0), out: Number(event.out ?? 0) })
+  },
+  mcp_status(event) {
+    setMcpServers(Array.isArray(event.servers) ? event.servers : [])
   },
   ledger(event) {
     setLedgerText(String(event.text ?? ""))
@@ -221,6 +224,8 @@ notice(event) {
     renderStatus()
     refreshWorkspaceFiles()
     loadPromptHistory()
+    refreshGitPanel(true)
+    renderTodoCard()
     void restoreDraft()
   },
 

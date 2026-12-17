@@ -19,6 +19,7 @@ import {
 } from "./state.ts"
 import { COMMANDS } from "./commands.ts"
 import { openAddProviderForm, resizeProviderForm } from "./provider_form.ts"
+import { padDisplay } from "./wrap.ts"
 import { openTextPrompt } from "./text_prompt.ts"
 import { parseModels } from "./provider_templates.ts"
 import { send } from "./transport.ts"
@@ -205,8 +206,10 @@ export function renderMenu(): void {
           t`${fg(C.bg)(bg(C.violet)(bold(` ${truncateLine(`${item.name} · ${item.description}`, Math.max(4, inner - 2))} `)))}`
         : (() => {
             const nameWidth = Math.max(8, Math.floor(inner * 0.55))
-            const name = truncateLine(item.name, nameWidth)
-            const desc = truncateLine(item.description, Math.max(4, inner - name.length - 3))
+            // A fixed name column keeps every description on one vertical
+            // line, the way a Swiss grid aligns a caption column.
+            const name = padDisplay(truncateLine(item.name, nameWidth), nameWidth)
+            const desc = truncateLine(item.description, Math.max(4, inner - nameWidth - 3))
             return t`${fg(C.text)(name)} ${fg(C.muted)(`· ${desc}`)}`
           })()
     const row = new TextRenderable(views.renderer!, {
@@ -274,8 +277,8 @@ export function dismissMenu(): void {
 export function menuContains(x: number, y: number): boolean {
   const target = menu
   if (!target) return false
-  const { left, top, width, height } = target.root
-  return x >= left && x < left + width && y >= top && y < top + height
+  const { x: rootX, y: rootY, width, height } = target.root
+  return x >= rootX && x < rootX + width && y >= rootY && y < rootY + height
 }
 
 export function menuKeyInput(key: {
@@ -1081,8 +1084,8 @@ function renderSettings(): void {
       ? t`${fg(C.bg)(bg(C.violet)(bold(` ${truncateLine(`${item.name} · ${item.description}`, Math.max(4, pane.innerWidth - 2))} `)))}`
       : (() => {
           const nameWidth = Math.max(8, Math.floor(pane.innerWidth * 0.55))
-          const name = truncateLine(item.name, nameWidth)
-          const desc = truncateLine(item.description, Math.max(4, pane.innerWidth - name.length - 3))
+          const name = padDisplay(truncateLine(item.name, nameWidth), nameWidth)
+          const desc = truncateLine(item.description, Math.max(4, pane.innerWidth - nameWidth - 3))
           return t`${fg(C.text)(name)} ${fg(C.muted)(`· ${desc}`)}`
         })()
     const itemRow = new TextRenderable(views.renderer!, {
@@ -1117,8 +1120,8 @@ function refreshSettings(): void {
 /** Whether a screen coordinate falls inside the settings pane. */
 export function settingsContains(x: number, y: number): boolean {
   if (!settings) return false
-  const { left, top, width, height } = settings.root
-  return x >= left && x < left + width && y >= top && y < top + height
+  const { x: rootX, y: rootY, width, height } = settings.root
+  return x >= rootX && x < rootX + width && y >= rootY && y < rootY + height
 }
 
 export function closeSettings(): void {

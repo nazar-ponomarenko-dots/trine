@@ -288,15 +288,29 @@ function page(): Response {
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
 <style>
+  /* A real monospace face instead of whatever ui-monospace resolves to.
+     Latin + Cyrillic subsets, 400/700, swapped in without blocking paint. */
+  @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 400; font-display: swap;
+    src: url("https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.3.1/files/jetbrains-mono-latin-400-normal.woff2") format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 400; font-display: swap;
+    src: url("https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.3.1/files/jetbrains-mono-cyrillic-400-normal.woff2") format("woff2");
+    unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+  @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 700; font-display: swap;
+    src: url("https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.3.1/files/jetbrains-mono-latin-700-normal.woff2") format("woff2");
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+  @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 700; font-display: swap;
+    src: url("https://cdn.jsdelivr.net/npm/@fontsource/jetbrains-mono@5.3.1/files/jetbrains-mono-cyrillic-700-normal.woff2") format("woff2");
+    unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
   html, body { margin: 0; height: 100%; background: #0d1117; overflow: hidden; touch-action: manipulation; }
   #term { position: absolute; inset: 0; padding: 2px; box-sizing: border-box; }
-  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: none; background: #161b22;
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: none; background: #161b23;
          padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
   #bar button { flex: 1; margin: 0 2px; border: none; border-radius: 6px; background: #21262d;
-                color: #e6edf3; font: 14px ui-monospace, monospace; min-height: 38px; padding: 0; }
+                color: #e6e8ef; font: 14px "JetBrains Mono", ui-monospace, monospace; min-height: 38px; padding: 0; }
   #bar button.armed { background: #1f6feb; color: #fff; }
-  #status { position: absolute; top: 4px; right: 8px; color: #8b949e; font: 12px ui-monospace, monospace; display: none; z-index: 10; }
-  #fallback { color: #8b949e; font: 14px ui-monospace, monospace; padding: 24px; display: none; }
+  #status { position: absolute; top: 4px; right: 8px; color: #8b949e; font: 12px "JetBrains Mono", ui-monospace, monospace; display: none; z-index: 10; }
+  #fallback { color: #8b949e; font: 14px "JetBrains Mono", ui-monospace, monospace; padding: 24px; display: none; }
 </style>
 </head>
 <body>
@@ -324,8 +338,11 @@ function page(): Response {
   var term = new Terminal({
     rows: 24, cols: 80,
     fontSize: isPhone ? 12 : 14,
-    fontFamily: 'ui-monospace, "JetBrains Mono", "Fira Code", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
-    theme: { background: "#0d1117", foreground: "#e6edf3" },
+    lineHeight: 1.2,
+    fontWeight: "400",
+    fontWeightBold: "700",
+    fontFamily: '"JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", "Fira Code", Menlo, Consolas, "DejaVu Sans Mono", monospace',
+    theme: { background: "#0d1117", foreground: "#e6e8ef" },
     cursorBlink: true,
     scrollback: 5000,
   });

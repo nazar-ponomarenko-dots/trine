@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { chunksText, displayWidth, sanitizeControl, wrapChunks, type WrapChunk } from "./wrap.ts"
+import { chunksText, displayWidth, padDisplay, sanitizeControl, wrapChunks, type WrapChunk } from "./wrap.ts"
 
 const rowsText = (chunks: readonly WrapChunk[], width: number): string[] =>
   wrapChunks(chunks, width).map(chunksText)
@@ -70,6 +70,13 @@ describe("wrapChunks: перенос по словам", () => {
     const rows = wrapChunks([{ text: "abc", fg: "#fff" }, { text: "def", fg: "#fff" }], 100)
     expect(chunksText(rows[0])).toBe("abcdef")
     expect(rows[0].every((c) => c.fg === "#fff")).toBe(true)
+  })
+
+  test("padDisplay выравнивает по ячейкам, а не по код-юнитам", () => {
+    expect(padDisplay("ab", 5)).toBe("ab   ")
+    expect(padDisplay("日本", 6)).toBe("日本  ")
+    expect(padDisplay("abcdef", 3)).toBe("abcdef")
+    expect(padDisplay("", 0)).toBe("")
   })
 
   test("ширина < 1 трактуется как 1", () => {

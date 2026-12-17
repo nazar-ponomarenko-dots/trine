@@ -5,6 +5,7 @@ import {
   StyledText,
   TextRenderable,
   bold,
+  CliRenderEvents,
   createCliRenderer,
   fg,
   italic,
@@ -12,29 +13,24 @@ import {
   type CliRenderer,
   type TextChunk,
 } from "@opentui/core"
-import { hintText } from "./viewport.ts"
+import { hintText, truncateLine } from "./viewport.ts"
 import { sanitizeControl, wrapChunks, type WrapChunk } from "./wrap.ts"
 import { markdownChunks } from "./markdown.ts"
 import { logoFor, WORDMARK, WORDMARK_WIDTH } from "./logo.ts"
 import { extractSummary, stripSummaryTags } from "./summary.ts"
 import { appendFileSync, readFileSync } from "node:fs"
 import { formatPromptHistoryEntry, parsePromptHistory, shouldPersistPrompt } from "./history.ts"
+import {
+  branchLabel,
+  parseCommits,
+  parseTracking,
+  sumNumstat,
+  type GitCommit,
+} from "./git_info.ts"
 
-export const C = {
-  bg: "#0d1117",
-  view: "#12151c",
-  panel: "#161b23",
-  border: "#242a35",
-  text: "#e6e8ef",
-  muted: "#8b949e",
-  dim: "#6e7681",
-  violet: "#8a7bf0",
-  violetSoft: "#a79bf8",
-  blue: "#a79bf8",
-  green: "#3fb950",
-  red: "#ff7b72",
-  yellow: "#e3b341",
-} as const
+import { C, GUTTER, measureFor } from "./theme.ts"
+
+export { C, GAP, GUTTER, READING_MEASURE } from "./theme.ts"
 
 export { HINT, HINT_SEGMENTS, HINT_TAIL, hintText } from "./viewport.ts"
 
@@ -57,7 +53,9 @@ export const status = {
   stepOut: 0,
   totalIn: 0,
   totalCached: 0,
+  totalCacheWrite: 0,
   totalOut: 0,
+  mcpServers: [] as { name: string; status: string; tools: number; resources: number; prompts: number; error?: string | null }[],
   queued: 0,
   queueItems: [] as string[],
 }
@@ -260,8 +258,11 @@ const ledgerPanel = {
   override: null as boolean | null,
 }
 
-const LEDGER_PANEL_WIDTH = 38
+const LEDGER_PANEL_WIDTH = 42
 const PANEL_LINE_CAP = 80
+const PANEL_MAX_BODY = 16
+const GIT_COMMITS_SHOWN = 3
+const GIT_REFRESH_MS = 1500
 
 export interface TodoItem {
   content: string
@@ -275,6 +276,75 @@ const TODO_RECHECK =
 
 export function promptWithTodoCheckpoint(text: string): string {
   return todoState.items.length > 0 ? `${text}\n\n[checkpoint] ${TODO_RECHECK}` : text
+}
+
+/** Repository facts for the task card, refreshed on real events only. */
+const gitPanel = {
+  isRepo: false,
+  branch: "",
+  ahead: 0,
+  behind: 0,
+  dirty: 0,
+  commits: [] as GitCommit[],
+  // Lines the agent wrote, summed from edit/write tool diffs.
+  aiAdded: 0,
+  aiRemoved: 0,
+  // Uncommitted working-tree diff, for context.
+  treeAdded: 0,
+  treeRemoved: 0,
+}
+let lastGitRefresh = 0
+
+function gitOutput(args: string[]): string | null {
+  if (!session.workspace) return null
+  try {
+    const result = Bun.spawnSync(["git", "-C", session.workspace, ...args], {
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    if (!result.success) return null
+    return result.stdout.toString()
+  } catch {
+    return null
+  }
+}
+
+/** Refresh branch, history and line counts. Throttled unless forced. */
+export function refreshGitPanel(force = false): void {
+  if (!session.workspace) return
+  const now = Date.now()
+  if (!force && now - lastGitRefresh < GIT_REFRESH_MS) return
+  lastGitRefresh = now
+  gitPanel.isRepo = gitOutput(["rev-parse", "--is-inside-work-tree"])?.trim() === "true"
+  if (!gitPanel.isRepo) {
+    gitPanel.branch = ""
+    gitPanel.ahead = 0
+    gitPanel.behind = 0
+    gitPanel.dirty = 0
+    gitPanel.commits = []
+    gitPanel.treeAdded = 0
+    gitPanel.treeRemoved = 0
+    return
+  }
+  const rawBranch = gitOutput(["rev-parse", "--abbrev-ref", "HEAD"])
+  const detachedHash =
+    rawBranch?.trim() === "HEAD" ? gitOutput(["rev-parse", "--short", "HEAD"]) : null
+  gitPanel.branch = branchLabel(rawBranch, detachedHash)
+  const tracking = parseTracking(
+    gitOutput(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+  )
+  gitPanel.ahead = tracking.ahead
+  gitPanel.behind = tracking.behind
+  gitPanel.dirty = (gitOutput(["status", "--porcelain"]) ?? "")
+    .split("\n")
+    .filter((line) => line.trim()).length
+  gitPanel.commits = parseCommits(
+    gitOutput(["log", "--format=%h%x1f%s", "-n", String(GIT_COMMITS_SHOWN)]),
+    GIT_COMMITS_SHOWN,
+  )
+  const tree = sumNumstat(gitOutput(["diff", "--numstat", "HEAD"]))
+  gitPanel.treeAdded = tree.added
+  gitPanel.treeRemoved = tree.removed
 }
 
 function ledgerPlanItems(text: string): string[] {
@@ -292,60 +362,117 @@ function ledgerPlanItems(text: string): string[] {
   return out
 }
 
-function cardContent(): StyledText {
-  const items = todoState.items
-  const total = items.length
-  const done = items.filter((item) => item.status === "completed").length
-  const width = 12
-  const filled = total === 0 ? 0 : Math.round((done / total) * width)
-  const bar = `[${"█".repeat(filled)}${"░".repeat(width - filled)}]`
-  const out: TextChunk[] = []
-  const push = (text: string, color: string): void => {
-    out.push({ text, fg: RGBA.fromHex(color), __isChunk: true })
+/** The task the agent is working on, so a plan is always shown when one exists. */
+function fallbackTask(): string {
+  const fromLedger = ledgerPanel.text
+    .split("\n")
+    .find((line) => line.startsWith("TASK: "))
+    ?.slice("TASK: ".length)
+    .trim()
+  if (fromLedger) return fromLedger
+  // Fall back to the latest visible prompt, so /clear really empties the card.
+  for (let index = lines.length - 1; index >= 0; index--) {
+    if (!lines[index].userPrompt) continue
+    const text = lines[index].text.replace(/^›\s*/, "").trim()
+    if (text) return text.split("\n")[0]
   }
-  push(bar, C.violetSoft)
-  push(` ${done}/${total}\n`, C.muted)
-  if (total === 0) {
-    const plan = ledgerPlanItems(ledgerPanel.text).slice(0, 8)
-    for (const entry of plan) {
-      push("☐ ", C.dim)
-      push(`${entry}\n`, C.muted)
-    }
-    if (plan.length === 0) push("no active plan\n", C.dim)
-  } else {
-    for (const item of items.slice(0, 10)) {
+  return ""
+}
+
+function planRow(
+  mark: string,
+  text: string,
+  color: string,
+  width: number,
+): { text: string; color: string } {
+  return { text: `${mark} ${truncateLine(text, Math.max(4, width - 2))}`, color }
+}
+
+/** Todo list first, then the model's ledger plan, then the task itself. */
+function planRows(width: number): { text: string; color: string }[] {
+  if (todoState.items.length) {
+    return todoState.items.slice(0, 8).map((item) => {
       const active = item.status === "in_progress"
-      const mark = item.status === "completed"
-        ? "☑"
-        : active
-          ? "[~]"
-          : item.status === "cancelled"
-            ? "·"
-            : "☐"
-      const color = item.status === "completed" ? C.dim : active ? C.violetSoft : C.muted
-      push(`${mark} `, active ? C.violet : color)
-      push(item.content, color)
-      push(active ? "  ▎\n" : "\n", C.violet)
-    }
-    if (items.length > 10) push(`… ${items.length - 10} more\n`, C.dim)
+      const done = item.status === "completed"
+      const mark = done ? "☑" : active ? "[~]" : item.status === "cancelled" ? "·" : "☐"
+      return planRow(mark, item.content, done ? C.dim : active ? C.violetSoft : C.muted, width)
+    })
   }
-  return new StyledText(out)
+  const fromLedger = ledgerPlanItems(ledgerPanel.text)
+  if (fromLedger.length) {
+    return fromLedger.slice(0, 8).map((entry) => {
+      const parsed = /^\[( |x|>)\]\s*(?:\d+\.\s*)?(.*)$/.exec(entry)
+      if (!parsed) return planRow("☐", entry, C.muted, width)
+      const [, marker, body] = parsed
+      const mark = marker === "x" ? "☑" : marker === ">" ? "[~]" : "☐"
+      const color = marker === "x" ? C.dim : marker === ">" ? C.violetSoft : C.muted
+      return planRow(mark, body, color, width)
+    })
+  }
+  const task = fallbackTask()
+  return task
+    ? [planRow("[~]", `task: ${task}`, C.violetSoft, width)]
+    : [{ text: "no active plan", color: C.dim }]
+}
+
+function cardContent(maxRows: number): { content: StyledText; rows: number } {
+  const width = LEDGER_PANEL_WIDTH - 4
+  const rows: { text: string; color: string }[] = []
+  const total = todoState.items.length
+  if (total > 0) {
+    const done = todoState.items.filter((item) => item.status === "completed").length
+    const barWidth = 12
+    const filled = Math.round((done / total) * barWidth)
+    rows.push({
+      text: `[${"█".repeat(filled)}${"░".repeat(barWidth - filled)}] ${done}/${total}`,
+      color: C.violetSoft,
+    })
+  }
+  rows.push(...planRows(width))
+  if (gitPanel.isRepo) {
+    rows.push({ text: "", color: C.dim })
+    const tracking =
+      gitPanel.ahead || gitPanel.behind ? `  ↑${gitPanel.ahead} ↓${gitPanel.behind}` : ""
+    rows.push({
+      text: truncateLine(`GIT  ${gitPanel.branch}${tracking}`, width),
+      color: C.violet,
+    })
+    if (gitPanel.aiAdded || gitPanel.aiRemoved) {
+      rows.push({ text: `ai   +${gitPanel.aiAdded} −${gitPanel.aiRemoved}`, color: C.green })
+    }
+    rows.push({
+      text: truncateLine(
+        `tree +${gitPanel.treeAdded} −${gitPanel.treeRemoved} · ${gitPanel.dirty} dirty`,
+        width,
+      ),
+      color: C.muted,
+    })
+    for (const commit of gitPanel.commits) {
+      rows.push({ text: truncateLine(`${commit.hash} ${commit.subject}`, width), color: C.dim })
+    }
+  }
+  const kept = rows.slice(0, Math.max(1, maxRows))
+  const out: TextChunk[] = kept.map((row) => ({
+    text: row.text + "\n",
+    fg: RGBA.fromHex(row.color),
+    __isChunk: true,
+  }))
+  return { content: new StyledText(out), rows: kept.length }
 }
 
 export function renderTodoCard(): number {
   const box = views.cardBox
   const text = views.cardText
   if (!box || !text) return 0
-  const items = todoState.items.length ? todoState.items : ledgerPlanItems(ledgerPanel.text)
   const title = todoState.items.length
     ? ` Todo  ${todoState.items.filter((i) => i.status === "completed").length}/${todoState.items.length} `
     : " Plan "
-  const content = cardContent()
+  // A short terminal still needs the chat: never let the card eat the screen.
+  const maxBody = Math.max(4, Math.min(PANEL_MAX_BODY, (views.renderer?.height ?? 24) - 12))
+  const { content, rows } = cardContent(maxBody)
   text.content = content
-  const rows = items.length || 1
-  const body = Math.min(11, rows)
   box.title = title
-  box.height = body + 3
+  box.height = Math.max(1, rows) + 3
   updateLedgerVisibility()
   return box.height
 }
@@ -394,6 +521,7 @@ export function setLedgerText(text: string): void {
   ledgerPanel.text = clampPanelLines(text)
   ledgerPanel.interesting = isInterestingLedger(ledgerPanel.text)
   if (views.ledgerText) views.ledgerText.content = ledgerPanel.text
+  refreshGitPanel()
   renderTodoCard()
 }
 
@@ -404,11 +532,16 @@ export function toggleLedgerPanel(): void {
   updateLedgerVisibility()
 }
 
+let rewrapPending = false
+
 export function updateLedgerVisibility(): void {
   const box = views.cardBox
   const renderer = views.renderer
   if (!box || !renderer) return
-  const hasBody = todoState.items.length > 0 || ledgerPlanItems(ledgerPanel.text).length > 0
+  const hasBody =
+    todoState.items.length > 0 ||
+    ledgerPlanItems(ledgerPanel.text).length > 0 ||
+    fallbackTask().length > 0
   const show =
     renderer.width >= 96 &&
     (ledgerPanel.override ?? (ledgerPanel.interesting || hasBody))
@@ -417,6 +550,16 @@ export function updateLedgerVisibility(): void {
     box.visible = show
     box.width = width
     rebuildWindow()
+    // The chat column only learns its new width on the next layout pass.
+    // Re-wrap after that frame, otherwise rows built for the wide viewport
+    // are truncated inside the narrower one (torn, elided lines).
+    if (!rewrapPending) {
+      rewrapPending = true
+      renderer.once(CliRenderEvents.FRAME, () => {
+        rewrapPending = false
+        rebuildWindow()
+      })
+    }
   }
 }
 
@@ -588,12 +731,13 @@ function invalidateRows(): void {
   flatRows = null
 }
 
-const CHAT_LEFT_PAD = 2
+const CHAT_LEFT_PAD = GUTTER
 
 function contentWidth(): number {
   const box = views.chatBox
   const width = box && box.width > 0 ? box.width : (views.renderer?.width ?? 80) - CHAT_LEFT_PAD
-  return Math.max(8, Math.floor(width) - CHAT_LEFT_PAD)
+  // Cap the measure: full-width prose on a wide terminal is hard to read.
+  return measureFor(Math.floor(width) - CHAT_LEFT_PAD)
 }
 
 function viewportRows(): number {
@@ -662,10 +806,10 @@ function lineRowChunks(line: LogicalLine): WrapChunk[][] {
           : entry.startsWith("@@")
             ? C.dim
             : base
-      rows.push(...wrapChunks([{ text: `  ${entry}`, fg: color }], wrapAt()))
+      rows.push(...wrapChunks([{ text: `    ${entry}`, fg: color }], wrapAt()))
     }
     if (line.tool.detail.length > detail.length) {
-      rows.push(...wrapChunks([{ text: `  … ${line.tool.detail.length - detail.length} more lines`, fg: C.dim }], wrapAt()))
+      rows.push(...wrapChunks([{ text: `    … ${line.tool.detail.length - detail.length} more lines`, fg: C.dim }], wrapAt()))
     }
   }
   return rows
@@ -856,7 +1000,7 @@ function updateJumpHint(): void {
   if (show === jumpVisible) return
   jumpVisible = show
   hint.content = show
-    ? t`${fg(C.dim)("  ↓ new output below — ")}${fg(C.violet)("end")}${fg(C.dim)(" jumps to latest")}`
+    ? t`${fg(C.dim)("  ↓ new output · ")}${fg(C.violet)("click")}${fg(C.dim)(" or ")}${fg(C.violet)("end")}`
     : ""
 }
 
@@ -925,7 +1069,7 @@ export function appendDelta(
       if (completed && isFenceLine(s)) answerFence = !answerFence
       return styledText
     }
-    const body = first && s ? `● ${s}` : s
+    const body = !s ? s : first ? `  ● ${s}` : `  ${s}`
     first = false
     return t`${italic(fg(color)(body))}`
   }
@@ -1064,7 +1208,7 @@ export function renderHeader(): void {
       : status.turbo ? "⚡ turbo" : "safe"
     const rate = status.rate > 0 ? ` · ${status.rate} tok/s` : ""
     meta.content =
-      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${safety ? fg(C.dim)(" · ") : ""}${safety ? fg(status.turbo ? C.yellow : C.green)(safety) : ""}${rate ? fg(C.dim)(rate) : ""} `
+      t`${model ? fg(C.muted)(model) : ""}${model ? fg(C.dim)(" · ") : ""}${fg(C.violetSoft)(engine)}${safety ? fg(C.dim)(" · ") : ""}${safety ? fg(status.turbo ? C.yellow : C.green)(safety) : ""}${rate ? fg(C.dim)(rate) : ""}`
   }
   const stats = views.statsText
   if (stats) {
@@ -1087,7 +1231,7 @@ export function renderHeader(): void {
     const turnIn = Math.max(0, status.totalIn - status.turnIn)
     const turnOut = Math.max(0, status.totalOut - status.turnOut)
     const extra = status.showStats ? ` · turn +${fmtTokens(turnIn)}/+${fmtTokens(turnOut)}` : ""
-    stats.content = t`${fg(C.violet)(detail)}${budget ? fg(C.yellow)(budget) : ""}${fg(C.dim)(" · ")}${fg(C.muted)(`step +${fmtTokens(status.stepIn)}/+${fmtTokens(status.stepOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`total ${fmtTokens(status.totalIn)}/${fmtTokens(status.totalOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`cached ${fmtTokens(status.totalCached)}`)}${queued ? fg(C.yellow)(queued) : ""}${plan ? fg(C.violet)(plan) : ""}${extra ? fg(C.dim)(extra) : ""}`
+    stats.content = t`${fg(C.violet)(detail)}${budget ? fg(C.yellow)(budget) : ""}${fg(C.dim)(" · ")}${fg(C.muted)(`step +${fmtTokens(status.stepIn)}/+${fmtTokens(status.stepOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`total ${fmtTokens(status.totalIn)}/${fmtTokens(status.totalOut)}`)}${fg(C.dim)(" · ")}${fg(C.muted)(`cached ${fmtTokens(status.totalCached)} · write ${fmtTokens(status.totalCacheWrite)}`)}${queued ? fg(C.yellow)(queued) : ""}${plan ? fg(C.violet)(plan) : ""}${extra ? fg(C.dim)(extra) : ""}`
   }
 }
 
@@ -1123,17 +1267,15 @@ export function setBusy(busy: boolean): void {
 export function renderComposerStatus(): void {
   const line = views.composerStatus
   if (!line) return
-  const queue = status.queueItems.length
-    ? ` · queue: ${status.queueItems.join(" · ")}`
-    : ""
+  // The header already carries model, mode and plan: repeat none of it here.
+  // Only the state, the elapsed time and how to stop belong in this row.
+  const queue = status.queued > 0 ? ` · ${status.queued} queued` : ""
   const elapsed = status.busy && status.busySince
     ? ` ${Math.max(0, Math.round((Date.now() - status.busySince) / 1000))}s`
     : ""
-  const mode = status.profile || status.mode || "basic"
-  const plan = status.plan ? " · plan" : ""
   line.content = status.busy
-    ? t`${fg(C.yellow)(`✎ writing...${elapsed} · ${mode}${plan} (esc — stop & discard turn changes)`)}${queue ? fg(C.muted)(queue) : ""}`
-    : t`${fg(C.green)(`✓ ready`)}${fg(C.muted)(` · ${mode}${plan}`)}${fg(C.dim)(status.route ? ` — ${status.route}` : "")}`
+    ? t`${fg(C.yellow)(`✎ writing${elapsed}`)}${fg(C.muted)(" · esc twice to stop")}${fg(C.dim)(queue)}`
+    : t`${fg(C.green)("✓ ready")}${fg(C.dim)(queue)}`
 }
 
 export function rolledBack(hash?: string): void {
@@ -1159,11 +1301,12 @@ export function rolledBack(hash?: string): void {
 function toolHeaderChunks(line: LogicalLine): WrapChunk[] {
   const tool = line.tool
   if (!tool) return line.chunks
+  const indent = line.blockChild ? "  " : ""
   const arrow = line.expanded ? "▾ " : "▸ "
   const mark = tool.failed ? "✗ " : ""
   const arrowColor = tool.failed ? C.red : tool.done ? C.green : C.violetSoft
   return [
-    { text: arrow + mark, fg: arrowColor },
+    { text: indent + arrow + mark, fg: arrowColor },
     { text: tool.body, fg: tool.failed ? C.red : tool.done ? C.text : C.dim },
   ]
 }
@@ -1369,6 +1512,9 @@ export function finishTurn(): void {
   compactVisibleHistory()
   pendingSummary = ""
   currentTurnAnswer = ""
+  // A turn just ended: the repository (and the agent's line count) changed.
+  refreshGitPanel(true)
+  renderTodoCard()
 }
 
 export function addToolStart(evt: { name?: string; summary?: string }): void {
@@ -1575,7 +1721,14 @@ export function toggleLastTool(): boolean {
 }
 
 export function renderFileDiff(evt: { path: string; added: number; removed: number; patch: string }): void {
-  if (toolsMode.value === "hidden") return
+  // Count even when tool lines are hidden: this is the agent's own output.
+  gitPanel.aiAdded += Math.max(0, evt.added)
+  gitPanel.aiRemoved += Math.max(0, evt.removed)
+  refreshGitPanel()
+  if (toolsMode.value === "hidden") {
+    renderTodoCard()
+    return
+  }
   const detail = evt.patch
     .split("\n")
     .filter((l) => !l.startsWith("---") && !l.startsWith("+++"))
@@ -1603,11 +1756,16 @@ export function renderTodos(items: { content: string; status: string }[]): void 
   renderTodoCard()
 }
 
-export function addUsage(delta: { in: number; cached: number; out: number }): void {
+export function setMcpServers(servers: { name: string; status: string; tools: number; resources: number; prompts: number; error?: string | null }[]): void {
+  status.mcpServers = servers
+}
+
+export function addUsage(delta: { in: number; cached: number; cacheWrite?: number; out: number }): void {
   status.stepIn = delta.in
   status.stepOut = delta.out
   status.totalIn += delta.in
   status.totalCached += delta.cached
+  status.totalCacheWrite += delta.cacheWrite ?? 0
   status.totalOut += delta.out
   renderStatus()
 }
@@ -1643,10 +1801,14 @@ export function resetChat(): void {
   wrapWidth = contentWidth()
   chatHistory.length = 0
   finalizeDeltas()
-  status.stepIn = status.stepOut = status.totalIn = status.totalCached = status.totalOut = 0
+  status.stepIn = status.stepOut = status.totalIn = status.totalCached = status.totalCacheWrite = status.totalOut = 0
   status.queued = 0
   status.queueItems = []
   todoState.items = []
+  // A fresh chat starts a fresh line count; the branch/history stay cached.
+  gitPanel.aiAdded = 0
+  gitPanel.aiRemoved = 0
+  refreshGitPanel(true)
   renderTodoCard()
   renderStatus()
   renderComposerStatus()
@@ -1729,6 +1891,7 @@ export function renderHistory(
   currentTurn = turnSeq
   addLine(t`${fg(C.dim)(`· resumed ${name} ·`)}`)
   stickChat()
+  renderTodoCard()
   updateEmptyState()
 }
 
@@ -1776,6 +1939,8 @@ export function renderUserMessage(text: string): void {
   persistPrompt(text)
   userMessages.push(text)
   appendMessageActions(text)
+  // A new task should show the plan card even before the model sends a ledger.
+  renderTodoCard()
 }
 
 export function renderQueuedMessage(text: string): void {

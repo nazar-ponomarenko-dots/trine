@@ -13,6 +13,7 @@ import {
 } from "@opentui/core"
 import {
   C,
+  GUTTER,
   INPUT_MAX_HEIGHT,
   INPUT_MIN_HEIGHT,
   addLine,
@@ -101,8 +102,8 @@ export function buildUi(renderer: CliRenderer): void {
     height: 1,
     flexShrink: 0,
     marginBottom: 0,
-    paddingLeft: 2,
-    paddingRight: 2,
+    paddingLeft: GUTTER,
+    paddingRight: GUTTER,
     backgroundColor: C.bg,
   })
   const brandText = new TextRenderable(renderer, {
@@ -132,7 +133,7 @@ export function buildUi(renderer: CliRenderer): void {
   const statsText = new TextRenderable(renderer, {
     height: 1,
     marginBottom: 1,
-    paddingLeft: 2,
+    paddingLeft: GUTTER,
     content: t``,
     wrapMode: "none",
     truncate: true,
@@ -144,7 +145,7 @@ export function buildUi(renderer: CliRenderer): void {
     minHeight: 0,
     flexDirection: "column",
     backgroundColor: C.bg,
-    paddingLeft: 2,
+    paddingLeft: GUTTER,
     overflow: "hidden",
   })
   chatBox.onMouse = (event) => {
@@ -217,8 +218,8 @@ export function buildUi(renderer: CliRenderer): void {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    paddingLeft: 2,
-    paddingRight: 2,
+    paddingLeft: GUTTER,
+    paddingRight: GUTTER,
     backgroundColor: C.bg,
     zIndex: 5,
     visible: false,
@@ -291,11 +292,11 @@ export function buildUi(renderer: CliRenderer): void {
 
   autoComplete = new TextRenderable(renderer, {
     height: 0,
-    paddingLeft: 2,
+    paddingLeft: GUTTER,
     wrapMode: "none",
     truncate: true,
   })
-  const noticeText = new TextRenderable(renderer, { height: 1, paddingLeft: 2, content: "" })
+  const noticeText = new TextRenderable(renderer, { height: 1, paddingLeft: GUTTER, content: "" })
   const jumpHint = new TextRenderable(renderer, { height: 1, paddingLeft: 2 })
   const composerStatus = new TextRenderable(renderer, { height: 1, paddingLeft: 2 })
 
@@ -305,8 +306,8 @@ export function buildUi(renderer: CliRenderer): void {
     minHeight: INPUT_MIN_HEIGHT,
     maxHeight: INPUT_MAX_HEIGHT,
     flexDirection: "column",
-    paddingLeft: 2,
-    paddingRight: 2,
+    paddingLeft: GUTTER,
+    paddingRight: GUTTER,
     paddingTop: 1,
     paddingBottom: 1,
     backgroundColor: C.view,
@@ -354,7 +355,7 @@ export function buildUi(renderer: CliRenderer): void {
     content: t``,
     height: 1,
     marginTop: 1,
-    paddingLeft: 2,
+    paddingLeft: GUTTER,
     wrapMode: "none",
     truncate: true,
   })
