@@ -18,6 +18,8 @@ add_library(colo_core STATIC
     src/session.c
     src/config.c
     src/prompt.c
+    src/profile.c
+    src/gladius.c
     src/llm.c
     src/mcp.c
     src/lua_pack.c
@@ -29,6 +31,10 @@ add_library(colo_core STATIC
     src/trine-snapshot.c
     src/trine-exec.c
     src/trine-transcript.c
+    src/trine-mcp.c
+    src/trine-llm.c
+    src/trine-llm-anthropic.c
+    src/trine-agent.c
 )
 
 target_include_directories(colo_core PUBLIC include)

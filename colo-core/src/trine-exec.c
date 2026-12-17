@@ -317,20 +317,103 @@ void trine_exec_output_free(TrineExecOutput *out) {
     memset(out, 0, sizeof(*out));
 }
 
-int trine_exec_run(const char *command, const TrineExecOptions *options, TrineExecOutput *out) {
-    if (!command || !out) {
-        return -EINVAL;
+/* Join stdout and stderr into the full log and guarantee a final newline. */
+static char *compose_full_log(const char *stdout_text, const char *stderr_text, size_t *len_out) {
+    size_t stdout_len = strlen(stdout_text);
+    size_t stderr_len = strlen(stderr_text);
+    size_t capacity = stdout_len + (stderr_len ? stderr_len + 10 : 0) + 2;
+    char *full = malloc(capacity);
+    if (!full) {
+        return NULL;
     }
-    TrineExecOptions defaults;
-    if (!options) {
-        trine_exec_default_options(&defaults);
-        options = &defaults;
+    size_t offset = 0;
+    memcpy(full + offset, stdout_text, stdout_len);
+    offset += stdout_len;
+    if (stderr_len) {
+        memcpy(full + offset, "\n[stderr]\n", 10);
+        offset += 10;
+        memcpy(full + offset, stderr_text, stderr_len);
+        offset += stderr_len;
     }
-    memset(out, 0, sizeof(*out));
-    unsigned long long started = now_ms();
+    if (offset == 0 || full[offset - 1] != '\n') {
+        full[offset++] = '\n';
+    }
+    full[offset] = '\0';
+    if (len_out) {
+        *len_out = offset;
+    }
+    return full;
+}
 
-    int out_pipe[2];
-    int err_pipe[2];
+/* Above the spill threshold, save the full log and keep only the head/tail of
+ * each stream. Returns 0 (including when spilling is skipped) or -ENOMEM. */
+static int spill_if_needed(const TrineExecOptions *options, pid_t pid, const char *full,
+                           size_t offset, char **stdout_io, char **stderr_io,
+                           char **artifact_out) {
+    if (artifact_out) {
+        *artifact_out = NULL;
+    }
+    size_t line_count = 0;
+    for (size_t i = 0; i < offset; i++) {
+        line_count += full[i] == '\n';
+    }
+    if (offset <= SPILL_THRESHOLD_BYTES && line_count <= 150) {
+        return 0;
+    }
+    char *artifact = NULL;
+    if (write_artifact(options->artifact_dir, pid, full, offset, &artifact) != 0 || !artifact) {
+        return 0;
+    }
+    LineList all = {0};
+    char *copy = strdup(full);
+    if (!copy) {
+        free(artifact);
+        return -ENOMEM;
+    }
+    char *cursor = copy;
+    while (cursor && *cursor) {
+        char *newline = strchr(cursor, '\n');
+        if (newline) {
+            *newline = '\0';
+        }
+        lines_push(&all, strdup(cursor));
+        cursor = newline ? newline + 1 : NULL;
+    }
+    free(copy);
+    LineList head = {0};
+    LineList tail = {0};
+    for (size_t i = 0; i < all.len && i < SPILL_FIRST_LINES; i++) {
+        lines_push(&head, strdup(all.lines[i]));
+    }
+    size_t tail_start = all.len > SPILL_LAST_LINES ? all.len - SPILL_LAST_LINES : 0;
+    for (size_t i = tail_start; i < all.len; i++) {
+        lines_push(&tail, strdup(all.lines[i]));
+    }
+    char *head_text = lines_join(&head);
+    char *tail_text = lines_join(&tail);
+    lines_free(&all);
+    lines_free(&head);
+    lines_free(&tail);
+    if (!head_text || !tail_text) {
+        free(head_text);
+        free(tail_text);
+        free(artifact);
+        return -ENOMEM;
+    }
+    free(*stdout_io);
+    free(*stderr_io);
+    *stdout_io = head_text;
+    *stderr_io = tail_text;
+    if (artifact_out) {
+        *artifact_out = artifact;
+    } else {
+        free(artifact);
+    }
+    return 0;
+}
+
+static int spawn_process(const char *command, int out_pipe[2], int err_pipe[2],
+                          pid_t *pid_out) {
     if (pipe(out_pipe) < 0) {
         return -errno;
     }
@@ -378,43 +461,42 @@ int trine_exec_run(const char *command, const TrineExecOptions *options, TrineEx
     close(err_pipe[1]);
     fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL) | O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL) | O_NONBLOCK);
+    *pid_out = pid;
+    return 0;
+}
 
-    StreamReader out_reader = {0};
-    StreamReader err_reader = {0};
-    int out_fd = out_pipe[0];
-    int err_fd = err_pipe[0];
-    int finished = 0;
-    int timed_out = 0;
-    int status = 0;
-    unsigned long long hard_deadline = started + options->hard_timeout_ms;
+/* Read both pipes until EOF, a reaped child, or a timeout. */
+static void pump_streams(pid_t pid, int *out_fd, int *err_fd, StreamReader *out_reader,
+                         StreamReader *err_reader, const TrineExecOptions *options,
+                         unsigned long long hard_deadline, int *finished, int *timed_out,
+                         int *status) {
     char chunk[READ_CHUNK];
-
-    while (out_fd >= 0 || err_fd >= 0) {
-        int reaped = waitpid(pid, &status, WNOHANG);
+    while (*out_fd >= 0 || *err_fd >= 0) {
+        int reaped = waitpid(pid, status, WNOHANG);
         if (reaped == pid) {
-            finished = 1;
+            *finished = 1;
             break;
         }
         unsigned long long now = now_ms();
         if (now >= hard_deadline) {
-            timed_out = 1;
+            *timed_out = 1;
             break;
         }
         unsigned long long remaining = hard_deadline - now;
-        unsigned long long wait = remaining < options->idle_timeout_ms ? remaining
-                                                                       : options->idle_timeout_ms;
+        unsigned long long wait =
+            remaining < options->idle_timeout_ms ? remaining : options->idle_timeout_ms;
         struct pollfd fds[2];
         int count = 0;
         int out_index = -1;
-        if (out_fd >= 0) {
+        if (*out_fd >= 0) {
             out_index = count;
-            fds[count].fd = out_fd;
+            fds[count].fd = *out_fd;
             fds[count].events = POLLIN;
             fds[count].revents = 0;
             count++;
         }
-        if (err_fd >= 0) {
-            fds[count].fd = err_fd;
+        if (*err_fd >= 0) {
+            fds[count].fd = *err_fd;
             fds[count].events = POLLIN;
             fds[count].revents = 0;
             count++;
@@ -427,7 +509,7 @@ int trine_exec_run(const char *command, const TrineExecOptions *options, TrineEx
             break;
         }
         if (ready == 0) {
-            timed_out = 1;
+            *timed_out = 1;
             break;
         }
         for (int index = 0; index < count; index++) {
@@ -437,62 +519,98 @@ int trine_exec_run(const char *command, const TrineExecOptions *options, TrineEx
             int fd = fds[index].fd;
             ssize_t n = read(fd, chunk, sizeof(chunk));
             if (n > 0) {
-                StreamReader *reader = index == out_index ? &out_reader : &err_reader;
-                if (stream_push(reader, chunk, (size_t)n) < 0 ||
-                    stream_consume(reader) < 0) {
-                    ready = -1;
-                    break;
+                StreamReader *reader = index == out_index ? out_reader : err_reader;
+                if (stream_push(reader, chunk, (size_t)n) < 0 || stream_consume(reader) < 0) {
+                    return;
                 }
             } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 if (index == out_index) {
-                    close(out_fd);
-                    out_fd = -1;
+                    close(*out_fd);
+                    *out_fd = -1;
                 } else {
-                    close(err_fd);
-                    err_fd = -1;
+                    close(*err_fd);
+                    *err_fd = -1;
                 }
             }
         }
     }
-    if (!finished && out_fd < 0 && err_fd < 0) {
-        /* Pipes closed but the child was not reaped yet: wait below. */
+}
+
+/* SIGTERM the group, then SIGKILL it after a short grace if it survives. */
+static void terminate_process(pid_t pid, int finished, int *status) {
+    kill(-pid, SIGTERM);
+    if (finished) {
+        return;
+    }
+    unsigned long long grace_end = now_ms() + KILL_GRACE_MS;
+    while (now_ms() < grace_end && !group_is_empty(pid)) {
+        struct timespec pause = {0, 20 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+    }
+    if (!group_is_empty(pid)) {
+        kill(-pid, SIGKILL);
+    }
+    if (waitpid(pid, status, 0) < 0 && errno != ECHILD) {
+        /* keep status as-is */
+    }
+}
+
+/* Consume whatever is still buffered after the child is gone. */
+static void drain_pipe(int *fd, StreamReader *reader) {
+    char chunk[READ_CHUNK];
+    while (*fd >= 0) {
+        ssize_t n = read(*fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            if (stream_push(reader, chunk, (size_t)n) < 0 || stream_consume(reader) < 0) {
+                break;
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+int trine_exec_run(const char *command, const TrineExecOptions *options, TrineExecOutput *out) {
+    if (!command || !out) {
+        return -EINVAL;
+    }
+    TrineExecOptions defaults;
+    if (!options) {
+        trine_exec_default_options(&defaults);
+        options = &defaults;
+    }
+    memset(out, 0, sizeof(*out));
+    unsigned long long started = now_ms();
+
+    int out_pipe[2];
+    int err_pipe[2];
+    pid_t pid = 0;
+    int spawn_rc = spawn_process(command, out_pipe, err_pipe, &pid);
+    if (spawn_rc != 0) {
+        return spawn_rc;
     }
 
-    kill(-pid, SIGTERM);
-    if (!finished) {
-        unsigned long long grace_end = now_ms() + KILL_GRACE_MS;
-        while (now_ms() < grace_end && !group_is_empty(pid)) {
-            struct timespec pause = {0, 20 * 1000 * 1000};
-            nanosleep(&pause, NULL);
-        }
-        if (!group_is_empty(pid)) {
-            kill(-pid, SIGKILL);
-        }
-        if (waitpid(pid, &status, 0) < 0 && errno != ECHILD) {
-            /* keep status as-is */
-        }
-    }
-    /* Drain whatever is still buffered in the pipes. */
-    for (int pass = 0; pass < 2; pass++) {
-        int fd = pass == 0 ? out_fd : err_fd;
-        StreamReader *reader = pass == 0 ? &out_reader : &err_reader;
-        while (fd >= 0) {
-            ssize_t n = read(fd, chunk, sizeof(chunk));
-            if (n > 0) {
-                if (stream_push(reader, chunk, (size_t)n) < 0 || stream_consume(reader) < 0) {
-                    break;
-                }
-                continue;
-            }
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (fd >= 0) {
-            close(fd);
-        }
-    }
+    StreamReader out_reader = {0};
+    StreamReader err_reader = {0};
+    int out_fd = out_pipe[0];
+    int err_fd = err_pipe[0];
+    int finished = 0;
+    int timed_out = 0;
+    int status = 0;
+    unsigned long long hard_deadline = started + options->hard_timeout_ms;
+
+    pump_streams(pid, &out_fd, &err_fd, &out_reader, &err_reader, options, hard_deadline,
+                 &finished, &timed_out, &status);
+    terminate_process(pid, finished, &status);
+    drain_pipe(&out_fd, &out_reader);
+    drain_pipe(&err_fd, &err_reader);
     stream_finish(&out_reader);
     stream_finish(&err_reader);
     int drain = 0;
@@ -524,99 +642,25 @@ int trine_exec_run(const char *command, const TrineExecOptions *options, TrineEx
         return -ENOMEM;
     }
 
-    size_t stdout_len = strlen(stdout_text);
-    size_t stderr_len = strlen(stderr_text);
-    size_t full_len = stdout_len + (stderr_len ? stderr_len + 10 : 0) + 1;
-    char *full = malloc(full_len);
+    size_t full_len = 0;
+    char *full = compose_full_log(stdout_text, stderr_text, &full_len);
     if (!full) {
         free(stdout_text);
         free(stderr_text);
         trine_exec_output_free(out);
         return -ENOMEM;
     }
-    size_t offset = 0;
-    memcpy(full + offset, stdout_text, stdout_len);
-    offset += stdout_len;
-    if (stderr_len) {
-        memcpy(full + offset, "\n[stderr]\n", 10);
-        offset += 10;
-        memcpy(full + offset, stderr_text, stderr_len);
-        offset += stderr_len;
-    }
-    full[offset] = '\0';
-    size_t full_capacity = full_len + 1;
-    if (offset == 0 || full[offset - 1] != '\n') {
-        if (offset + 2 > full_capacity) {
-            char *grown = realloc(full, offset + 2);
-            if (!grown) {
-                free(full);
-                free(stdout_text);
-                free(stderr_text);
-                trine_exec_output_free(out);
-                return -ENOMEM;
-            }
-            full = grown;
-        }
-        full[offset++] = '\n';
-        full[offset] = '\0';
-    }
-
-    size_t line_count = 0;
-    for (size_t i = 0; i < offset; i++) {
-        line_count += full[i] == '\n';
-    }
-    if (offset > SPILL_THRESHOLD_BYTES || line_count > 150) {
-        char *artifact = NULL;
-        int rc = write_artifact(options->artifact_dir, pid, full, offset, &artifact);
-        if (rc == 0 && artifact) {
-            /* First SPILL_FIRST_LINES and last SPILL_LAST_LINES of the log. */
-            LineList all = {0};
-            char *copy = strdup(full);
-            if (!copy) {
-                free(full);
-                free(stdout_text);
-                free(stderr_text);
-                free(artifact);
-                trine_exec_output_free(out);
-                return -ENOMEM;
-            }
-            char *cursor = copy;
-            while (cursor && *cursor) {
-                char *newline = strchr(cursor, '\n');
-                if (newline) {
-                    *newline = '\0';
-                }
-                lines_push(&all, strdup(cursor));
-                cursor = newline ? newline + 1 : NULL;
-            }
-            free(copy);
-            LineList head = {0};
-            LineList tail = {0};
-            for (size_t i = 0; i < all.len && i < SPILL_FIRST_LINES; i++) {
-                lines_push(&head, strdup(all.lines[i]));
-            }
-            size_t tail_start = all.len > SPILL_LAST_LINES ? all.len - SPILL_LAST_LINES : 0;
-            for (size_t i = tail_start; i < all.len; i++) {
-                lines_push(&tail, strdup(all.lines[i]));
-            }
-            free(stdout_text);
-            free(stderr_text);
-            stdout_text = lines_join(&head);
-            stderr_text = lines_join(&tail);
-            lines_free(&all);
-            lines_free(&head);
-            lines_free(&tail);
-            out->artifact_path = artifact;
-            if (!stdout_text || !stderr_text) {
-                free(stdout_text);
-                free(stderr_text);
-                free(full);
-                trine_exec_output_free(out);
-                return -ENOMEM;
-            }
-        }
-    }
+    char *artifact = NULL;
+    int spill_rc = spill_if_needed(options, pid, full, full_len, &stdout_text, &stderr_text,
+                                   &artifact);
     free(full);
+    if (spill_rc != 0) {
+        free(stdout_text);
+        free(stderr_text);
+        trine_exec_output_free(out);
+        return spill_rc;
+    }
+    out->artifact_path = artifact;
     out->stdout_text = stdout_text;
     out->stderr_text = stderr_text;
     return 0;
