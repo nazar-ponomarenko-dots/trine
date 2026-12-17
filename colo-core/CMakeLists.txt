@@ -7,16 +7,24 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(JSONGLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 
 add_library(colo_core STATIC
     src/protocol.c
     src/workspace.c
     src/snapshot.c
     src/session.c
+    src/config.c
+    src/prompt.c
+    src/trine-fs.c
+    src/trine-hashline.c
+    src/trine-snapshot.c
+    src/trine-exec.c
+    src/trine-transcript.c
 )
 
 target_include_directories(colo_core PUBLIC include)
-target_link_libraries(colo_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE)
+target_link_libraries(colo_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE PkgConfig::JSONGLIB)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(colo_core PRIVATE -Wall -Wextra)
