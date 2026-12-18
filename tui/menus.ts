@@ -439,7 +439,7 @@ function fillProviderActions(): void {
   const models = [...new Set([...(providers.models[name] ?? []), ...(provider.models ?? [])])]
   menu.items = [
     {
-      name: "● use this provider",
+      name: "use this provider",
       description:
         provider.name === providers.current
           ? "already active"
@@ -560,7 +560,7 @@ export function openClassMenu(provider: string, model: string, current?: string)
     ["frontier", "frontier: 1M window · 64k output · free-form loop"],
   ] as const
   menu.items = rows.map(([name, description]) => ({
-    name: `${current === name ? "●" : "○"} ${name}`,
+    name: `${name}${current === name ? " (current)" : ""}`,
     description,
     run: () => send({ type: "set_model_class", provider, model, class: name }),
   }))
@@ -790,7 +790,6 @@ function currentEpochPercent(): number {
 }
 
 function settingsEngineItems(): MenuItem[] {
-  const dot = (on: boolean) => (on ? "●" : "○")
   const items: MenuItem[] = []
   for (const value of ["stateless", "auto"] as const) {
     const desc =
@@ -798,7 +797,7 @@ function settingsEngineItems(): MenuItem[] {
         ? "one-shot steps, structured pipeline"
         : "self-summarizing epochs · delegates to subagents"
     items.push({
-      name: `${dot(status.mode === value)} mode: ${value}`,
+      name: `mode: ${value}${status.mode === value ? " (current)" : ""}`,
       description: desc,
       run: () => {
         status.mode = value
@@ -815,7 +814,7 @@ function settingsEngineItems(): MenuItem[] {
     })
   }
   items.push({
-    name: `${dot(status.plan)} plan mode`,
+    name: `plan mode: ${status.plan ? "on" : "off"}`,
     description: "read-only turns: present a plan, edit/write blocked",
     run: () => {
       status.plan = !status.plan
@@ -855,7 +854,7 @@ function settingsContextItems(): MenuItem[] {
 function settingsApprovalsItems(): MenuItem[] {
   return [
     {
-      name: `${status.turbo ? "⚡" : "●"} approvals: ${status.turbo ? "turbo" : "safe"}`,
+      name: `${status.turbo ? "⚡ " : ""}approvals: ${status.turbo ? "turbo" : "safe"}`,
       description: "safe asks before bash/write/edit · turbo never asks (shift+tab)",
       run: () => {
         status.turbo = !status.turbo
@@ -869,7 +868,7 @@ function settingsApprovalsItems(): MenuItem[] {
 function settingsInterfaceItems(): MenuItem[] {
   return [
     {
-      name: `${thinkingVisible.value ? "●" : "○"} thinking stream`,
+      name: `thinking stream: ${thinkingVisible.value ? "on" : "off"}`,
       description: "show the model's reasoning deltas in the chat",
       run: () => {
         thinkingVisible.value = !thinkingVisible.value

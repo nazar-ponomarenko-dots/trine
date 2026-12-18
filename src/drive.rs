@@ -601,13 +601,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
         }
     }
     send_providers(&sink, &provider_name, &model, &book);
-    // Offer the remembered class on every open so it can be corrected.
-    sink.send(json!({
-        "type": "model_class_prompt",
-        "provider": provider_name,
-        "model": model,
-        "current": preferences.model_class(&model),
-    }));
     let mut lines = reader.lines();
     loop {
         // Start the next queued prompt as soon as no turn is running. Doing it

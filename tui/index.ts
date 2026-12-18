@@ -21,7 +21,6 @@ import {
   inputText,
   isLatestUserLine,
   messageActionAt,
-  pulseHeader,
   rebuildWindow,
   promptWithTodoCheckpoint,
   queuedTextAtScreenRow,
@@ -431,7 +430,6 @@ export function buildUi(renderer: CliRenderer): void {
     }
     rebuildWindow()
     updateEmptyState()
-    pulseHeader()
     if (status.busy && status.busySince) {
       const sec = Math.floor((Date.now() - status.busySince) / 1000)
       if (sec !== lastShownSec) {

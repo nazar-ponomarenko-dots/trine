@@ -1069,7 +1069,7 @@ export function appendDelta(
       if (completed && isFenceLine(s)) answerFence = !answerFence
       return styledText
     }
-    const body = !s ? s : first ? `  ● ${s}` : `  ${s}`
+    const body = !s ? s : first ? `  - ${s}` : `  ${s}`
     first = false
     return t`${italic(fg(color)(body))}`
   }
@@ -1153,23 +1153,6 @@ export function jumpToLine(index: number): void {
   rebuildWindow()
 }
 
-let pulseFrame = 0
-
-function statusDot(): { dot: string; color: string } {
-  if (!status.busy) return { dot: "●", color: C.green }
-  return { dot: ["◉", "●", "◌"][pulseFrame % 3], color: C.violetSoft }
-}
-
-let pulseShown = -1
-export function pulseHeader(): void {
-  if (!status.busy) return
-  const frame = Math.floor(Date.now() / 400)
-  if (frame === pulseShown) return
-  pulseShown = frame
-  pulseFrame = frame
-  renderHeader()
-}
-
 function fmtTokens(value: number): string {
   if (value < 1000) return String(value)
   if (value < 1_000_000) {
@@ -1195,8 +1178,7 @@ export function renderHeader(): void {
   const brand = views.brandText
   const meta = views.metaText
   if (brand) {
-    const dot = statusDot()
-    brand.content = t`${fg(dot.color)(dot.dot)}${fg(C.text)(bold(" trine"))}`
+    brand.content = t`${fg(C.text)(bold("trine"))}`
   }
   if (meta) {
     const model = status.route
