@@ -1403,6 +1403,21 @@ fn anthropic_tool_use_body() -> Vec<u8> {
     anthropic_sse_body(&events)
 }
 
+fn anthropic_text_and_tool_body(text: &str) -> Vec<u8> {
+    let events = [
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 40, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_read", "name": "read"}}),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"foo.txt\"}"}}),
+        json!({"type": "content_block_stop", "index": 1}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+        json!({"type": "message_stop"}),
+    ];
+    anthropic_sse_body(&events)
+}
+
 fn anthropic_text_body(text: &str) -> Vec<u8> {
     let events = [
         json!({"type": "message_start", "message": {"usage": {"input_tokens": 30, "output_tokens": 1}}}),
@@ -1810,4 +1825,67 @@ async fn test_bench_runs_baseline_vs_stateless_and_writes_db() {
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().all(|r| r.passed));
     }
+}
+
+#[tokio::test]
+async fn test_auto_mode_asks_for_a_missing_summary_and_completes() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("foo.txt"), "hello\n").unwrap();
+
+    let (addr, _, journal) = spawn_server_with_capture(move |turn, _request| match turn {
+        1 => MockResponse::sse(anthropic_text_and_tool_body("reading foo")),
+        2 => MockResponse::sse(anthropic_text_body(
+            "<summary>read foo.txt</summary> finished",
+        )),
+        other => panic!("unexpected turn {other}"),
+    })
+    .await;
+
+    let provider = AnthropicProvider::with_config(trine::providers::AnthropicConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some("test-key".into()),
+        ..trine::providers::AnthropicConfig::default()
+    });
+    let registry = ToolRegistry::new(&workspace);
+    let sink = RecordingSink::default();
+    let sessions = workspace.join(".trine/sessions");
+    let mut transcript = JsonlTranscript::new("auto-mode", &sessions).unwrap();
+    let config = HybridConfig::new("claude-mock", &workspace)
+        .with_auto(true)
+        .with_max_steps(4);
+
+    let outcome = run_hybrid_loop(
+        &provider,
+        &registry,
+        &sink,
+        &mut transcript,
+        &config,
+        "Read foo.txt",
+        &mut None,
+    )
+    .await
+    .expect("auto loop completes");
+    assert_eq!(outcome, RunOutcome::Completed, "{outcome:?}");
+
+    let requests: Vec<Value> = journal
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, request)| request.clone())
+        .collect();
+    assert_eq!(requests.len(), 2, "{}", requests.len());
+    assert!(
+        requests[0].to_string().contains("AUTO MODE"),
+        "auto mode must carry its system-prompt suffix"
+    );
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("AUTO: the last step had no <summary>"),
+        "the missing summary must be nudged once: {}",
+        user_packet(&requests[1])
+    );
+    assert!(sink.text.lock().unwrap().contains("finished"));
 }

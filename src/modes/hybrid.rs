@@ -43,6 +43,10 @@ const TRIM_KEEP_HEAD_LINES: usize = 2;
 const TRIM_KEEP_TAIL_LINES: usize = 10;
 /// The newest tool results always stay intact.
 const TRIM_KEEP_RECENT_RESULTS: usize = 2;
+/// Consecutive non-overflow provider failures before the turn is abandoned.
+const MAX_STREAM_FAILURES: usize = 5;
+/// Bounded verify-gate repair attempts, mirroring the stateless mode.
+const MAX_VERIFY_REPAIRS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridConfig {
@@ -298,6 +302,8 @@ pub async fn run_hybrid_loop(
     let mut continuations = 0usize;
     let mut summary_nudges = 0usize;
     let mut repeat_guard = crate::core::loop_guard::ToolRepeatGuard::new();
+    let mut stream_failures = 0usize;
+    let mut verify_repairs = 0usize;
     // Prompt-cache discipline: the system prompt and tool schemas are pinned
     // for the lifetime of a run, so every request in an epoch shares the same
     // cacheable prefix.
@@ -436,6 +442,7 @@ pub async fn run_hybrid_loop(
         let reply = match stream_step(provider, sink, request).await {
             Ok(reply) => {
                 breaker.record_success();
+                stream_failures = 0;
                 // Calibrate the estimator against the provider's actual
                 // prompt count so the pre-request trigger stays honest.
                 let estimated_prompt = estimate_tokens(&pinned.system_prompt)
@@ -505,6 +512,16 @@ pub async fn run_hybrid_loop(
                     own_history = false;
                     fresh_epoch = true;
                     continue;
+                }
+                stream_failures += 1;
+                if stream_failures >= MAX_STREAM_FAILURES {
+                    sink.emit(AgentEvent::StepError {
+                        message: format!(
+                            "provider failed {stream_failures} times in a row; stopping the turn"
+                        ),
+                    });
+                    last_error = Some(error);
+                    break;
                 }
                 last_error = Some(error);
                 continue;
@@ -631,25 +648,41 @@ pub async fn run_hybrid_loop(
                     format!("verify gate: `{command}` failed"),
                     tail.clone(),
                 );
-                verify_repaired = true;
+                if verify_repairs < MAX_VERIFY_REPAIRS {
+                    verify_repairs += 1;
+                    verify_repaired = true;
+                    sink.emit(AgentEvent::StepError {
+                        message: format!(
+                            "verify gate `{command}` failed (exit {exit_code}); repairing \
+                             ({verify_repairs}/{MAX_VERIFY_REPAIRS})"
+                        ),
+                    });
+                    compact_epoch(
+                        &mut epoch,
+                        ledger,
+                        sink,
+                        config,
+                        window,
+                        &format!(
+                            "Repair after verify failure. The harness ran `{command}` (exit {exit_code}). Error tail:\n{tail}"
+                        ),
+                    );
+                    own_history = false;
+                    fresh_epoch = true;
+                    continue;
+                }
                 sink.emit(AgentEvent::StepError {
                     message: format!(
-                        "verify gate `{command}` failed (exit {exit_code}); starting a repair epoch"
+                        "verify gate `{command}` failed (exit {exit_code}) after \
+                         {verify_repairs} repair attempt(s); giving up"
                     ),
                 });
-                compact_epoch(
-                    &mut epoch,
-                    ledger,
-                    sink,
-                    config,
-                    window,
-                    &format!(
-                        "Repair after verify failure. The harness ran `{command}` (exit {exit_code}). Error tail:\n{tail}"
-                    ),
-                );
-                own_history = false;
-                fresh_epoch = true;
-                continue;
+                sink.emit(AgentEvent::TurnFinished);
+                return Ok(RunOutcome::VerifyFailed {
+                    command: command.to_string(),
+                    exit_code,
+                    attempts: verify_repairs,
+                });
             }
 
             if !reply.text.trim().is_empty() {
@@ -2160,5 +2193,142 @@ mod tests {
             &epoch.messages[0].content[..],
             [ContentBlock::Text { .. }]
         ));
+    }
+    struct FailingProvider {
+        caps: crate::providers::ProviderCapabilities,
+    }
+
+    impl FailingProvider {
+        fn new() -> Self {
+            Self {
+                caps: crate::providers::ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for FailingProvider {
+        fn id(&self) -> &str {
+            "failing"
+        }
+
+        fn capabilities(&self) -> &crate::providers::ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(
+            &self,
+            _req: ProviderRequest,
+        ) -> Result<crate::providers::ProviderStream, ProviderError> {
+            Err(ProviderError::new(
+                crate::core::types::ProviderErrorKind::TransportBroken,
+                "boom",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_provider_failure_stops_instead_of_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = FailingProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("failing", dir.path()).unwrap();
+        let mut config = HybridConfig::new("m", dir.path());
+        config.max_steps = 100;
+        let mut ledger = None;
+        let outcome = run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+            &mut ledger,
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "a permanently failing provider must abort, not consume every step: {outcome:?}"
+        );
+        let errors = sink.names.lock().unwrap();
+        assert!(
+            errors.len() < 20,
+            "the failure must be bounded, got {} errors",
+            errors.len()
+        );
+    }
+    struct TextProvider {
+        caps: crate::providers::ProviderCapabilities,
+    }
+
+    impl TextProvider {
+        fn new() -> Self {
+            Self {
+                caps: crate::providers::ProviderCapabilities::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for TextProvider {
+        fn id(&self) -> &str {
+            "text"
+        }
+
+        fn capabilities(&self) -> &crate::providers::ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(
+            &self,
+            _req: ProviderRequest,
+        ) -> Result<crate::providers::ProviderStream, ProviderError> {
+            let message = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "<summary>looks done</summary>".to_string(),
+                }],
+                tool_calls: None,
+            };
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                crate::providers::StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    message,
+                },
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_verify_is_repaired_only_a_bounded_number_of_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = TextProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("verify-cap", dir.path()).unwrap();
+        let mut config = HybridConfig::new("m", dir.path());
+        config.max_steps = 100;
+        config.verify_cmd = Some("false".to_string());
+        let mut ledger = None;
+        let outcome = run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+            &mut ledger,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            RunOutcome::VerifyFailed {
+                command: "false".to_string(),
+                exit_code: 1,
+                attempts: 3,
+            }
+        );
     }
 }
