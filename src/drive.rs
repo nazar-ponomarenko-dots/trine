@@ -2052,6 +2052,12 @@ async fn run_one_turn(
         }
         DriveMode::Hybrid | DriveMode::Auto => {
             let auto = knobs.mode == DriveMode::Auto;
+            if knobs.structured == Some(true) {
+                sink.notice(
+                    "info",
+                    "structured pipeline is only available in stateless mode; running auto without it",
+                );
+            }
             let mut config = crate::modes::hybrid::HybridConfig::new(model, &options.workspace)
                 .with_max_steps(options.max_steps.max(1))
                 .with_auto(auto);
@@ -2061,6 +2067,9 @@ async fn run_one_turn(
             config.prune_tool_results = loaded.modes.hybrid.prune_tool_results;
             config.checkpoint_compaction = loaded.modes.hybrid.checkpoint_compaction;
             config.native_compaction = loaded.modes.hybrid.native_compaction;
+            config.schemaless = knobs
+                .schemaless
+                .unwrap_or(!provider.capabilities().supports_native_tools);
             let percent = knobs.epoch_percent.unwrap_or(if auto {
                 50
             } else {

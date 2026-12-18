@@ -4,6 +4,19 @@ use serde_json::{Map, Value, json};
 
 use crate::core::types::{ContentBlock, ToolCall};
 
+/// Prompt block for endpoints without native tool schemas. `anchor` is an
+/// example line anchor accepted by the edit tool.
+pub fn prompt_rules(anchor: &str) -> String {
+    format!(
+        "\n\nThis endpoint has NO native tool schemas. Reply with XML-ish blocks only:\n\
+         <trine_action tool=\"read\">{{\"path\":\"src/main.rs\"}}</trine_action>\n\
+         <trine_action tool=\"edit\" path=\"src/main.rs\">[{{\"op\":\"replace\",\"start\":\"{anchor}\",\"content\":\"...\"}}]</trine_action>\n\
+         <trine_action tool=\"bash\">{{\"command\":\"cargo test\"}}</trine_action>\n\
+         Finish with <trine_done>short report</trine_done>. If you still need a tool, send the \
+         action alone: an action in the same reply as <trine_done> wins and the done block is ignored."
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TextParseError {
     #[error(

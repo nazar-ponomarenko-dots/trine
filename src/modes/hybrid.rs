@@ -47,6 +47,10 @@ const TRIM_KEEP_RECENT_RESULTS: usize = 2;
 const MAX_STREAM_FAILURES: usize = 5;
 /// Bounded verify-gate repair attempts, mirroring the stateless mode.
 const MAX_VERIFY_REPAIRS: usize = 3;
+/// Do not compact again until this many tool exchanges have run since the
+/// last compaction. Without it a small window compacts on almost every step
+/// and rewrites the cached prefix each time.
+const MIN_EXCHANGES_BETWEEN_COMPACTIONS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridConfig {
@@ -72,6 +76,9 @@ pub struct HybridConfig {
     /// Let a capable provider compact its own context when the request fits
     /// the native-compaction branch.
     pub native_compaction: bool,
+    /// Speak the text protocol instead of native tool calls (weak models and
+    /// endpoints without tool schemas).
+    pub schemaless: bool,
 }
 
 impl HybridConfig {
@@ -96,6 +103,7 @@ impl HybridConfig {
             // Opt-in: providers that support it compact server-side, but the
             // harness keeps its own threshold compaction by default.
             native_compaction: false,
+            schemaless: false,
         }
     }
 
@@ -240,6 +248,7 @@ pub async fn run_hybrid_loop(
         config.model_class,
     );
     let window = config.effective_window(&profile);
+    let schemaless = config.schemaless || !profile.supports_tools;
     let history =
         crate::core::transcript::replay_history(transcript.path(), replay_budget_chars(window));
     let _ = transcript.log("user", prompt, None);
@@ -253,7 +262,19 @@ pub async fn run_hybrid_loop(
     } else {
         header
     };
-    let tools = registry.definitions();
+    let header = if schemaless {
+        format!(
+            "{header}{}",
+            crate::providers::text_protocol::prompt_rules("12#AB")
+        )
+    } else {
+        header
+    };
+    let tools = if schemaless {
+        Vec::new()
+    } else {
+        registry.definitions()
+    };
     // Degradation ladder: a context overflow shrinks the epoch threshold
     // (and forces a compaction) instead of blindly retrying the same tape.
     let mut overflow_level = 0usize;
@@ -304,6 +325,7 @@ pub async fn run_hybrid_loop(
     let mut repeat_guard = crate::core::loop_guard::ToolRepeatGuard::new();
     let mut stream_failures = 0usize;
     let mut verify_repairs = 0usize;
+    let mut exchanges_since_compaction = MIN_EXCHANGES_BETWEEN_COMPACTIONS;
     // Prompt-cache discipline: the system prompt and tool schemas are pinned
     // for the lifetime of a run, so every request in an epoch shares the same
     // cacheable prefix.
@@ -349,6 +371,7 @@ pub async fn run_hybrid_loop(
         }
         if !fresh_epoch
             && !use_native_compaction
+            && exchanges_since_compaction >= MIN_EXCHANGES_BETWEEN_COMPACTIONS
             && needs_compaction_calibrated(
                 &epoch,
                 &header,
@@ -386,6 +409,7 @@ pub async fn run_hybrid_loop(
                 );
                 own_history = false;
                 fresh_epoch = true;
+                exchanges_since_compaction = 0;
             }
         } else if config.prune_tool_results {
             // Not at the cliff yet: skeletonize bulky old tool results so
@@ -549,31 +573,117 @@ pub async fn run_hybrid_loop(
         let missing_summary = config.auto && summary.is_none() && !reply.text.trim().is_empty();
 
         let message = reply.message;
-        let calls = message.tool_calls.clone().unwrap_or_else(|| {
-            message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                        raw_arguments,
-                        thought_signature,
-                    } => Some(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                        raw_arguments: raw_arguments.clone(),
-                        thought_signature: thought_signature.clone(),
-                    }),
-                    _ => None,
-                })
-                .collect()
-        });
+        let mut text_for_turn = reply.text.clone();
+        let mut truncated_notice = false;
+        let calls = if schemaless {
+            let parser = crate::providers::text_protocol::TextActionParser::new();
+            match parser.parse(&reply.text) {
+                Ok(parsed) => {
+                    let calls = parsed.tool_calls();
+                    truncated_notice = parsed.truncated.is_some();
+                    if let Some(done) = parsed.done {
+                        text_for_turn = done;
+                    } else if calls.is_empty() {
+                        let reason = if truncated_notice {
+                            "the text-protocol reply was cut off before a complete action"
+                        } else {
+                            "the text-protocol reply had no action and no done block"
+                        };
+                        if continuations < crate::modes::MAX_CONTINUATIONS {
+                            continuations += 1;
+                            epoch.push(Message {
+                                role: Role::User,
+                                content: vec![ContentBlock::Text {
+                                    text: format!(
+                                        "{reason}. Reply with <trine_action ...> blocks, or finish \
+                                         with <trine_done>...</trine_done>."
+                                    ),
+                                }],
+                                tool_calls: None,
+                            });
+                            own_history = true;
+                            sink.emit(AgentEvent::StepError {
+                                message: format!("{reason}; asking the model to retry"),
+                            });
+                            continue;
+                        }
+                        sink.emit(AgentEvent::StepError {
+                            message: format!("{reason}; abandoning the turn"),
+                        });
+                        sink.emit(AgentEvent::TurnFinished);
+                        return Ok(RunOutcome::Aborted {
+                            reason: reason.to_string(),
+                        });
+                    }
+                    calls
+                }
+                Err(_) => {
+                    if continuations < crate::modes::MAX_CONTINUATIONS {
+                        continuations += 1;
+                        epoch.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: "Your previous reply had no valid <trine_action ...> block \
+                                       and no <trine_done> block. Reply with actions or finish \
+                                       with <trine_done>."
+                                    .to_string(),
+                            }],
+                            tool_calls: None,
+                        });
+                        own_history = true;
+                        sink.emit(AgentEvent::StepError {
+                            message: "malformed text-protocol output; retrying the step"
+                                .to_string(),
+                        });
+                        continue;
+                    }
+                    sink.emit(AgentEvent::StepError {
+                        message: "malformed text-protocol output; abandoning the turn".to_string(),
+                    });
+                    sink.emit(AgentEvent::TurnFinished);
+                    return Ok(RunOutcome::Aborted {
+                        reason: "malformed text-protocol output".to_string(),
+                    });
+                }
+            }
+        } else {
+            message.tool_calls.clone().unwrap_or_else(|| {
+                message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            raw_arguments,
+                            thought_signature,
+                        } => Some(ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            raw_arguments: raw_arguments.clone(),
+                            thought_signature: thought_signature.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        };
+        let assistant_message = if schemaless {
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: reply.text.clone(),
+                }],
+                tool_calls: None,
+            }
+        } else {
+            message.clone()
+        };
 
         if calls.is_empty() {
-            if crate::core::loop_guard::is_repetition_dominated(&reply.text) {
+            if crate::core::loop_guard::is_repetition_dominated(&text_for_turn) {
                 sink.emit(AgentEvent::StepError {
                     message: "assistant reply degenerated into repetition; abandoning the turn"
                         .to_string(),
@@ -583,9 +693,9 @@ pub async fn run_hybrid_loop(
                     reason: "assistant reply was repetition-dominated".to_string(),
                 });
             }
-            epoch.push(message.clone());
+            epoch.push(assistant_message.clone());
 
-            if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
+            if reply.stop_reason == StopReason::MaxTokens || text_for_turn.trim().is_empty() {
                 if continuations < crate::modes::MAX_CONTINUATIONS {
                     continuations += 1;
                     epoch.push(Message {
@@ -593,7 +703,7 @@ pub async fn run_hybrid_loop(
                         content: vec![ContentBlock::Text {
                             text: crate::modes::continuation_hint(
                                 reply.stop_reason,
-                                &reply.text,
+                                &text_for_turn,
                                 continuations,
                             ),
                         }],
@@ -636,8 +746,8 @@ pub async fn run_hybrid_loop(
                 });
                 if exit_code == 0 {
                     ledger.set_verification(VerifyStatus::Passed, command);
-                    if !reply.text.trim().is_empty() {
-                        let _ = transcript.log("final", &reply.text, None);
+                    if !text_for_turn.trim().is_empty() {
+                        let _ = transcript.log("final", &text_for_turn, None);
                     }
                     sink.emit(AgentEvent::TurnFinished);
                     return Ok(RunOutcome::Completed);
@@ -669,6 +779,7 @@ pub async fn run_hybrid_loop(
                     );
                     own_history = false;
                     fresh_epoch = true;
+                    exchanges_since_compaction = 0;
                     continue;
                 }
                 sink.emit(AgentEvent::StepError {
@@ -685,8 +796,8 @@ pub async fn run_hybrid_loop(
                 });
             }
 
-            if !reply.text.trim().is_empty() {
-                let _ = transcript.log("final", &reply.text, None);
+            if !text_for_turn.trim().is_empty() {
+                let _ = transcript.log("final", &text_for_turn, None);
             }
             sink.emit(AgentEvent::TurnFinished);
             return Ok(RunOutcome::Completed);
@@ -695,7 +806,7 @@ pub async fn run_hybrid_loop(
         fresh_epoch = false;
         continuations = 0;
 
-        epoch.push(message.clone());
+        epoch.push(assistant_message);
         // The model needs the newest thinking block (with its signature) to
         // accept the tool result, but older ones are pure dead weight.
         drop_stale_thinking(&mut epoch);
@@ -754,11 +865,36 @@ pub async fn run_hybrid_loop(
         if config.auto {
             results = results.into_iter().map(shrink_tool_block).collect();
         }
-        epoch.push(Message {
-            role: Role::Tool,
-            content: results,
-            tool_calls: None,
-        });
+        let result_message = if schemaless {
+            let text = results
+                .iter()
+                .map(tool_result_as_text)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text }],
+                tool_calls: None,
+            }
+        } else {
+            Message {
+                role: Role::Tool,
+                content: results,
+                tool_calls: None,
+            }
+        };
+        epoch.push(result_message);
+        if truncated_notice {
+            epoch.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Your previous reply was cut off; the incomplete trailing block was \
+                           dropped. Continue after the tool results."
+                        .to_string(),
+                }],
+                tool_calls: None,
+            });
+        }
         if let Some(reason) = repeat_abort {
             sink.emit(AgentEvent::TurnFinished);
             return Ok(RunOutcome::Aborted { reason });
@@ -798,6 +934,7 @@ pub async fn run_hybrid_loop(
             auto_compress_history(&mut epoch);
         }
         trim_epoch_tape(&mut epoch, epoch_threshold(overflow_level));
+        exchanges_since_compaction = exchanges_since_compaction.saturating_add(1);
         ledger.set_phase(format!("step_{}", step + 1));
         sink.emit(AgentEvent::LedgerUpdated(Box::new(ledger.clone())));
     }
@@ -981,6 +1118,23 @@ fn trim_tool_content_with(content: &str, head_lines: usize, tail_lines: usize) -
     let tail = lines[lines.len() - tail_lines..].join("\n");
     let dropped = lines.len() - keep;
     format!("{head}\n… [{dropped} lines trimmed to fit the epoch]…\n{tail}")
+}
+
+/// Render a tool result as plain text for the schemaless protocol, where the
+/// endpoint has no native tool message.
+fn tool_result_as_text(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::ToolResult {
+            name,
+            content,
+            is_error,
+            ..
+        } => format!(
+            "[{name} {}]\n{content}",
+            if *is_error { "error" } else { "result" }
+        ),
+        other => format!("{other:?}"),
+    }
 }
 
 /// AUTO trims a fresh tool result immediately instead of waiting for the

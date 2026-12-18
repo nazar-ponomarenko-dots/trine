@@ -1889,3 +1889,73 @@ async fn test_auto_mode_asks_for_a_missing_summary_and_completes() {
     );
     assert!(sink.text.lock().unwrap().contains("finished"));
 }
+
+#[tokio::test]
+async fn test_auto_schemaless_text_actions_work_without_tool_schemas() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("foo.txt"), "hello text protocol\n").unwrap();
+
+    let (addr, _, journal) = spawn_server_with_capture(move |turn, _request| match turn {
+        1 => MockResponse::sse(anthropic_text_body(
+            "<summary>reading foo</summary>\n<trine_action tool=\"read\">{\"path\":\"foo.txt\"}</trine_action>",
+        )),
+        2 => MockResponse::sse(anthropic_text_body("<trine_done>all done</trine_done>")),
+        other => panic!("unexpected turn {other}"),
+    })
+    .await;
+
+    let provider = AnthropicProvider::with_config(trine::providers::AnthropicConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some("test-key".into()),
+        ..trine::providers::AnthropicConfig::default()
+    });
+    let registry = ToolRegistry::new(&workspace);
+    let sink = RecordingSink::default();
+    let sessions = workspace.join(".trine/sessions");
+    let mut transcript = JsonlTranscript::new("auto-text", &sessions).unwrap();
+    let mut config = HybridConfig::new("claude-mock", &workspace)
+        .with_auto(true)
+        .with_max_steps(4);
+    config.schemaless = true;
+
+    let outcome = run_hybrid_loop(
+        &provider,
+        &registry,
+        &sink,
+        &mut transcript,
+        &config,
+        "Read foo.txt",
+        &mut None,
+    )
+    .await
+    .expect("schemaless auto loop completes");
+    assert_eq!(outcome, RunOutcome::Completed, "{outcome:?}");
+
+    let requests: Vec<Value> = journal
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, request)| request.clone())
+        .collect();
+    assert_eq!(requests.len(), 2, "{}", requests.len());
+    assert!(
+        requests[0]
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(|tools| tools.is_empty()),
+        "the schemaless request must not carry tool schemas: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].to_string().contains("<trine_action"),
+        "the text protocol rules must be in the system prompt"
+    );
+    let second = requests[1].to_string();
+    assert!(
+        second.contains("[read result]") && second.contains("hello text protocol"),
+        "the tool result must come back as plain text: {second}"
+    );
+    assert!(sink.text.lock().unwrap().contains("all done"));
+}

@@ -312,13 +312,7 @@ pub fn stateless_header_from_with(
     );
     if schemaless {
         let anchor = if hashline_legacy { "42#BX" } else { "42" };
-        let block = "\n\nThis endpoint has NO native tool schemas. Reply with XML-ish blocks only:\n\
-             <trine_action tool=\"read\">{\"path\":\"src/main.rs\"}</trine_action>\n\
-             <trine_action tool=\"edit\" path=\"src/main.rs\">[{\"op\":\"replace\",\"start\":\"__ANCHOR__\",\"content\":\"...\"}]</trine_action>\n\
-             <trine_action tool=\"bash\">{\"command\":\"cargo test\"}</trine_action>\n\
-             Finish with <trine_done>short report</trine_done>. If you still need a tool, send the \
-             action alone: an action in the same reply as <trine_done> wins and the done block is ignored.";
-        base.push_str(&block.replace("__ANCHOR__", anchor));
+        base.push_str(&crate::providers::text_protocol::prompt_rules(anchor));
     }
     base.push_str(crate::modes::instructions::SUMMARY_RULE);
     base

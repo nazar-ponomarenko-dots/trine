@@ -236,6 +236,10 @@ async fn stateless_and_auto_request_sizes_on_the_same_tool_sequence() {
             sizes.iter().copied().max().unwrap_or(0) < WINDOW_TOKENS * 12,
             "auto@{percent}% requests must stay bounded"
         );
+        assert!(
+            *compactions <= STEPS / 2 + 1,
+            "auto@{percent}% must not compact on almost every step: {compactions} compactions"
+        );
     }
     assert!(
         stateless_sizes.iter().copied().max().unwrap_or(0) < WINDOW_TOKENS * 12,
