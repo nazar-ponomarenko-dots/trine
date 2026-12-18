@@ -1,0 +1,22 @@
+[package]
+name = "lts-core"
+version = "0.1.0"
+edition = "2024"
+description = "Frozen pure-Rust backend for trine (LTS line)"
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+xxhash-rust = { version = "0.8.21", features = ["xxh3", "xxh32"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
