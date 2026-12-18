@@ -69,10 +69,7 @@ fn is_skipped_path(path: &Path, base: &Path) -> bool {
 }
 
 pub fn rel_path(root: &Path, path: &Path) -> String {
-    match path.strip_prefix(root) {
-        Ok(p) => p.to_string_lossy().to_string(),
-        Err(_) => path.to_string_lossy().to_string(),
-    }
+    trine_core::fs::rel_path(root, path)
 }
 
 #[derive(Debug, Clone)]

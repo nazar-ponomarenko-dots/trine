@@ -4,22 +4,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-description = "Compact Rust AI coding harness (Hybrid, Stateless + structured pipeline, Baseline)"
+description = "Compact Rust AI coding harness (basic, stateless, hybrid and auto modes)"
 
 [features]
 default = ["memory"]
-# Включается в Срезе 3 (тянет C-биндинги SQLite + Tree-sitter)
+# Optional AST index and episodic memory (bundled SQLite + Tree-sitter).
 memory = ["dep:rusqlite", "dep:tree-sitter", "dep:tree-sitter-rust"]
 
 [dependencies]
-# Async runtime & HTTP/SSE (Срез 1+)
+# Async runtime and HTTP/SSE
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "process", "io-util", "io-std", "fs", "net"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 futures-util = "0.3"
 bytes = "1.12"
 async-trait = "0.1"
 
-# Сериализация, CLI и ошибки (Срез 1+)
+# Serialization, CLI and errors
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -32,7 +32,7 @@ tempfile = "3"
 similar = { version = "2", default-features = false, features = ["text"] }
 regex = "1"
 
-# Файлы, поиск и Hashline (Срез 1-2+)
+# Files, search and hashline anchors
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "xxh32"] }
 ignore = "0.4.34"
 grep-searcher = "0.1.17"
@@ -40,15 +40,15 @@ grep-regex = "0.1"
 grep-matcher = "0.1"
 globset = "0.4"
 
-# Unix-группы процессов без зомби (см. refs/pty-exec.md)
+# Unix process groups (no zombie children)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Наше чистое Rust-ядро (движок).
+# The pure-Rust core engine.
 [dependencies.trine-core]
 path = "core"
 
-# Опциональные зависимости для Срезов 3-4
+# Optional dependencies for the memory feature
 [dependencies.rusqlite]
 version = "0.40"
 features = ["bundled"] # Включает FTS5
@@ -64,5 +64,5 @@ version = "0.24"
 optional = true
 
 [dev-dependencies]
-# Для оффлайн mock-SSE тестов без сжигания реальных API
+# Offline mock-SSE tests without real API calls
 tokio-test = "0.4"

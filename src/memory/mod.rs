@@ -12,6 +12,8 @@ pub use stub::{BenchRunRow, MemoryError, MemoryStore, SyncReport};
 pub use self::db::TRINE_DIR;
 
 #[cfg(feature = "memory")]
+use crate::core::text::truncate_chars;
+#[cfg(feature = "memory")]
 use std::collections::HashSet;
 #[cfg(feature = "memory")]
 use std::path::{Path, PathBuf};
@@ -325,7 +327,7 @@ impl MemoryStore {
                 slices.push(ContextSlice::RagNote {
                     source: format!("{kind}:{source_path}"),
                     relevance: 0.5,
-                    text: truncate_text(&body, RAG_NOTE_CHARS),
+                    text: truncate_chars(&body, RAG_NOTE_CHARS),
                 });
             }
         }
@@ -352,7 +354,7 @@ impl MemoryStore {
                 ContextSlice::RagNote {
                     source,
                     relevance: 1.0,
-                    text: truncate_text(&body, RAG_NOTE_CHARS),
+                    text: truncate_chars(&body, RAG_NOTE_CHARS),
                 }
             })
             .collect()
@@ -544,15 +546,6 @@ fn fts_query(tokens: &[String]) -> Option<String> {
 }
 
 #[cfg(feature = "memory")]
-fn truncate_text(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
 #[cfg(all(test, feature = "memory"))]
 mod tests {
     use super::*;

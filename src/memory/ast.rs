@@ -7,6 +7,8 @@ pub struct SymbolDef {
     pub end_line: usize,
 }
 
+use crate::core::text::truncate_chars;
+
 const MAX_SYMBOLS_PER_FILE: usize = 500;
 const MAX_SIGNATURE_CHARS: usize = 160;
 
@@ -119,16 +121,7 @@ fn signature_text(raw: &str) -> String {
         out.push_str(word);
     }
     let out = out.trim_end_matches('{').trim_end_matches(';').trim();
-    truncate(out, MAX_SIGNATURE_CHARS)
-}
-
-fn truncate(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    truncate_chars(out, MAX_SIGNATURE_CHARS)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,7 +146,7 @@ fn scan(source: &str, lang: Lang) -> Vec<SymbolDef> {
         let Some((kind, name)) = detect(trimmed, lang) else {
             continue;
         };
-        let signature = truncate(
+        let signature = truncate_chars(
             trimmed.split('{').next().unwrap_or(trimmed).trim(),
             MAX_SIGNATURE_CHARS,
         );

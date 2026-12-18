@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::core::text::truncate_chars;
+
 pub const MAX_FAILED_ATTEMPTS: usize = 8;
 pub const ERROR_TAIL_CHARS: usize = 240;
 pub const FAILED_RECORD_CHARS: usize = 120;
@@ -318,15 +320,6 @@ impl StateLedger {
         }
         out
     }
-}
-
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

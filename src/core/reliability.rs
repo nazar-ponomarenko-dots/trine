@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::core::types::{ContentBlock, Message, Role, StopReason, ToolCall};
+use crate::core::types::{ContentBlock, Message, Role, StopReason, ToolCall, collect_tool_calls};
 
 pub const SYNTHETIC_MISSING_RESULT_MARKER: &str = "synthetic missing tool result";
 
@@ -281,30 +281,7 @@ pub fn completion_gate(message: &mut Message, stop_reason: StopReason) -> Comple
             dropped: Vec::new(),
         };
     }
-    let calls: Vec<ToolCall> = if let Some(calls) = &message.tool_calls {
-        calls.clone()
-    } else {
-        message
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    raw_arguments,
-                    thought_signature,
-                } => Some(ToolCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    arguments: arguments.clone(),
-                    raw_arguments: raw_arguments.clone(),
-                    thought_signature: thought_signature.clone(),
-                }),
-                _ => None,
-            })
-            .collect()
-    };
+    let calls = collect_tool_calls(message);
     if calls.is_empty() {
         return CompletionGate {
             stop_reason,

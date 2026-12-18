@@ -73,8 +73,18 @@ Minimal, strict, and universal:
 | `todo` | Per-session task list. |
 | `ask_oracle` | Optional escalation to an external bridge/relay. |
 | `subagent` | Nested agent loop with its own context, mode (`basic`/`stateless`/`hybrid@x%`) and model (main model, oracle, or a model id); returns only its final report. |
+| `skill` | Load a `SKILL.md` on demand; the prompt only carries the compact catalog. |
+| `tool_search` | Find a deferred tool by description and reveal it for the next steps. |
+| `mcp__<server>__<tool>` | Any tool exposed by a connected MCP server (stdio or Streamable HTTP). |
 
 Plus per-step snapshots for atomic rollback (`/undo`, and `/redo` to re-apply a rolled-back turn).
+
+### Extensibility (`src/mcp/`, `src/hooks/`, `src/skills/`)
+
+- **MCP** (`src/mcp/`): stdio and Streamable HTTP servers, tools/resources/prompts, per-server status and allow/deny patterns. Configured under `[mcp.servers.*]`.
+- **Hooks** (`src/hooks/`): lifecycle events with matchers, timeouts and a fail-open note; a hook can deny a call, rewrite arguments or add context.
+- **Skills** (`src/skills/`): `SKILL.md` discovery from workspace and global roots; only name + description enter the prompt, the body is loaded through the `skill` tool.
+- **Tool search** (`src/tools/tool_search.rs`): tools can be deferred and revealed by a BM25 query instead of being sent in every request.
 
 ### Hybrid memory (`src/memory/`, `default = ["memory"]`)
 
@@ -121,7 +131,7 @@ trine/
 │   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, ModelPool, text protocol
 │   ├── tools/         # read, hashline edit, write, glob, grep, bash, todo, snapshots
 │   ├── memory/        # tree-sitter AST index + SQLite FTS5 memory (feature: memory)
-│   ├── modes/         # basic, stateless (+ structured/schemaless), hybrid
+│   ├── modes/         # basic, stateless (+ structured/schemaless), hybrid, auto
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
 │   └── drive.rs       # headless JSON bridge (core ⇄ UI)

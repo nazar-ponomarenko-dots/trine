@@ -14,6 +14,7 @@ pub mod prompt_cache;
 pub mod prune;
 pub mod reliability;
 pub mod secrets;
+pub mod text;
 pub mod transcript;
 pub mod triggers;
 pub mod types;

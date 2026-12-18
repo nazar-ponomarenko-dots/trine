@@ -13,7 +13,7 @@ use crate::core::types::{
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
     ChunkOutcome, LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream,
-    ReasoningDialect, StreamEvent, StreamWatchdog, next_chunk,
+    ReasoningDialect, StreamEvent, StreamWatchdog, next_chunk, parse_retry_after, system_text,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -648,22 +648,6 @@ impl AnthropicStream {
     }
 }
 
-fn system_text(req: &ProviderRequest) -> String {
-    let mut parts = Vec::new();
-    if !req.system_prompt.trim().is_empty() {
-        parts.push(req.system_prompt.clone());
-    }
-    for message in &req.messages {
-        if message.role == Role::System {
-            parts.extend(message.content.iter().filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.clone()),
-                _ => None,
-            }));
-        }
-    }
-    parts.join("\n\n")
-}
-
 fn render_message(message: &Message, echo_thinking: bool, out: &mut Vec<Value>) {
     match message.role {
         Role::System => {}
@@ -816,13 +800,6 @@ fn stream_error(error: &Value) -> ProviderError {
     };
     ProviderError::new(kind, format!("{error_type}: {message}"))
 }
-
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get("retry-after")?.to_str().ok()?.trim();
-    value.parse::<f64>().ok().map(Duration::from_secs_f64)
-}
-
-// ---- bridge from the C Anthropic stream back into AnthropicStream ----
 
 #[cfg(test)]
 mod tests {

@@ -2,20 +2,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::core::context::{BUDGET_DEGRADE_PERCENT, estimate_tokens};
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{StateLedger, VerifyStatus};
 use crate::core::transcript::JsonlTranscript;
-use crate::core::types::{
-    ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
-};
+use crate::core::types::{ContentBlock, Message, ProviderError, Role, StopReason, ToolCall, Usage};
 use crate::memory::MemoryStore;
-use crate::modes::loop_basic::{prepare_arguments, preview, summarize};
+use crate::modes::loop_basic::{preview, summarize};
 use crate::modes::outcome::RunOutcome;
-use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
+use crate::modes::step::{execute_tool, finish_tool, stream_step};
+use crate::providers::{LlmProvider, ProviderRequest};
 use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 use crate::tools::exec::{self, ExecOptions};
 
@@ -179,13 +177,6 @@ pub fn default_hybrid_header_with(workspace_root: &Path, hashline_legacy: bool) 
     header.push_str(HYBRID_SUFFIX);
     header.push_str(crate::modes::instructions::SUMMARY_RULE);
     header
-}
-
-struct StepReply {
-    message: Message,
-    text: String,
-    usage: Usage,
-    stop_reason: StopReason,
 }
 
 struct Epoch {
@@ -443,7 +434,7 @@ pub async fn run_hybrid_loop(
         };
 
         let reply = match stream_step(provider, sink, request).await {
-            Ok(mut reply) => {
+            Ok(reply) => {
                 breaker.record_success();
                 // Calibrate the estimator against the provider's actual
                 // prompt count so the pre-request trigger stays honest.
@@ -451,19 +442,6 @@ pub async fn run_hybrid_loop(
                     + estimate_tools_tokens(&pinned.tools)
                     + epoch_tokens(&epoch.messages);
                 calibrator.observe(estimated_prompt, reply.usage.input_tokens);
-                let gate = crate::core::reliability::completion_gate(
-                    &mut reply.message,
-                    reply.stop_reason,
-                );
-                reply.stop_reason = gate.stop_reason;
-                if !gate.dropped.is_empty() {
-                    sink.emit(AgentEvent::StepError {
-                        message: format!(
-                            "output limit reached; dropped incomplete trailing tool call(s): {}",
-                            gate.dropped.join(", ")
-                        ),
-                    });
-                }
                 if overflow_level > 0 {
                     ok_steps_at_level += 1;
                     if ok_steps_at_level >= EPOCH_RECOVER_AFTER_STEPS
@@ -1093,7 +1071,7 @@ fn compact_epoch(
         compact_messages(&epoch.messages)
     };
     text.push_str(&format!(
-        "\n\n## EPOCH {} SUMMARY\n{}\n\nПродолжай задачу: this is a fresh epoch. The old \
+        "\n\n## EPOCH {} SUMMARY\n{}\n\nContinue the task: this is a fresh epoch. The old \
          dialogue was dropped on purpose; rely on the ledger and the diff above.",
         epoch.number, handoff
     ));
@@ -1264,111 +1242,6 @@ fn compact_messages(messages: &[Message]) -> String {
     out
 }
 
-async fn stream_step(
-    provider: &dyn LlmProvider,
-    sink: &dyn EventSink,
-    request: ProviderRequest,
-) -> Result<StepReply, ProviderError> {
-    let mut stream = provider.stream(request).await?;
-    let mut usage = Usage::default();
-    let mut text = String::new();
-    let mut terminal: Option<(StopReason, Message)> = None;
-
-    while let Some(event) = stream.next().await {
-        match event {
-            StreamEvent::TextDelta(delta) => {
-                text.push_str(&delta);
-                sink.emit(AgentEvent::TextDelta(delta));
-            }
-            StreamEvent::ThinkingDelta(delta) => sink.emit(AgentEvent::ThinkingDelta(delta)),
-            StreamEvent::ToolCallDelta { .. } => {}
-            StreamEvent::Usage(step_usage) => usage = step_usage,
-            StreamEvent::Done {
-                stop_reason,
-                message,
-            } => {
-                terminal = Some((stop_reason, message));
-                break;
-            }
-            StreamEvent::Error(error) => return Err(error),
-        }
-    }
-
-    let Some((stop_reason, message)) = terminal else {
-        return Err(ProviderError::new(
-            ProviderErrorKind::TransportBroken,
-            "hybrid provider stream ended without a terminal event",
-        ));
-    };
-    let final_text = if text.trim().is_empty() {
-        message_text(&message)
-    } else {
-        text
-    };
-    Ok(StepReply {
-        message,
-        text: final_text,
-        usage,
-        stop_reason,
-    })
-}
-
-async fn execute_tool(
-    sink: &dyn EventSink,
-    transcript: &mut JsonlTranscript,
-    registry: &ToolRegistry,
-    call: &ToolCall,
-) -> ToolOutcome {
-    let args = match prepare_arguments(call) {
-        Ok(args) => args,
-        Err(message) => {
-            let outcome = ToolOutcome {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: serde_json::json!({ "error": message }).to_string(),
-                is_error: true,
-                file_diff: None,
-            };
-            finish_tool(sink, transcript, &outcome);
-            return outcome;
-        }
-    };
-    sink.emit(AgentEvent::ToolStarted {
-        call_id: call.id.clone(),
-        name: call.name.clone(),
-        summary: summarize(&call.name, &args),
-    });
-    if registry.approvals_enabled() && matches!(call.name.as_str(), "bash" | "write" | "edit") {
-        let allowed = crate::modes::request_tool_approval(sink, registry, &call.name, &args).await;
-        if !allowed {
-            let denied = ToolOutcome {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: serde_json::json!({ "error": "denied by user" }).to_string(),
-                is_error: true,
-                file_diff: None,
-            };
-            finish_tool(sink, transcript, &denied);
-            return denied;
-        }
-    }
-    let outcome = registry.call(&call.id, &call.name, &args).await;
-    finish_tool(sink, transcript, &outcome);
-    outcome
-}
-
-fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: &ToolOutcome) {
-    let _ = transcript.log("tool_result", &outcome.content, None);
-    sink.emit(AgentEvent::ToolFinished {
-        call_id: outcome.tool_call_id.clone(),
-        name: outcome.name.clone(),
-        is_error: outcome.is_error,
-        preview: crate::modes::loop_basic::tool_preview(&outcome.name, &outcome.content),
-        detail: crate::modes::loop_basic::tool_detail(&outcome.name, &outcome.content),
-    });
-    crate::tools::dispatcher::emit_outcome_extras(sink, outcome);
-}
-
 fn update_ledger(ledger: &mut StateLedger, step: u32, call: &ToolCall, outcome: &ToolOutcome) {
     if call.name == "todo"
         && !outcome.is_error
@@ -1497,18 +1370,6 @@ fn tail_chars(text: &str) -> String {
     let mut out = String::from("…");
     out.extend(trimmed.chars().skip(count - LIMIT));
     out
-}
-
-fn message_text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn now_millis() -> u128 {
@@ -1657,7 +1518,7 @@ mod tests {
         let checkpoint_text = text
             .split("## CHECKPOINT")
             .nth(1)
-            .and_then(|rest| rest.split("Продолжай задачу").next())
+            .and_then(|rest| rest.split("Continue the task").next())
             .expect("checkpoint section");
         crate::core::checkpoint::Checkpoint::parse(&format!("## CHECKPOINT{checkpoint_text}"))
             .expect("checkpoint must validate");
@@ -2089,7 +1950,7 @@ mod tests {
             other => panic!("expected text, got {other:?}"),
         };
         assert!(text.contains("TASK: fix the typo"), "{text}");
-        assert!(text.contains("Продолжай задачу"), "{text}");
+        assert!(text.contains("Continue the task"), "{text}");
         for message in &epoch.messages {
             for block in &message.content {
                 assert!(

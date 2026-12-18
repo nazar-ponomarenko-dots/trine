@@ -497,7 +497,7 @@ impl EventSink for SwitchLog {
     }
 }
 
-fn is_recoverable(error: &ProviderError) -> bool {
+pub(crate) fn is_recoverable(error: &ProviderError) -> bool {
     matches!(
         error.kind,
         ProviderErrorKind::RateLimited

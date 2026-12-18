@@ -1518,7 +1518,7 @@ async fn test_hybrid_epoch_compaction_drops_thinking_signatures() {
         "only the head of the fresh read is carried: {epoch_start}"
     );
     assert!(epoch_start.contains("TASK: Read foo.txt"), "{epoch_start}");
-    assert!(epoch_start.contains("Продолжай задачу"), "{epoch_start}");
+    assert!(epoch_start.contains("Continue the task"), "{epoch_start}");
     assert!(epoch_start.contains("foo.txt: read"), "{epoch_start}");
     assert!(sink.text.lock().unwrap().contains("Finished the task."));
 }
@@ -1607,7 +1607,7 @@ async fn test_hybrid_failover_starts_clean_epoch_without_foreign_signatures() {
         "foreign thinking text reached the new provider: {wire}"
     );
     assert_eq!(message_roles(packet), vec!["user"], "{wire}");
-    assert!(user_packet(packet).contains("Продолжай задачу"), "{wire}");
+    assert!(user_packet(packet).contains("Continue the task"), "{wire}");
     assert!(
         sink.names
             .lock()

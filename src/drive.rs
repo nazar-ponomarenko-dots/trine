@@ -1270,7 +1270,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                     continue;
                 }
                 let model_custom = models_list[0].clone();
-                let kind = match kind_from_str(&kind_str) {
+                let kind = match ProviderKind::from_alias(&kind_str) {
                     Some(kind) => kind,
                     None => {
                         sink.notice("error", "kind must be openai-compat | gemini | anthropic");
@@ -2312,17 +2312,6 @@ fn kind_str(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn kind_from_str(s: &str) -> Option<ProviderKind> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "openai_compat" | "openai-compat" | "openaicompatible" | "openai" | "ollama"
-        | "deepseek" | "groq" | "openrouter" | "together" | "mistral" | "xai" | "grok"
-        | "azure" | "lmstudio" | "vllm" => Some(ProviderKind::OpenAiCompat),
-        "gemini" | "google" | "vertex" => Some(ProviderKind::Gemini),
-        "anthropic" | "claude" => Some(ProviderKind::Anthropic),
-        _ => None,
-    }
-}
-
 async fn discover_provider_models(cfg: &ProviderConfig) -> Result<Vec<String>, String> {
     let base = cfg
         .base_url
@@ -2432,7 +2421,7 @@ async fn test_provider_url(
         Ok(client) => client,
         Err(error) => return (false, format!("http client: {error}"), Vec::new()),
     };
-    let kind = kind_from_str(kind_str);
+    let kind = ProviderKind::from_alias(kind_str);
     if kind == Some(ProviderKind::Anthropic) {
         let url = format!("{base}/v1/models");
         match client

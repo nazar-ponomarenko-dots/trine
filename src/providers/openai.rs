@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::core::types::{
     ContentBlock, Message, ProviderError, ProviderErrorKind, Role, StopReason, ToolCall, Usage,
-    WatchdogKind, is_context_overflow_text,
+    WatchdogKind, collect_tool_calls, is_context_overflow_text,
 };
 use crate::providers::sse::{SseDecoder, SseEvent};
 use crate::providers::{
@@ -589,31 +589,6 @@ fn render_message(msg: &Message, dialect: ReasoningDialect, echo_reasoning: bool
             })
             .collect(),
     }
-}
-
-pub(crate) fn collect_tool_calls(msg: &Message) -> Vec<ToolCall> {
-    if let Some(calls) = &msg.tool_calls {
-        return calls.clone();
-    }
-    msg.content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-                raw_arguments,
-                thought_signature,
-            } => Some(ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments: arguments.clone(),
-                raw_arguments: raw_arguments.clone(),
-                thought_signature: thought_signature.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 fn serialize_arguments(call: &ToolCall) -> String {

@@ -5,6 +5,7 @@ pub mod instructions;
 pub mod loop_basic;
 pub mod outcome;
 pub mod stateless;
+mod step;
 pub mod subagent;
 
 pub use hybrid::{HybridConfig, run_hybrid_loop};

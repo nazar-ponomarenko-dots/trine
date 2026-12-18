@@ -22,9 +22,37 @@ use std::time::Duration;
 use futures_util::Stream;
 use futures_util::stream::BoxStream;
 
+use reqwest::header::HeaderMap;
+
 use crate::core::config::ProviderConfig;
 use crate::core::context::BudgetProfile;
-use crate::core::types::{Message, ProviderError, StopReason, ToolDefinition, Usage};
+use crate::core::types::{
+    ContentBlock, Message, ProviderError, Role, StopReason, ToolDefinition, Usage,
+};
+
+/// System prompt text: the explicit prompt plus any system messages, joined
+/// with blank lines.
+pub(crate) fn system_text(req: &ProviderRequest) -> String {
+    let mut parts = Vec::new();
+    if !req.system_prompt.trim().is_empty() {
+        parts.push(req.system_prompt.clone());
+    }
+    for message in &req.messages {
+        if message.role == Role::System {
+            parts.extend(message.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            }));
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// `Retry-After` header in seconds (fractional values allowed).
+pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    value.parse::<f64>().ok().map(Duration::from_secs_f64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningDialect {

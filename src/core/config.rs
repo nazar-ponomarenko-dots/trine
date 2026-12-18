@@ -497,7 +497,7 @@ impl Config {
                             kind: p
                                 .kind
                                 .as_deref()
-                                .and_then(ProviderConfig::kind_from_str)
+                                .and_then(ProviderKind::from_alias)
                                 .unwrap_or(ProviderKind::OpenAiCompat),
                             base_url: p.base_url,
                             api_key: p.api_key,
@@ -626,19 +626,6 @@ impl ModeSettings {
     }
 }
 
-impl ProviderConfig {
-    fn kind_from_str(s: &str) -> Option<ProviderKind> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "openai_compat" | "openai-compat" | "openaicompatible" | "openai" | "ollama"
-            | "deepseek" | "groq" | "openrouter" | "together" | "mistral" | "xai" | "grok"
-            | "azure" | "lmstudio" | "vllm" => Some(ProviderKind::OpenAiCompat),
-            "gemini" | "google" | "vertex" => Some(ProviderKind::Gemini),
-            "anthropic" | "claude" => Some(ProviderKind::Anthropic),
-            _ => None,
-        }
-    }
-}
-
 pub fn data_dir() -> PathBuf {
     for var in ["TRINE_DATA_DIR", "TRINE_HOME"] {
         if let Some(dir) = std::env::var_os(var).filter(|value| !value.is_empty()) {
@@ -716,17 +703,17 @@ mod tests {
             "vllm",
         ] {
             assert_eq!(
-                ProviderConfig::kind_from_str(alias),
+                ProviderKind::from_alias(alias),
                 Some(ProviderKind::OpenAiCompat),
                 "alias {alias}"
             );
         }
         assert_eq!(
-            ProviderConfig::kind_from_str("claude"),
+            ProviderKind::from_alias("claude"),
             Some(ProviderKind::Anthropic)
         );
         assert_eq!(
-            ProviderConfig::kind_from_str("google"),
+            ProviderKind::from_alias("google"),
             Some(ProviderKind::Gemini)
         );
         let cfg = ProviderConfig::new(

@@ -1,5 +1,5 @@
 //! Pure-Rust filesystem primitives: exact-byte IO and workspace-confined
-//! path resolution (the pre-colo-core trine behaviour).
+//! path resolution.
 
 use std::path::{Component, Path, PathBuf};
 

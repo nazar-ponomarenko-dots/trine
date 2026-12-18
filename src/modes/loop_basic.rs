@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::transcript::JsonlTranscript;
-use crate::core::types::{ContentBlock, Message, ProviderError, Role, StopReason, ToolCall, Usage};
+use crate::core::types::{
+    ContentBlock, Message, ProviderError, Role, StopReason, ToolCall, Usage, collect_tool_calls,
+};
 use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
 use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 
@@ -221,7 +223,7 @@ pub async fn run_basic_loop(
             });
         }
 
-        accumulate(&mut total, &step_usage);
+        total.accumulate(&step_usage);
         let text = message_text(&message);
         let usage = if step_usage == Usage::default() {
             None
@@ -249,7 +251,7 @@ pub async fn run_basic_loop(
 
         match stop_reason {
             StopReason::ToolCalls => {
-                let calls = collect_calls(&message);
+                let calls = collect_tool_calls(&message);
                 if calls.is_empty() {
                     break;
                 }
@@ -466,32 +468,6 @@ pub(crate) fn prepare_arguments(call: &ToolCall) -> Result<Value, String> {
     crate::core::reliability::repair_tool_arguments(call)
 }
 
-fn collect_calls(message: &Message) -> Vec<ToolCall> {
-    if let Some(calls) = &message.tool_calls {
-        return calls.clone();
-    }
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-                raw_arguments,
-                thought_signature,
-            } => Some(ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                arguments: arguments.clone(),
-                raw_arguments: raw_arguments.clone(),
-                thought_signature: thought_signature.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
 fn message_text(message: &Message) -> String {
     message
         .content
@@ -677,14 +653,6 @@ pub(crate) fn tool_preview(name: &str, content: &str) -> String {
 
 fn json_error(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
-}
-
-fn accumulate(total: &mut Usage, step: &Usage) {
-    total.input_tokens += step.input_tokens;
-    total.cached_input_tokens += step.cached_input_tokens;
-    total.cache_write_tokens += step.cache_write_tokens;
-    total.output_tokens += step.output_tokens;
-    total.thinking_tokens += step.thinking_tokens;
 }
 
 fn now_millis() -> u128 {

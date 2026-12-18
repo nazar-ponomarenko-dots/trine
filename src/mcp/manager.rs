@@ -14,7 +14,7 @@ pub use trine_core::mcp::{
     MAX_CONNECT_ATTEMPTS, McpServerConfig, McpServerStatus, McpStatus, OAuthRefresh, prefixed_name,
 };
 
-/// trine's MCP facade over the frozen pure-Rust implementation.
+/// trine's MCP facade over the core implementation.
 pub struct McpManager {
     inner: trine_core::mcp::McpManager,
     definitions: Vec<ToolDefinition>,

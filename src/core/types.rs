@@ -75,7 +75,59 @@ pub struct Usage {
     pub thinking_tokens: u64,
 }
 
+/// Tool calls carried by a message: the structured `tool_calls` field when the
+/// provider filled it, otherwise the `ToolCall` content blocks.
+pub fn collect_tool_calls(message: &Message) -> Vec<ToolCall> {
+    if let Some(calls) = &message.tool_calls {
+        return calls.clone();
+    }
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+                raw_arguments,
+                thought_signature,
+            } => Some(ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                raw_arguments: raw_arguments.clone(),
+                thought_signature: thought_signature.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Message {
+    /// Concatenated text blocks, one per line. Thinking, tool calls and tool
+    /// results are not text and are skipped.
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 impl Usage {
+    /// Add one step's usage to a running total.
+    pub fn accumulate(&mut self, step: &Usage) {
+        self.input_tokens += step.input_tokens;
+        self.cached_input_tokens += step.cached_input_tokens;
+        self.cache_write_tokens += step.cache_write_tokens;
+        self.output_tokens += step.output_tokens;
+        self.thinking_tokens += step.thinking_tokens;
+    }
+
     /// Prompt tokens that missed the cache and were billed as fresh input.
     pub fn uncached_input_tokens(&self) -> u64 {
         self.input_tokens
@@ -109,6 +161,20 @@ pub enum ProviderKind {
     Gemini,
     #[serde(rename = "anthropic")]
     Anthropic,
+}
+
+impl ProviderKind {
+    /// Map a kind name or a common vendor alias to a provider kind.
+    pub fn from_alias(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "openai_compat" | "openai-compat" | "openaicompatible" | "openai" | "ollama"
+            | "deepseek" | "groq" | "openrouter" | "together" | "mistral" | "xai" | "grok"
+            | "azure" | "lmstudio" | "vllm" => Some(Self::OpenAiCompat),
+            "gemini" | "google" | "vertex" => Some(Self::Gemini),
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

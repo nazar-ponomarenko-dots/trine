@@ -11,7 +11,7 @@ use crate::providers::{
     LlmProvider, ProviderCapabilities, ProviderRequest, ProviderStream, StreamEvent,
 };
 
-use super::pool::ProviderState;
+use super::pool::{ProviderState, is_recoverable};
 
 pub struct ModelPool {
     inner: Arc<ModelPoolInner>,
@@ -292,15 +292,4 @@ impl LlmProvider for ModelPool {
             )
         }))
     }
-}
-
-fn is_recoverable(error: &ProviderError) -> bool {
-    matches!(
-        error.kind,
-        ProviderErrorKind::RateLimited
-            | ProviderErrorKind::QuotaExhausted
-            | ProviderErrorKind::Overloaded
-            | ProviderErrorKind::TransportBroken
-            | ProviderErrorKind::AuthFailed
-    )
 }

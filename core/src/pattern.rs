@@ -1,4 +1,5 @@
-//! Glob matching for MCP allow/deny lists (supports `*` only).
+//! Glob matching shared by MCP allow/deny lists and hook matchers
+//! (supports `*` only).
 
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();

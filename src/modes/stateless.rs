@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_util::StreamExt;
 use serde_json::Value;
 
 use crate::core::context::{
@@ -14,14 +13,16 @@ use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{PlanItem, PlanStatus, StateLedger, VerifyStatus};
 use crate::core::model_profiles::{ModelProfile, resolve_model_profile};
 use crate::core::transcript::JsonlTranscript;
-use crate::core::types::{Message, ProviderError, ProviderErrorKind, StopReason, ToolCall, Usage};
+use crate::core::types::{
+    ProviderError, ProviderErrorKind, StopReason, ToolCall, Usage, collect_tool_calls,
+};
 use crate::memory::MemoryStore;
-use crate::modes::loop_basic::{default_system_prompt, prepare_arguments, summarize};
+use crate::modes::loop_basic::{default_system_prompt, summarize};
 use crate::modes::outcome::RunOutcome;
+use crate::modes::step::{StepReply, execute_tool, stream_step};
 use crate::oracle::{OracleBrief, OracleClient, OracleTaskKind};
-use crate::providers::openai::collect_tool_calls;
+use crate::providers::LlmProvider;
 use crate::providers::text_protocol::{TextActionParser, TextParseError};
-use crate::providers::{LlmProvider, ProviderRequest, StreamEvent};
 use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 use crate::tools::exec::{self, ExecOptions};
 
@@ -525,7 +526,7 @@ pub async fn run_stateless_loop_with_memory(
 
                 match stream_step(provider, sink, request).await {
                     Ok(reply) => {
-                        accumulate(&mut total, &reply.usage);
+                        total.accumulate(&reply.usage);
                         // A successful stream on a degraded budget earns back
                         // one ladder step after a couple of clean requests.
                         if budget_level > 0 {
@@ -1184,13 +1185,6 @@ enum Reply {
     Malformed,
 }
 
-struct StepReply {
-    message: Message,
-    text: String,
-    usage: Usage,
-    stop_reason: StopReason,
-}
-
 fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> Reply {
     if schemaless {
         return match parser.parse(&reply.text) {
@@ -1234,121 +1228,6 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
     } else {
         Reply::Finished(reply.text.clone())
     }
-}
-
-async fn stream_step(
-    provider: &dyn LlmProvider,
-    sink: &dyn EventSink,
-    request: ProviderRequest,
-) -> Result<StepReply, ProviderError> {
-    let mut stream = provider.stream(request).await?;
-    let mut usage = Usage::default();
-    let mut text = String::new();
-    let mut terminal: Option<(StopReason, Message)> = None;
-
-    while let Some(event) = stream.next().await {
-        match event {
-            StreamEvent::TextDelta(delta) => {
-                text.push_str(&delta);
-                sink.emit(AgentEvent::TextDelta(delta));
-            }
-            StreamEvent::ThinkingDelta(delta) => sink.emit(AgentEvent::ThinkingDelta(delta)),
-            StreamEvent::ToolCallDelta { .. } => {}
-            StreamEvent::Usage(step_usage) => usage = step_usage,
-            StreamEvent::Done {
-                stop_reason,
-                message,
-            } => {
-                terminal = Some((stop_reason, message));
-                break;
-            }
-            StreamEvent::Error(error) => return Err(error),
-        }
-    }
-
-    let Some((stop_reason, mut message)) = terminal else {
-        return Err(ProviderError::new(
-            ProviderErrorKind::TransportBroken,
-            "stateless provider stream ended without a terminal event",
-        ));
-    };
-    let gate = crate::core::reliability::completion_gate(&mut message, stop_reason);
-    let stop_reason = gate.stop_reason;
-    if !gate.dropped.is_empty() {
-        sink.emit(AgentEvent::StepError {
-            message: format!(
-                "output limit reached; dropped incomplete trailing tool call(s): {}",
-                gate.dropped.join(", ")
-            ),
-        });
-    }
-    let final_text = if text.trim().is_empty() {
-        message_text(&message)
-    } else {
-        text
-    };
-    Ok(StepReply {
-        message,
-        text: final_text,
-        usage,
-        stop_reason,
-    })
-}
-
-async fn execute_tool(
-    sink: &dyn EventSink,
-    transcript: &mut JsonlTranscript,
-    registry: &ToolRegistry,
-    call: &ToolCall,
-) -> ToolOutcome {
-    let args = match prepare_arguments(call) {
-        Ok(args) => args,
-        Err(message) => {
-            let outcome = ToolOutcome {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: serde_json::json!({ "error": message }).to_string(),
-                is_error: true,
-                file_diff: None,
-            };
-            finish_tool(sink, transcript, &outcome);
-            return outcome;
-        }
-    };
-    sink.emit(AgentEvent::ToolStarted {
-        call_id: call.id.clone(),
-        name: call.name.clone(),
-        summary: summarize(&call.name, &args),
-    });
-    if registry.approvals_enabled() && matches!(call.name.as_str(), "bash" | "write" | "edit") {
-        let allowed = crate::modes::request_tool_approval(sink, registry, &call.name, &args).await;
-        if !allowed {
-            let denied = ToolOutcome {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: serde_json::json!({ "error": "denied by user" }).to_string(),
-                is_error: true,
-                file_diff: None,
-            };
-            finish_tool(sink, transcript, &denied);
-            return denied;
-        }
-    }
-    let outcome = registry.call(&call.id, &call.name, &args).await;
-    finish_tool(sink, transcript, &outcome);
-    outcome
-}
-
-fn finish_tool(sink: &dyn EventSink, transcript: &mut JsonlTranscript, outcome: &ToolOutcome) {
-    let _ = transcript.log("tool_result", &outcome.content, None);
-    sink.emit(AgentEvent::ToolFinished {
-        call_id: outcome.tool_call_id.clone(),
-        name: outcome.name.clone(),
-        is_error: outcome.is_error,
-        preview: crate::modes::loop_basic::tool_preview(&outcome.name, &outcome.content),
-        detail: crate::modes::loop_basic::tool_detail(&outcome.name, &outcome.content),
-    });
-    crate::tools::dispatcher::emit_outcome_extras(sink, outcome);
 }
 
 fn update_state(
@@ -1851,26 +1730,6 @@ fn compact_tail(text: &str) -> String {
     out
 }
 
-fn message_text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn accumulate(total: &mut Usage, step: &Usage) {
-    total.input_tokens += step.input_tokens;
-    total.cached_input_tokens += step.cached_input_tokens;
-    total.cache_write_tokens += step.cache_write_tokens;
-    total.output_tokens += step.output_tokens;
-    total.thinking_tokens += step.thinking_tokens;
-}
-
 pub fn current_git_diff(
     root: &Path,
     ledger: &StateLedger,
@@ -2009,6 +1868,8 @@ fn now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::types::Message;
+    use crate::providers::{ProviderRequest, StreamEvent};
 
     #[test]
     fn retrieval_query_combines_plan_error_and_touched_files() {
