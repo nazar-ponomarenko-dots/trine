@@ -45,52 +45,14 @@ fn io_err(path: &str, source: std::io::Error) -> FsError {
 }
 
 pub fn resolve_workspace_path(root: &Path, user_path: &str) -> Result<PathBuf, FsError> {
-    #[cfg(feature = "lts")]
-    {
-        match lts_core::fs::resolve_workspace_path(root, user_path) {
-            Ok(path) => Ok(path),
-            Err(lts_core::fs::FsError::PathEscape(_)) => {
-                Err(FsError::PathEscape(user_path.to_string()))
-            }
-            Err(lts_core::fs::FsError::Io { source, .. }) => {
-                Err(io_err(&root.display().to_string(), source))
-            }
+    match lts_core::fs::resolve_workspace_path(root, user_path) {
+        Ok(path) => Ok(path),
+        Err(lts_core::fs::FsError::PathEscape(_)) => {
+            Err(FsError::PathEscape(user_path.to_string()))
         }
-    }
-    #[cfg(not(feature = "lts"))]
-    {
-        // Path policy and canonicalization live in the shared C core.
-        match colo_core_sys::resolve_workspace_path(root, user_path) {
-            Ok(path) => Ok(path),
-            Err(colo_core_sys::ResolveError::Escape) => {
-                Err(FsError::PathEscape(user_path.to_string()))
-            }
-            Err(colo_core_sys::ResolveError::Io(source)) => {
-                Err(io_err(&root.display().to_string(), source))
-            }
+        Err(lts_core::fs::FsError::Io { source, .. }) => {
+            Err(io_err(&root.display().to_string(), source))
         }
-    }
-}
-
-fn backend_read_text(path: &Path) -> std::io::Result<String> {
-    #[cfg(feature = "lts")]
-    {
-        lts_core::fs::read_text(path)
-    }
-    #[cfg(not(feature = "lts"))]
-    {
-        colo_core_sys::read_text(path)
-    }
-}
-
-fn backend_write_text(path: &Path, content: &str) -> std::io::Result<()> {
-    #[cfg(feature = "lts")]
-    {
-        lts_core::fs::write_text(path, content)
-    }
-    #[cfg(not(feature = "lts"))]
-    {
-        colo_core_sys::write_text(path, content)
     }
 }
 
@@ -240,8 +202,8 @@ impl FsTools {
     ) -> Result<ReadOutput, FsError> {
         let path = self.resolve(user_path)?;
         let rel = self.rel(&path);
-        let text =
-            backend_read_text(&path).map_err(|_| FsError::BinaryOrNonUtf8File(rel.clone()))?;
+        let text = lts_core::fs::read_text(&path)
+            .map_err(|_| FsError::BinaryOrNonUtf8File(rel.clone()))?;
         if crate::tools::hashline::is_binary(text.as_bytes()) {
             return Err(FsError::BinaryOrNonUtf8File(rel));
         }
@@ -302,7 +264,7 @@ impl FsTools {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| io_err(&rel, source))?;
         }
-        backend_write_text(&path, content).map_err(|source| io_err(&rel, source))?;
+        lts_core::fs::write_text(&path, content).map_err(|source| io_err(&rel, source))?;
         self.seen.invalidate(&rel);
         Ok(format!("Wrote {} ({} bytes).", rel, content.len()))
     }

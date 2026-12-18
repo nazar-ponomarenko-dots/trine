@@ -302,22 +302,6 @@ fn generic_profile(provider_window: Option<usize>, is_local: bool) -> ModelProfi
     free(window, output)
 }
 
-/// Context window from the shared C core's embedded models.dev catalog
-/// (`models_db.c`), or 0 when the catalog has no entry.
-pub fn catalog_context_window(model: &str) -> usize {
-    #[cfg(feature = "lts")]
-    {
-        // The frozen Rust line has no embedded model catalog; callers fall
-        // back to the provider window.
-        let _ = model;
-        0
-    }
-    #[cfg(not(feature = "lts"))]
-    {
-        colo_core_sys::catalog_context_window(model).max(0) as usize
-    }
-}
-
 fn override_matches(key: &str, model: &str) -> bool {
     let key = key.to_ascii_lowercase();
     let short = short_model_name(model).to_ascii_lowercase();
@@ -335,38 +319,20 @@ pub fn resolve_model_profile(
     overrides: &HashMap<String, ModelProfileOverride>,
     class: Option<ModelClass>,
 ) -> ModelProfile {
-    // Priority: user's class choice -> built-in registry -> shared model
-    // catalog -> generic window. Explicit `[models.profiles]` entries are
-    // applied last and win over all.
-    let catalog_window = if class.is_none() && !is_local && builtin_profile(model, false).is_none()
-    {
-        let window = catalog_context_window(model);
-        (window >= 4_096).then_some(window)
-    } else {
-        None
-    };
+    // Priority: user's class choice -> built-in registry -> generic window.
+    // Explicit `[models.profiles]` entries are applied last and win over all.
     let mut profile = match class {
         Some(class) => class.profile(is_local),
-        None => match builtin_profile(model, is_local) {
-            Some(profile) => profile,
-            None => {
-                let mut profile = generic_profile(provider_window, is_local);
-                if let Some(window) = catalog_window {
-                    profile.context_window = window;
-                }
-                profile
-            }
-        },
+        None => builtin_profile(model, is_local)
+            .unwrap_or_else(|| generic_profile(provider_window, is_local)),
     };
     // A provider window is a hard fact for local runtimes (it is the num_ctx
     // we actually send) and the only signal when no class was chosen. For a
     // remote model with an explicit class it is just a provider-kind guess
     // (128k for openai-compat), so it must not silently shrink a frontier
-    // preset to a fifth of its window. A catalog hit is more specific than
-    // the provider default, so it is not shrunk either.
+    // preset to a fifth of its window.
     if let Some(window) = provider_window
         && (class.is_none() || is_local)
-        && catalog_window.is_none()
     {
         profile.context_window = profile.context_window.min(window);
     }
@@ -411,56 +377,6 @@ mod tests {
 
         let r1 = builtin_profile("deepseek-r1:7b", true).unwrap();
         assert!(!r1.supports_tools);
-    }
-
-    #[test]
-    fn catalog_fills_the_window_for_unknown_models() {
-        let overrides = HashMap::new();
-        // In the shared models.dev catalog, not in trine's hand-written set.
-        let profile = resolve_model_profile(
-            "deepseek-v4.1-flash-1214",
-            Some(128_000),
-            false,
-            &overrides,
-            None,
-        );
-        #[cfg(not(feature = "lts"))]
-        assert!(
-            profile.context_window > 128_000,
-            "catalog window must beat the provider default: {}",
-            profile.context_window
-        );
-        #[cfg(feature = "lts")]
-        assert_eq!(
-            profile.context_window, 128_000,
-            "the frozen Rust line has no embedded catalog"
-        );
-        let fallback = resolve_model_profile(
-            "totally-unknown-model-xyz",
-            Some(128_000),
-            false,
-            &overrides,
-            None,
-        );
-        assert_eq!(fallback.context_window, 128_000);
-        // Local runtimes use num_ctx, never the catalog.
-        let local = resolve_model_profile(
-            "deepseek-v4.1-flash-1214",
-            Some(8_192),
-            true,
-            &overrides,
-            None,
-        );
-        assert_eq!(local.context_window, 8_192);
-        // An explicit class still wins.
-        let class = resolve_model_profile(
-            "deepseek-v4.1-flash-1214",
-            Some(128_000),
-            false,
-            &overrides,
-            Some(ModelClass::Weak),
-        );
-        assert_eq!(class.context_window, 16_384);
     }
 
     #[test]

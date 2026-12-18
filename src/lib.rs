@@ -1,6 +1,3 @@
-#[cfg(all(feature = "lts", feature = "colo-core"))]
-compile_error!("features `lts` and `colo-core` are mutually exclusive: choose one core");
-
 pub mod bench;
 pub mod cli;
 pub mod core;

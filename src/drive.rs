@@ -1962,9 +1962,7 @@ async fn run_one_turn(
     let loaded_config = Config::load();
     registry.set_hooks(loaded_config.hooks.clone());
     if !loaded_config.mcp.is_empty() {
-        let mcp =
-            crate::mcp::McpManager::connect_all(&options.workspace, loaded_config.mcp.clone())
-                .await;
+        let mcp = crate::mcp::McpManager::connect_all(loaded_config.mcp.clone()).await;
         let statuses = mcp.statuses().await;
         sink.send(json!({
             "type": "mcp_status",

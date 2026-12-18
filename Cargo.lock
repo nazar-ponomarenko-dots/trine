@@ -221,10 +221,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "colo-core-sys"
-version = "0.1.0"
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1979,7 +1975,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
- "colo-core-sys",
  "futures-util",
  "globset",
  "grep-matcher",

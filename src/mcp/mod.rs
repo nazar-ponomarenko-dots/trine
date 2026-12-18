@@ -1,6 +1,6 @@
-//! MCP registry backed by the shared C core (`colo-core`): server config,
-//! transports (stdio and Streamable HTTP), initialization and tool calls all
-//! live in `mcp.c`; this module keeps trine's prefixed tool surface.
+//! MCP registry backed by the frozen pure-Rust backend (`lts-core`): server
+//! config, transports (stdio and Streamable HTTP), initialization and tool
+//! calls live there; this module keeps trine's prefixed tool surface.
 
 pub mod manager;
 

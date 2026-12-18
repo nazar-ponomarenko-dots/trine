@@ -7,11 +7,7 @@ license = "MIT"
 description = "Compact Rust AI coding harness (Hybrid, Stateless + structured pipeline, Baseline)"
 
 [features]
-default = ["memory", "colo-core"]
-# Live line: the shared C core.
-colo-core = ["dep:colo-core-sys"]
-# Frozen pure-Rust line (mutually exclusive with colo-core).
-lts = ["dep:lts-core"]
+default = ["memory"]
 # Включается в Срезе 3 (тянет C-биндинги SQLite + Tree-sitter)
 memory = ["dep:rusqlite", "dep:tree-sitter", "dep:tree-sitter-rust"]
 
@@ -48,14 +44,9 @@ globset = "0.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Общее C-ядро (colo-core) через тонкий FFI-мост.
-[dependencies.colo-core-sys]
-path = "colo-core-sys"
-optional = true
-
+# Наш замороженный чистый Rust-бэкенд (LTS).
 [dependencies.lts-core]
 path = "lts-core"
-optional = true
 
 # Опциональные зависимости для Срезов 3-4
 [dependencies.rusqlite]

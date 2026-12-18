@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub const HASH_ALPHABET: [u8; 16] = *b"ZPMQVRWSNKTXJBYH";
-#[cfg(test)]
-const HASH_SEED: u32 = 0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,17 +108,8 @@ pub enum HashlineError {
 }
 
 pub fn compute_line_hash(content: &str, line_number: usize) -> String {
-    #[cfg(feature = "lts")]
-    {
-        lts_core::hashline::compute_line_hash(content, line_number)
-    }
-    #[cfg(not(feature = "lts"))]
-    {
-        // The hash lives in the shared C core
-        // (`colo-core/src/trine-hashline.c`) so both harnesses agree on what
-        // an anchor means.
-        colo_core_sys::line_hash(content, line_number)
-    }
+    // The hash lives in the LTS backend (`lts-core/src/hashline.rs`).
+    lts_core::hashline::compute_line_hash(content, line_number)
 }
 
 pub fn format_line(line_number: usize, content: &str) -> String {
@@ -1021,46 +1010,6 @@ mod tests {
     fn empty_lines_get_line_seeded_hash() {
         assert_ne!(compute_line_hash("", 1), compute_line_hash("", 2));
         assert_ne!(compute_line_hash("   ", 1), compute_line_hash("   ", 2));
-    }
-
-    #[test]
-    fn c_hash_matches_the_rust_xxh32_reference() {
-        // The hash now lives in C; keep a Rust reference implementation in
-        // the test to prove the port is faithful for every shape.
-        fn reference(content: &str, line_number: usize) -> String {
-            let trimmed = content.trim_end_matches([' ', '\t', '\r']);
-            let input = if trimmed.is_empty() {
-                line_number.to_string()
-            } else {
-                trimmed.to_string()
-            };
-            let h = xxhash_rust::xxh32::xxh32(input.as_bytes(), HASH_SEED);
-            let b = h as u8;
-            format!(
-                "{}{}",
-                HASH_ALPHABET[(b >> 4) as usize] as char,
-                HASH_ALPHABET[(b & 0x0f) as usize] as char
-            )
-        }
-        let long = "x".repeat(300);
-        for line_number in 1..=40 {
-            for content in [
-                "",
-                " ",
-                "fn main() {}",
-                "let x = 1;   ",
-                "// комментарий",
-                "日本語のテキスト",
-                long.as_str(),
-                "\ttabbed\t",
-            ] {
-                assert_eq!(
-                    compute_line_hash(content, line_number),
-                    reference(content, line_number),
-                    "line {line_number}: {content:?}"
-                );
-            }
-        }
     }
 
     #[test]

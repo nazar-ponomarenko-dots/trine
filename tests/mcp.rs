@@ -1,35 +1,8 @@
-//! End-to-end MCP tests through the shared C core (`colo-core/src/mcp.c`).
-//!
-//! The C registry reads `$XDG_CONFIG_HOME/colosseum/mcp.json`, so every test
-//! takes a lock and points XDG at its own temp dir; this file is its own
-//! process, so no other test binary is affected.
+//! End-to-end MCP tests through the pure-Rust LTS backend (`lts-core`):
+//! stdio discovery, pagination, calls, allow/deny and failure isolation.
 
 use serde_json::{Value, json};
 use trine::mcp::{McpManager, McpServerConfig};
-
-static XDG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct IsolatedConfig {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    dir: tempfile::TempDir,
-}
-
-impl IsolatedConfig {
-    fn new() -> Self {
-        let lock = XDG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        // SAFETY: serialized by XDG_LOCK and reset on drop.
-        unsafe { std::env::set_var("XDG_CONFIG_HOME", dir.path()) };
-        Self { _lock: lock, dir }
-    }
-}
-
-impl Drop for IsolatedConfig {
-    fn drop(&mut self) {
-        unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
-        let _ = &self.dir;
-    }
-}
 
 fn fake_server_script(dir: &std::path::Path) -> String {
     let path = dir.join("fake-mcp.sh");
@@ -61,12 +34,10 @@ done
 }
 
 #[tokio::test]
-async fn stdio_server_is_discovered_and_called_through_colo_core() {
-    let _xdg = IsolatedConfig::new();
+async fn stdio_server_is_discovered_and_called_through_lts_core() {
     let dir = tempfile::tempdir().unwrap();
     let command = fake_server_script(dir.path());
-    let manager =
-        McpManager::connect_all(dir.path(), vec![McpServerConfig::stdio("fake", command)]).await;
+    let manager = McpManager::connect_all(vec![McpServerConfig::stdio("fake", command)]).await;
 
     let statuses = manager.statuses().await;
     assert_eq!(statuses.len(), 1, "{statuses:?}");
@@ -105,12 +76,11 @@ async fn stdio_server_is_discovered_and_called_through_colo_core() {
 
 #[tokio::test]
 async fn deny_list_hides_a_server_tool() {
-    let _xdg = IsolatedConfig::new();
     let dir = tempfile::tempdir().unwrap();
     let command = fake_server_script(dir.path());
     let mut config = McpServerConfig::stdio("fake", command);
     config.deny = vec!["echo".to_string()];
-    let manager = McpManager::connect_all(dir.path(), vec![config]).await;
+    let manager = McpManager::connect_all(vec![config]).await;
     assert!(manager.tool_names().await.is_empty());
     assert!(manager.call("mcp__fake__echo", &Value::Null).await.is_err());
     manager.close_all().await;
@@ -118,12 +88,10 @@ async fn deny_list_hides_a_server_tool() {
 
 #[tokio::test]
 async fn a_broken_server_is_reported_as_failed() {
-    let _xdg = IsolatedConfig::new();
-    let dir = tempfile::tempdir().unwrap();
-    let manager = McpManager::connect_all(
-        dir.path(),
-        vec![McpServerConfig::stdio("broken", "/nonexistent/mcp-binary")],
-    )
+    let manager = McpManager::connect_all(vec![McpServerConfig::stdio(
+        "broken",
+        "/nonexistent/mcp-binary",
+    )])
     .await;
     let statuses = manager.statuses().await;
     assert_eq!(statuses[0].name, "broken");

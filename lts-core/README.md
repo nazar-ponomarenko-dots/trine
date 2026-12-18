@@ -1,39 +1,35 @@
 # lts-core
 
-Frozen pure-Rust backend for trine. No C, no FFI, no `colo-core`.
+Frozen pure-Rust backend for trine. No C, no FFI.
 
-Selected with the `lts` feature:
+It is the only runtime backend:
 
 ```sh
-cargo build --no-default-features --features lts,memory
+cargo build                 # default (memory feature)
+cargo build --no-default-features
 ```
-
-`lts` and `colo-core` are mutually exclusive (`compile_error!` otherwise);
-the default build uses `colo-core`.
 
 ## Contract
 
 lts-core mirrors the subset of the C core that trine calls:
 
-| lts-core | C counterpart |
+| Module | Used for |
 |---|---|
-| `fs` | `colo-core/src/trine-fs.c` |
-| `hashline` | `colo-core/src/trine-hashline.c` |
-| `snapshot` | `colo-core/src/trine-snapshot.c` |
-| `exec` | `colo-core/src/trine-exec.c` |
-| `transcript` | `colo-core/src/trine-transcript.c` |
-| `mcp` | `colo-core/src/trine-mcp.c` + `mcp.c` |
+| `fs` | exact file IO and workspace path resolution |
+| `hashline` | `LINE#HASH` anchors |
+| `snapshot` | per-step rollback/undo |
+| `exec` | process-group execution with timeouts and spill |
+| `transcript` | JSONL session log and replay |
+| `mcp` | stdio and Streamable HTTP MCP client |
 
 ## Maintenance policy
 
 This line is **frozen**: it receives security and correctness fixes only, no
-new features and no structural changes. The live line (`colo-core`) keeps
-importing Colosseum updates. If a fix is needed here, keep it minimal and add
-a regression test.
+new features and no structural changes. If a fix is needed, keep it minimal
+and add a regression test.
 
 ## Known differences
 
-- No embedded models.dev catalog: `catalog_context_window` returns 0 and the
-  provider window is used.
+- No embedded models.dev catalog: the provider context window is used.
 - `strip_ansi` removes full CSI sequences (parameters + intermediates +
-  final byte), matching the C extension.
+  final byte).

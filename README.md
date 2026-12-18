@@ -8,10 +8,9 @@ Compact Rust AI coding harness with a CLI, an optional Bun/OpenTUI frontend, and
 > keys, tool schemas, event protocol and on-disk formats change without notice;
 > pin a commit if you need reproducible behaviour.
 >
-> **Direction.** The codebase will keep moving toward the design of
-> **Colosseum** (`colo`): a fast native harness built around warm KV-cache
-> epochs, a compact plain-text protocol, and a lean core that keeps the prompt
-> prefix stable across long sessions.
+> **Direction.** Stability first. The runtime is pure Rust on the frozen
+> **LTS** backend in `lts-core/`; the experimental C core from Colosseum was
+> removed. New work is maintenance and correctness, not a moving target.
 >
 > **Provenance.** `trine` is written entirely by a neural network (an AI coding
 > agent). It is inspired by **Colosseum**, **fx**, **crush**, **oh-my-pi**
@@ -111,6 +110,7 @@ trine/
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
 │   └── drive.rs       # headless JSON bridge (core ⇄ UI)
+├── lts-core/          # frozen pure-Rust backend (fs, exec, MCP, transcript, …)
 ├── tui/               # Bun + @opentui/core frontend
 ├── tests/             # integration tests (offline mock SSE server)
 └── scripts/           # install script

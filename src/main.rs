@@ -805,7 +805,7 @@ async fn run(mut args: RunArgs) -> Result<RunOutcome, String> {
     registry.set_hashline_legacy(args.hashline_legacy);
     registry.set_hooks(cfg.hooks.clone());
     if !cfg.mcp.is_empty() {
-        let mcp = trine::mcp::McpManager::connect_all(&workspace, cfg.mcp.clone()).await;
+        let mcp = trine::mcp::McpManager::connect_all(cfg.mcp.clone()).await;
         for status in mcp.statuses().await {
             eprintln!(
                 "[mcp {}] {} tools={} resources={} prompts={}{}",
