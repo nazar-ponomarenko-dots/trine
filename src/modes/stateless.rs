@@ -61,7 +61,9 @@ impl StepBudget {
             config.model_class,
         );
         // Models without native tool support get the text protocol.
-        let schemaless = config.schemaless || !profile.supports_tools;
+        let schemaless = config.schemaless
+            || !profile.supports_tools
+            || crate::providers::model_is_text_only(model);
         let header = config
             .system_prompt
             .clone()
@@ -3299,7 +3301,7 @@ mod tests {
                 "registry.ollama.ai/library/gemma3:270m-it-bf16 does not support tools",
             )],
         );
-        let mut config = StatelessConfig::new("gemma3:270m", dir.path());
+        let mut config = StatelessConfig::new("gemma3:270m-stateless", dir.path());
         config.max_steps = 3;
         let outcome = run_stateless_loop(
             &provider,

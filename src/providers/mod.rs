@@ -15,8 +15,9 @@ pub use pool::{FallbackPool, ProviderState};
 pub use text_protocol::{TextActionParser, TextParseError, TextProtocolResponse};
 pub use watchdog::StreamWatchdog;
 
+use std::collections::HashSet;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::Stream;
@@ -52,6 +53,27 @@ pub(crate) fn system_text(req: &ProviderRequest) -> String {
 pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get("retry-after")?.to_str().ok()?.trim();
     value.parse::<f64>().ok().map(Duration::from_secs_f64)
+}
+
+/// Models that already rejected tool schemas in this process. Remembering the
+/// rejection avoids paying one failed request per turn on endpoints such as
+/// Ollama with a small model.
+fn text_only_models() -> &'static Mutex<HashSet<String>> {
+    static MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn remember_text_only_model(model: &str) {
+    if let Ok(mut models) = text_only_models().lock() {
+        models.insert(model.to_string());
+    }
+}
+
+pub fn model_is_text_only(model: &str) -> bool {
+    text_only_models()
+        .lock()
+        .map(|models| models.contains(model))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -320,5 +342,13 @@ mod tests {
         assert_eq!(budget_profile_for(&caps), Some(BudgetProfile::TightRpm));
         caps.rpm_limit = Some(10_000);
         assert_eq!(budget_profile_for(&caps), None);
+    }
+
+    #[test]
+    fn a_rejected_tool_model_is_remembered() {
+        let model = "unit-test-text-only-model";
+        assert!(!model_is_text_only(model));
+        remember_text_only_model(model);
+        assert!(model_is_text_only(model));
     }
 }

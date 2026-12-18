@@ -248,7 +248,9 @@ pub async fn run_hybrid_loop(
         config.model_class,
     );
     let window = config.effective_window(&profile);
-    let mut schemaless = config.schemaless || !profile.supports_tools;
+    let mut schemaless = config.schemaless
+        || !profile.supports_tools
+        || crate::providers::model_is_text_only(&config.model);
     let history =
         crate::core::transcript::replay_history(transcript.path(), replay_budget_chars(window));
     let _ = transcript.log("user", prompt, None);
@@ -496,6 +498,7 @@ pub async fn run_hybrid_loop(
                     // protocol and start a clean epoch: old native tool
                     // messages would be just as unsupported.
                     schemaless = true;
+                    crate::providers::remember_text_only_model(&config.model);
                     tools.clear();
                     header.push_str(&crate::providers::text_protocol::prompt_rules("12#AB"));
                     pinned =
@@ -2575,7 +2578,7 @@ mod tests {
         let registry = ToolRegistry::new(dir.path());
         let sink = MemorySink::default();
         let mut transcript = JsonlTranscript::new("no-tools", dir.path()).unwrap();
-        let config = HybridConfig::new("gemma3:270m", dir.path()).with_max_steps(4);
+        let config = HybridConfig::new("gemma3:270m-hybrid", dir.path()).with_max_steps(4);
         let mut ledger = None;
         let outcome = run_hybrid_loop(
             &provider,
