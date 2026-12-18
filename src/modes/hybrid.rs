@@ -818,6 +818,34 @@ pub async fn run_hybrid_loop(
         };
 
         if calls.is_empty() {
+            if crate::modes::instructions::is_summary_only(&text_for_turn) {
+                if continuations < crate::modes::MAX_CONTINUATIONS {
+                    continuations += 1;
+                    epoch.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: "You wrote only a <summary>. Continue: call the next tool, or \
+                                   state the final result outside the summary."
+                                .to_string(),
+                        }],
+                        tool_calls: None,
+                    });
+                    own_history = true;
+                    sink.emit(AgentEvent::StepError {
+                        message: "the reply contained only a summary; asking it to continue"
+                            .to_string(),
+                    });
+                    continue;
+                }
+                sink.emit(AgentEvent::StepError {
+                    message: "the model kept returning only summaries; abandoning the turn"
+                        .to_string(),
+                });
+                sink.emit(AgentEvent::TurnFinished);
+                return Ok(RunOutcome::Aborted {
+                    reason: "the model kept returning only summaries".to_string(),
+                });
+            }
             if crate::core::loop_guard::is_repetition_dominated(&text_for_turn) {
                 sink.emit(AgentEvent::StepError {
                     message: "assistant reply degenerated into repetition; abandoning the turn"
@@ -2650,7 +2678,7 @@ mod tests {
             let message = Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
-                    text: "<summary>looks done</summary>".to_string(),
+                    text: "<summary>looks done</summary> done".to_string(),
                 }],
                 tool_calls: None,
             };

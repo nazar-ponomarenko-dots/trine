@@ -205,6 +205,13 @@ pub fn strip_summary_tags(text: &str) -> String {
 
 /// Extract the last tagged summary from a reply. Only `<summary>` and
 /// `<trine_summary>` count: a bare `SUMMARY:` line is chat text, not a summary.
+/// True when the reply carries a summary but no text outside it. A summary is
+/// metadata for the process block, never a final answer, so the harness must
+/// ask the model to continue instead of ending the turn.
+pub fn is_summary_only(text: &str) -> bool {
+    !text.trim().is_empty() && strip_summary_tags(text).trim().is_empty()
+}
+
 pub fn extract_summary(text: &str) -> Option<String> {
     for tag in ["summary", "trine_summary"] {
         let open = format!("<{tag}>");
@@ -225,6 +232,17 @@ pub fn extract_summary(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_only_detects_metadata_without_an_answer() {
+        assert!(is_summary_only("<summary>read two files</summary>"));
+        assert!(is_summary_only(
+            "<trine_summary>a</trine_summary><summary>b</summary>"
+        ));
+        assert!(!is_summary_only("<summary>read</summary> done"));
+        assert!(!is_summary_only("done"));
+        assert!(!is_summary_only("   "));
+    }
 
     #[test]
     fn extract_summary_requires_a_tag() {

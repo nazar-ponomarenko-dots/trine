@@ -114,7 +114,7 @@ impl LlmProvider for SizeProvider {
                 Message {
                     role: Role::Assistant,
                     content: vec![ContentBlock::Text {
-                        text: "<summary>finished</summary>".to_string(),
+                        text: "<summary>finished</summary> done".to_string(),
                     }],
                     tool_calls: None,
                 },

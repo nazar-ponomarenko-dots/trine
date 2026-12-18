@@ -595,6 +595,25 @@ pub async fn run_stateless_loop_with_memory(
                                 };
                             }
                             Reply::Finished(text) => break StepDecision::Finished(text),
+                            Reply::SummaryOnly => {
+                                if continuations < crate::modes::MAX_CONTINUATIONS {
+                                    continuations += 1;
+                                    hint = Some(
+                                        "You wrote only a <summary>. Continue: call the next \
+                                         tool, or state the final result outside the summary."
+                                            .to_string(),
+                                    );
+                                    sink.emit(AgentEvent::StepError {
+                                        message: "the reply contained only a summary; asking it \
+                                                  to continue"
+                                            .to_string(),
+                                    });
+                                    continue;
+                                }
+                                break StepDecision::Abort(
+                                    "the model kept returning only summaries".to_string(),
+                                );
+                            }
                             Reply::Incomplete => {
                                 if continuations < crate::modes::MAX_CONTINUATIONS {
                                     continuations += 1;
@@ -1213,6 +1232,8 @@ enum Reply {
     /// The reply was cut off by the output limit or came back empty: the model
     /// did not actually finish, so the turn must not end here.
     Incomplete,
+    /// Only a `<summary>` came back: metadata, not a final answer.
+    SummaryOnly,
     Malformed,
 }
 
@@ -1224,6 +1245,8 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
                 if calls.is_empty() {
                     if let Some(done) = parsed.done {
                         Reply::Finished(done)
+                    } else if crate::modes::instructions::is_summary_only(&reply.text) {
+                        Reply::SummaryOnly
                     } else if parsed.truncated.is_some()
                         || reply.stop_reason == StopReason::MaxTokens
                     {
@@ -1239,7 +1262,9 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
                 }
             }
             Err(TextParseError::MalformedOutput) => {
-                if reply.stop_reason == StopReason::MaxTokens {
+                if crate::modes::instructions::is_summary_only(&reply.text) {
+                    Reply::SummaryOnly
+                } else if reply.stop_reason == StopReason::MaxTokens {
                     Reply::Incomplete
                 } else {
                     Reply::Malformed
@@ -1253,6 +1278,9 @@ fn classify(reply: &StepReply, schemaless: bool, parser: &TextActionParser) -> R
             calls,
             notice: None,
         };
+    }
+    if crate::modes::instructions::is_summary_only(&reply.text) {
+        return Reply::SummaryOnly;
     }
     if reply.stop_reason == StopReason::MaxTokens || reply.text.trim().is_empty() {
         Reply::Incomplete
@@ -3415,5 +3443,57 @@ mod tests {
             .filter(|index| packet(*index).contains(needle))
             .count();
         assert_eq!(hints, 1, "the summary hint must be asked at most once");
+    }
+    #[tokio::test]
+    async fn a_summary_only_reply_continues_instead_of_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let sessions = dir.path().join(".trine/sessions");
+        let provider = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "<summary>studied the project</summary>".to_string(),
+                }],
+                tool_calls: None,
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "final answer".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let mut transcript = JsonlTranscript::new("summary-only", &sessions).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 3;
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "study",
+        )
+        .await
+        .expect("turn completes");
+        assert_eq!(outcome, RunOutcome::Completed);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the summary-only reply must be retried");
+        let second = requests[1]
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            second.contains("You wrote only a <summary>"),
+            "the continuation must explain why: {second}"
+        );
     }
 }
