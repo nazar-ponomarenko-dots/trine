@@ -234,7 +234,7 @@ pub async fn run_hybrid_loop(
     let session_id = format!("sess-hybrid-{}-{}", now_millis(), std::process::id());
     sink.emit(AgentEvent::SessionStarted {
         session_id: session_id.clone(),
-        mode: "hybrid".to_string(),
+        mode: if config.auto { "auto" } else { "hybrid" }.to_string(),
         model: config.model.clone(),
     });
     // Resolve the model profile/window first so the replay budget follows it:
@@ -1607,6 +1607,7 @@ mod tests {
     struct MemorySink {
         names: Mutex<Vec<String>>,
         switches: Mutex<Vec<(String, String)>>,
+        sessions: Mutex<Vec<String>>,
     }
 
     impl EventSink for MemorySink {
@@ -1623,6 +1624,9 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push("EpochCompacted".to_string());
+                }
+                AgentEvent::SessionStarted { mode, .. } => {
+                    self.sessions.lock().unwrap().push(mode);
                 }
                 _ => {}
             }
@@ -2606,5 +2610,29 @@ mod tests {
             requests[1].system_prompt.contains("<trine_action"),
             "the text protocol rules must be injected"
         );
+    }
+    #[tokio::test]
+    async fn auto_reports_itself_as_auto_not_hybrid() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = TextProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("auto-label", dir.path()).unwrap();
+        let config = HybridConfig::new("m", dir.path())
+            .with_auto(true)
+            .with_max_steps(1);
+        let mut ledger = None;
+        run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+            &mut ledger,
+        )
+        .await
+        .expect("turn completes");
+        assert_eq!(sink.sessions.lock().unwrap().as_slice(), ["auto"]);
     }
 }
