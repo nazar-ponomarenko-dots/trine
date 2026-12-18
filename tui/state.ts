@@ -35,7 +35,7 @@ export { C, GAP, GUTTER, READING_MEASURE } from "./theme.ts"
 export { HINT, HINT_SEGMENTS, HINT_TAIL, hintText } from "./viewport.ts"
 
 export const status = {
-  mode: "basic",
+  mode: "stateless",
   profile: "",
   turbo: false,
   handshaken: false,
