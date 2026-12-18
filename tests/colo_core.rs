@@ -1,3 +1,5 @@
+#![cfg(not(feature = "lts"))]
+
 //! Proves trine can link the shared C core (`colo-core`) through FFI.
 //! The C core owns the behaviour; this test only checks the ABI boundary.
 

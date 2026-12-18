@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(feature = "lts"))]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(not(feature = "lts"))]
 use std::sync::Mutex;
+#[cfg(not(feature = "lts"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -8,6 +11,7 @@ use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
+#[cfg(not(feature = "lts"))]
 use tokio::sync::mpsc;
 
 use crate::core::types::{
@@ -202,10 +206,17 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
-        if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+        #[cfg(feature = "lts")]
+        {
             return self.stream_sse(req).await;
         }
-        self.stream_colo(req).await
+        #[cfg(not(feature = "lts"))]
+        {
+            if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+                return self.stream_sse(req).await;
+            }
+            self.stream_colo(req).await
+        }
     }
 }
 
@@ -309,6 +320,7 @@ impl AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    #[cfg(not(feature = "lts"))]
     async fn stream_colo(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         // The shared C core owns the Anthropic SSE dialect (text, thinking,
         // signatures, tool_use, usage). This side feeds the parsed deltas back
@@ -923,12 +935,14 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 // ---- bridge from the C Anthropic stream back into AnthropicStream ----
 
+#[cfg(not(feature = "lts"))]
 struct AnthropicBridge {
     sender: mpsc::UnboundedSender<StreamEvent>,
     state: Mutex<AnthropicBridgeState>,
     http_error: std::sync::Arc<AtomicBool>,
 }
 
+#[cfg(not(feature = "lts"))]
 struct AnthropicBridgeState {
     stream: AnthropicStream,
     next_index: u32,
@@ -936,6 +950,7 @@ struct AnthropicBridgeState {
     thinking_index: Option<u32>,
 }
 
+#[cfg(not(feature = "lts"))]
 fn anthropic_bridge_state(idle: Duration) -> AnthropicStream {
     AnthropicStream {
         bytes: stream::empty().boxed(),
@@ -950,6 +965,7 @@ fn anthropic_bridge_state(idle: Duration) -> AnthropicStream {
     }
 }
 
+#[cfg(not(feature = "lts"))]
 fn feed_anthropic(
     state: &mut AnthropicBridgeState,
     sender: &mpsc::UnboundedSender<StreamEvent>,
@@ -965,6 +981,7 @@ fn feed_anthropic(
     }
 }
 
+#[cfg(not(feature = "lts"))]
 fn ensure_anthro_block(
     state: &mut AnthropicBridgeState,
     sender: &mpsc::UnboundedSender<StreamEvent>,
@@ -1002,10 +1019,12 @@ fn ensure_anthro_block(
     index
 }
 
+#[cfg(not(feature = "lts"))]
 fn anthro_userdata<'a>(userdata: *mut c_void) -> &'a AnthropicBridge {
     unsafe { &*(userdata as *const AnthropicBridge) }
 }
 
+#[cfg(not(feature = "lts"))]
 fn c_text(pointer: *const c_char, len: usize) -> String {
     if pointer.is_null() {
         return String::new();
@@ -1014,6 +1033,7 @@ fn c_text(pointer: *const c_char, len: usize) -> String {
         .into_owned()
 }
 
+#[cfg(not(feature = "lts"))]
 fn c_owned(pointer: *const c_char) -> Option<String> {
     (!pointer.is_null()).then(|| {
         unsafe { CStr::from_ptr(pointer) }
@@ -1022,6 +1042,7 @@ fn c_owned(pointer: *const c_char) -> Option<String> {
     })
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_text(delta: *const c_char, len: usize, userdata: *mut c_void) {
     let bridge = anthro_userdata(userdata);
     let text = c_text(delta, len);
@@ -1039,6 +1060,7 @@ unsafe extern "C" fn anthro_on_text(delta: *const c_char, len: usize, userdata: 
     );
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_reasoning(delta: *const c_char, len: usize, userdata: *mut c_void) {
     let bridge = anthro_userdata(userdata);
     let text = c_text(delta, len);
@@ -1056,6 +1078,7 @@ unsafe extern "C" fn anthro_on_reasoning(delta: *const c_char, len: usize, userd
     );
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_signature(signature: *const c_char, userdata: *mut c_void) {
     let bridge = anthro_userdata(userdata);
     let signature = c_owned(signature).unwrap_or_default();
@@ -1073,6 +1096,7 @@ unsafe extern "C" fn anthro_on_signature(signature: *const c_char, userdata: *mu
     );
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_tool_call(
     index: u32,
     id: *const c_char,
@@ -1113,6 +1137,7 @@ unsafe extern "C" fn anthro_on_tool_call(
     }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_usage(
     input: u64,
     cached: u64,
@@ -1148,6 +1173,7 @@ unsafe extern "C" fn anthro_on_usage(
     }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_finish(reason: *const c_char, userdata: *mut c_void) {
     let bridge = anthro_userdata(userdata);
     let reason = c_owned(reason).unwrap_or_default();
@@ -1163,6 +1189,7 @@ unsafe extern "C" fn anthro_on_finish(reason: *const c_char, userdata: *mut c_vo
     );
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_on_error(
     kind: c_int,
     _retryable: c_int,
@@ -1193,12 +1220,14 @@ unsafe extern "C" fn anthro_on_error(
     state.stream.fail(error);
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn anthro_should_cancel(userdata: *mut c_void) -> c_int {
     let bridge = anthro_userdata(userdata);
     c_int::from(bridge.sender.is_closed())
 }
 
 /// Map `LlmErrorKind` numbers from `llm.h` onto trine's provider errors.
+#[cfg(not(feature = "lts"))]
 fn anthropic_error_kind(kind: c_int) -> ProviderErrorKind {
     match kind {
         3 => ProviderErrorKind::AuthFailed,

@@ -305,7 +305,17 @@ fn generic_profile(provider_window: Option<usize>, is_local: bool) -> ModelProfi
 /// Context window from the shared C core's embedded models.dev catalog
 /// (`models_db.c`), or 0 when the catalog has no entry.
 pub fn catalog_context_window(model: &str) -> usize {
-    colo_core_sys::catalog_context_window(model).max(0) as usize
+    #[cfg(feature = "lts")]
+    {
+        // The frozen Rust line has no embedded model catalog; callers fall
+        // back to the provider window.
+        let _ = model;
+        0
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        colo_core_sys::catalog_context_window(model).max(0) as usize
+    }
 }
 
 fn override_matches(key: &str, model: &str) -> bool {
@@ -414,10 +424,16 @@ mod tests {
             &overrides,
             None,
         );
+        #[cfg(not(feature = "lts"))]
         assert!(
             profile.context_window > 128_000,
             "catalog window must beat the provider default: {}",
             profile.context_window
+        );
+        #[cfg(feature = "lts")]
+        assert_eq!(
+            profile.context_window, 128_000,
+            "the frozen Rust line has no embedded catalog"
         );
         let fallback = resolve_model_profile(
             "totally-unknown-model-xyz",

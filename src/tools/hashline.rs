@@ -110,9 +110,17 @@ pub enum HashlineError {
 }
 
 pub fn compute_line_hash(content: &str, line_number: usize) -> String {
-    // The hash lives in the shared C core (`colo-core/src/trine-hashline.c`)
-    // so both harnesses agree on what an anchor means.
-    colo_core_sys::line_hash(content, line_number)
+    #[cfg(feature = "lts")]
+    {
+        lts_core::hashline::compute_line_hash(content, line_number)
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        // The hash lives in the shared C core
+        // (`colo-core/src/trine-hashline.c`) so both harnesses agree on what
+        // an anchor means.
+        colo_core_sys::line_hash(content, line_number)
+    }
 }
 
 pub fn format_line(line_number: usize, content: &str) -> String {

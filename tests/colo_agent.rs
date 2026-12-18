@@ -1,3 +1,5 @@
+#![cfg(not(feature = "lts"))]
+
 //! The classic Colosseum agent loop running inside trine.
 //!
 //! `agent.c` is the Colosseum harness loop; `colo-core/src/trine-agent.c`

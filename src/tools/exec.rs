@@ -68,32 +68,64 @@ impl ExecOutput {
 /// Run a shell command through the shared C core (`colo-core`): isolated
 /// process group, idle/hard timeouts, tree kill, output capture and spill.
 pub async fn run(command: &str, opts: &ExecOptions) -> Result<ExecOutput, ExecError> {
-    let command = command.to_string();
-    let options = colo_core_sys::RawExecOptions {
-        idle_timeout_ms: opts.idle_timeout.as_millis().min(u32::MAX as u128) as u32,
-        hard_timeout_ms: opts.hard_timeout.as_millis().min(u32::MAX as u128) as u32,
-        artifact_dir: Some(opts.artifact_dir.to_string_lossy().into_owned()),
-    };
-    let raw = tokio::task::spawn_blocking(move || colo_core_sys::exec_run(&command, &options))
-        .await
-        .map_err(|error| ExecError::Spawn {
-            source: std::io::Error::other(error),
-        })?
-        .map_err(|source| ExecError::Spawn { source })?;
-    Ok(ExecOutput {
-        command: raw.command,
-        exit_code: raw.exit_code,
-        timed_out: raw.timed_out,
-        duration_ms: raw.duration_ms,
-        stdout: raw.stdout,
-        stderr: raw.stderr,
-        artifact_path: raw.artifact_path,
-    })
+    #[cfg(feature = "lts")]
+    {
+        let options = lts_core::exec::ExecOptions {
+            idle_timeout: opts.idle_timeout,
+            hard_timeout: opts.hard_timeout,
+            artifact_dir: opts.artifact_dir.clone(),
+        };
+        let out = lts_core::exec::run(command, &options)
+            .await
+            .map_err(|error| ExecError::Spawn {
+                source: std::io::Error::other(error.to_string()),
+            })?;
+        Ok(ExecOutput {
+            command: out.command,
+            exit_code: out.exit_code,
+            timed_out: out.timed_out,
+            duration_ms: out.duration_ms,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            artifact_path: out.artifact_path,
+        })
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        let command = command.to_string();
+        let options = colo_core_sys::RawExecOptions {
+            idle_timeout_ms: opts.idle_timeout.as_millis().min(u32::MAX as u128) as u32,
+            hard_timeout_ms: opts.hard_timeout.as_millis().min(u32::MAX as u128) as u32,
+            artifact_dir: Some(opts.artifact_dir.to_string_lossy().into_owned()),
+        };
+        let raw = tokio::task::spawn_blocking(move || colo_core_sys::exec_run(&command, &options))
+            .await
+            .map_err(|error| ExecError::Spawn {
+                source: std::io::Error::other(error),
+            })?
+            .map_err(|source| ExecError::Spawn { source })?;
+        Ok(ExecOutput {
+            command: raw.command,
+            exit_code: raw.exit_code,
+            timed_out: raw.timed_out,
+            duration_ms: raw.duration_ms,
+            stdout: raw.stdout,
+            stderr: raw.stderr,
+            artifact_path: raw.artifact_path,
+        })
+    }
 }
 
 /// Remove ANSI CSI escapes (implemented in the C core).
 pub fn strip_ansi(text: &str) -> String {
-    colo_core_sys::strip_ansi(text)
+    #[cfg(feature = "lts")]
+    {
+        lts_core::exec::strip_ansi(text)
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        colo_core_sys::strip_ansi(text)
+    }
 }
 
 /// Spill any bulky tool result to the artifact directory and return a

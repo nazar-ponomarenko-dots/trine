@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(feature = "lts"))]
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+#[cfg(not(feature = "lts"))]
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -7,6 +9,7 @@ use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
+#[cfg(not(feature = "lts"))]
 use tokio::sync::mpsc;
 
 use crate::core::types::{
@@ -188,16 +191,24 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn stream(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
-        // Migration switch: `TRINE_SSE_BACKEND=rust` keeps the old pure-Rust
-        // SSE path while the C native tool-call client is validated.
-        if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+        #[cfg(feature = "lts")]
+        {
             return self.stream_sse(req).await;
         }
-        self.stream_colo(req).await
+        #[cfg(not(feature = "lts"))]
+        {
+            // Migration switch: `TRINE_SSE_BACKEND=rust` keeps the old
+            // pure-Rust SSE path while the C native client is validated.
+            if std::env::var("TRINE_SSE_BACKEND").as_deref() == Ok("rust") {
+                return self.stream_sse(req).await;
+            }
+            self.stream_colo(req).await
+        }
     }
 }
 
 impl OpenAiProvider {
+    #[cfg(not(feature = "lts"))]
     async fn stream_colo(&self, req: ProviderRequest) -> Result<ProviderStream, ProviderError> {
         // The C core owns the SSE transport and native tool-call parsing;
         // this side only assembles the final message with StreamState.
@@ -638,12 +649,14 @@ impl StreamState {
 }
 
 /// Shared state between the blocking C stream and the Rust stream consumer.
+#[cfg(not(feature = "lts"))]
 struct ColoBridge {
     sender: mpsc::UnboundedSender<StreamEvent>,
     state: Mutex<StreamState>,
     http_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(not(feature = "lts"))]
 fn bridge_state(idle: Duration) -> StreamState {
     StreamState {
         bytes: stream::empty::<Result<Bytes, reqwest::Error>>().boxed(),
@@ -662,10 +675,12 @@ fn bridge_state(idle: Duration) -> StreamState {
 
 /// # Safety
 /// `userdata` must be the `ColoBridge` pointer passed to the C call.
+#[cfg(not(feature = "lts"))]
 unsafe fn bridge<'a>(userdata: *mut c_void) -> &'a ColoBridge {
     unsafe { &*(userdata as *const ColoBridge) }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe fn text_of(pointer: *const c_char, len: usize) -> String {
     if pointer.is_null() {
         return String::new();
@@ -674,6 +689,7 @@ unsafe fn text_of(pointer: *const c_char, len: usize) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe fn optional_text(pointer: *const c_char) -> Option<String> {
     (!pointer.is_null()).then(|| {
         unsafe { CStr::from_ptr(pointer) }
@@ -682,6 +698,7 @@ unsafe fn optional_text(pointer: *const c_char) -> Option<String> {
     })
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_text(delta: *const c_char, len: usize, userdata: *mut c_void) {
     let bridge = unsafe { bridge(userdata) };
     let text = unsafe { text_of(delta, len) };
@@ -691,6 +708,7 @@ unsafe extern "C" fn colo_on_text(delta: *const c_char, len: usize, userdata: *m
     let _ = bridge.sender.send(StreamEvent::TextDelta(text));
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_reasoning(delta: *const c_char, len: usize, userdata: *mut c_void) {
     let bridge = unsafe { bridge(userdata) };
     let text = unsafe { text_of(delta, len) };
@@ -700,6 +718,7 @@ unsafe extern "C" fn colo_on_reasoning(delta: *const c_char, len: usize, userdat
     let _ = bridge.sender.send(StreamEvent::ThinkingDelta(text));
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_tool_call(
     index: c_uint,
     id: *const c_char,
@@ -741,6 +760,7 @@ unsafe extern "C" fn colo_on_tool_call(
     }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_usage(
     input: u64,
     cached: u64,
@@ -762,6 +782,7 @@ unsafe extern "C" fn colo_on_usage(
     let _ = bridge.sender.send(StreamEvent::Usage(usage));
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_finish(reason: *const c_char, userdata: *mut c_void) {
     let bridge = unsafe { bridge(userdata) };
     let reason = unsafe { optional_text(reason) };
@@ -770,6 +791,7 @@ unsafe extern "C" fn colo_on_finish(reason: *const c_char, userdata: *mut c_void
     }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_on_error(
     kind: c_int,
     _retryable: c_int,
@@ -801,12 +823,14 @@ unsafe extern "C" fn colo_on_error(
     }
 }
 
+#[cfg(not(feature = "lts"))]
 unsafe extern "C" fn colo_should_cancel(userdata: *mut c_void) -> c_int {
     let bridge = unsafe { bridge(userdata) };
     c_int::from(bridge.sender.is_closed())
 }
 
 /// Map `LlmErrorKind` numbers from `llm.h` onto trine's provider errors.
+#[cfg(not(feature = "lts"))]
 fn provider_kind(kind: c_int) -> ProviderErrorKind {
     match kind {
         3 => ProviderErrorKind::AuthFailed,

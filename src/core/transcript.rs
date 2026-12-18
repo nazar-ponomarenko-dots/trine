@@ -1,10 +1,14 @@
 //! JSONL session transcript and replay.
 //!
 //! The on-disk format, parsing, truncation and replay budget live in the
-//! shared C core (`colo-core/src/trine-transcript.c`); this module keeps the
-//! public Rust API and converts entries into trine's `Message`/`Usage` types.
+//! shared core: `colo-core/src/trine-transcript.c` on the live line, or
+//! `lts-core/src/transcript.rs` on the frozen pure-Rust line. This module
+//! keeps trine's public API and converts entries into `Message`/`Usage`.
 
-use std::path::{Path, PathBuf};
+#[cfg(not(feature = "lts"))]
+use std::path::PathBuf;
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +25,7 @@ pub struct TranscriptEntry {
     pub usage: Option<Usage>,
 }
 
+#[cfg(not(feature = "lts"))]
 fn usage_array(usage: &Usage) -> [u64; 5] {
     [
         usage.input_tokens,
@@ -31,6 +36,7 @@ fn usage_array(usage: &Usage) -> [u64; 5] {
     ]
 }
 
+#[cfg(not(feature = "lts"))]
 fn usage_from_array(values: [u64; 5]) -> Usage {
     Usage {
         input_tokens: values[0],
@@ -41,33 +47,89 @@ fn usage_from_array(values: [u64; 5]) -> Usage {
     }
 }
 
+#[cfg(feature = "lts")]
+fn to_lts_usage(usage: &Usage) -> lts_core::types::Usage {
+    lts_core::types::Usage {
+        input_tokens: usage.input_tokens,
+        cached_input_tokens: usage.cached_input_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        output_tokens: usage.output_tokens,
+        thinking_tokens: usage.thinking_tokens,
+    }
+}
+
+#[cfg(feature = "lts")]
+fn from_lts_usage(usage: lts_core::types::Usage) -> Usage {
+    Usage {
+        input_tokens: usage.input_tokens,
+        cached_input_tokens: usage.cached_input_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        output_tokens: usage.output_tokens,
+        thinking_tokens: usage.thinking_tokens,
+    }
+}
+
 pub struct TranscriptLogger {
+    #[cfg(not(feature = "lts"))]
     path: PathBuf,
+    #[cfg(feature = "lts")]
+    inner: lts_core::transcript::TranscriptLogger,
 }
 
 pub type JsonlTranscript = TranscriptLogger;
 
 impl TranscriptLogger {
     pub fn new(session_id: &str, dir: &Path) -> Result<Self, std::io::Error> {
-        let path = colo_core_sys::transcript_prepare(session_id, dir)?;
-        Ok(Self { path })
+        #[cfg(feature = "lts")]
+        {
+            let inner = lts_core::transcript::TranscriptLogger::new(session_id, dir)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(feature = "lts"))]
+        {
+            let path = colo_core_sys::transcript_prepare(session_id, dir)?;
+            Ok(Self { path })
+        }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        #[cfg(feature = "lts")]
+        {
+            self.inner.path()
+        }
+        #[cfg(not(feature = "lts"))]
+        {
+            &self.path
+        }
     }
 
     pub fn read_entries(&self) -> Vec<TranscriptEntry> {
-        colo_core_sys::transcript_read_entries(&self.path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(ts, role, content, usage)| TranscriptEntry {
-                ts,
-                role,
-                content,
-                usage: usage.map(usage_from_array),
-            })
-            .collect()
+        #[cfg(feature = "lts")]
+        {
+            self.inner
+                .read_entries()
+                .into_iter()
+                .map(|entry| TranscriptEntry {
+                    ts: entry.ts,
+                    role: entry.role,
+                    content: entry.content,
+                    usage: entry.usage.map(from_lts_usage),
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "lts"))]
+        {
+            colo_core_sys::transcript_read_entries(&self.path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(ts, role, content, usage)| TranscriptEntry {
+                    ts,
+                    role,
+                    content,
+                    usage: usage.map(usage_from_array),
+                })
+                .collect()
+        }
     }
 
     pub fn log(
@@ -76,28 +138,68 @@ impl TranscriptLogger {
         content: &str,
         usage: Option<Usage>,
     ) -> Result<(), std::io::Error> {
-        colo_core_sys::transcript_log(&self.path, role, content, usage.as_ref().map(usage_array))
+        #[cfg(feature = "lts")]
+        {
+            self.inner
+                .log(role, content, usage.as_ref().map(to_lts_usage))
+        }
+        #[cfg(not(feature = "lts"))]
+        {
+            colo_core_sys::transcript_log(
+                &self.path,
+                role,
+                content,
+                usage.as_ref().map(usage_array),
+            )
+        }
     }
 }
 
 pub fn truncate_before_last_user(path: &Path) -> std::io::Result<usize> {
-    colo_core_sys::transcript_truncate_before_last_user(path)
+    #[cfg(feature = "lts")]
+    {
+        lts_core::transcript::truncate_before_last_user(path)
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        colo_core_sys::transcript_truncate_before_last_user(path)
+    }
 }
 
 pub fn replay_history(path: &Path, max_chars: usize) -> Vec<Message> {
-    colo_core_sys::transcript_replay_history(path, max_chars)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(role, content)| Message {
-            role: if role == "user" {
-                Role::User
-            } else {
-                Role::Assistant
-            },
-            content: vec![ContentBlock::Text { text: content }],
-            tool_calls: None,
-        })
-        .collect()
+    #[cfg(feature = "lts")]
+    {
+        lts_core::transcript::replay_history(path, max_chars)
+            .into_iter()
+            .map(|message| Message {
+                role: if message.role == "user" {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text {
+                    text: message.content,
+                }],
+                tool_calls: None,
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "lts"))]
+    {
+        colo_core_sys::transcript_replay_history(path, max_chars)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(role, content)| Message {
+                role: if role == "user" {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: vec![ContentBlock::Text { text: content }],
+                tool_calls: None,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +320,7 @@ mod tests {
         assert!(first.usage.is_none());
         let second: TranscriptEntry = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second.usage.unwrap().input_tokens, 3);
-        // read_entries parses the same file through the C core.
+        // read_entries parses the same file through the shared core.
         let entries = log.read_entries();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].usage.as_ref().unwrap().output_tokens, 1);
