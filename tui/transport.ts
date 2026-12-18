@@ -76,9 +76,8 @@ const handlers: Record<string, Handler> = {
     renderEpochCompacted(Number(event.epoch ?? 0), String(event.reason ?? ""))
   },
   text(event) {
-    // Keep a summary that spans several text events: only reset when no
-    // summary is being collected and no answer block is open.
-    if (!summaryFilter.collecting && !chat.answer.buf && !chat.answer.line) summaryFilter.reset()
+    // Never reset between deltas: a tag can be split across events, and the
+    // filter holds the partial fragment until it can decide.
     const filtered = summaryFilter.feed(String(event.text ?? ""))
     if (filtered) appendDelta(chat.answer, filtered, C.text, "answer")
   },
@@ -88,6 +87,11 @@ const handlers: Record<string, Handler> = {
     if (filtered) appendDelta(chat.thinking, filtered, C.muted, "thinking")
   },
   tool_started(event) {
+    // A tool call ends the assistant message: an unclosed summary is still
+    // the best title we have, so use it instead of swallowing the next text.
+    const pending = summaryFilter.flush()
+    if (pending) applyBlockSummary(pending)
+    thinkingSummaryFilter.flush()
     addToolStart({ name: String(event.name ?? ""), summary: String(event.summary ?? "") })
   },
   tool_finished(event) {
@@ -158,6 +162,8 @@ const handlers: Record<string, Handler> = {
       removeQueuedLine(text)
       renderUserMessage(text)
     }
+    summaryFilter.reset()
+    thinkingSummaryFilter.reset()
     setBusy(true)
   },
   turn_done() {

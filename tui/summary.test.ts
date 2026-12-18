@@ -47,6 +47,13 @@ describe("summary filter", () => {
     expect(filter.feed("answer </summary>")).toBe("answer ")
   })
 
+  test("a stray close tag split across deltas never leaks", () => {
+    const filter = createSummaryFilter(() => {})
+    let out = ""
+    for (const part of ["answer </sum", "mary> ok"]) out += filter.feed(part)
+    expect(out).toBe("answer  ok")
+  })
+
   test("a mismatched close tag still ends the summary", () => {
     const titles: string[] = []
     const filter = createSummaryFilter((text) => titles.push(text))

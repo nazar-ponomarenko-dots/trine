@@ -89,9 +89,12 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
       if (!inSummary) {
         const found = findOpen(buffer)
         if (!found) {
-          const keep = partialOpenSuffix(buffer)
-          // A close tag with no open tag (the model split its summary across
-          // thinking and answer streams) must never leak into the chat.
+          // Hold a split open *or close* tag: the model may close a summary
+          // that was opened in another stream, and `</summ` + `ary>` must not
+          // leak as two visible fragments.
+          const keepOpen = partialOpenSuffix(buffer)
+          const keepClose = partialCloseSuffix(buffer)
+          const keep = keepOpen.length >= keepClose.length ? keepOpen : keepClose
           out += buffer
             .slice(0, buffer.length - keep.length)
             .replace(/<\/(?:summary|trine_summary)>/gi, "")
