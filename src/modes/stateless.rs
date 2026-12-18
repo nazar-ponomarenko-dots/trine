@@ -135,7 +135,7 @@ impl StatelessProfile {
     }
 
     pub fn label(self) -> String {
-        format!("auto: {}", self.as_str())
+        format!("policy: {}", self.as_str())
     }
 
     pub fn structured(self) -> bool {
@@ -151,7 +151,7 @@ impl StatelessProfile {
 /// `is_local` flag, the provider window, prompt-cache support) beat guessing
 /// from the provider name, which used to be the only input.
 #[derive(Debug, Clone, Copy)]
-pub struct AutoPolicySignals<'a> {
+pub struct StatelessPolicySignals<'a> {
     pub provider: &'a str,
     pub model: &'a str,
     pub supports_native_tools: bool,
@@ -161,7 +161,7 @@ pub struct AutoPolicySignals<'a> {
     pub model_class: Option<crate::core::model_profiles::ModelClass>,
 }
 
-pub fn auto_stateless_policy(signals: AutoPolicySignals<'_>) -> StatelessProfile {
+pub fn stateless_profile_policy(signals: StatelessPolicySignals<'_>) -> StatelessProfile {
     use crate::core::model_profiles::ModelClass;
     if !signals.supports_native_tools {
         return StatelessProfile::Text;
@@ -417,6 +417,7 @@ pub async fn run_stateless_loop_with_memory(
     let mut mutated_this_turn = false;
     let mut last_step_signature: Option<u64> = None;
     let mut no_progress_strikes = 0usize;
+    let mut summary_nudged = false;
 
     let outcome: Result<RunOutcome, ProviderError> = 'run: {
         for step in 1..=config.max_steps.max(1) {
@@ -565,6 +566,18 @@ pub async fn run_stateless_loop_with_memory(
 
                         match classify(&reply, budget.schemaless, &parser) {
                             Reply::Calls { calls, notice } => {
+                                if crate::modes::instructions::extract_summary(&reply.text)
+                                    .is_none()
+                                    && !reply.text.trim().is_empty()
+                                    && !summary_nudged
+                                {
+                                    summary_nudged = true;
+                                    carry_hint.get_or_insert_with(|| {
+                                        "Your last step did not end with a <summary>. End every \
+                                         step with one short <summary>...</summary> line."
+                                            .to_string()
+                                    });
+                                }
                                 if let Some(notice) = notice {
                                     sink.emit(AgentEvent::StepError {
                                         message: format!(
@@ -1499,6 +1512,10 @@ fn build_directive(
         directive
             .push_str(" Call at most one tool, or answer without tools when the task is done.");
     }
+    directive.push_str(
+        "\nEnd every step with exactly one short <summary> line: what you did, what worked or \
+         failed, and what is next.",
+    );
     if !ledger.touched_files.is_empty() && ledger.verification_status != VerifyStatus::Passed {
         directive.push_str(
             "\nFiles were modified and not yet verified; run tests/check via bash before finishing.",
@@ -2930,7 +2947,7 @@ mod tests {
     }
 
     fn policy(provider: &str, model: &str, tools: bool) -> StatelessProfile {
-        auto_stateless_policy(AutoPolicySignals {
+        stateless_profile_policy(StatelessPolicySignals {
             provider,
             model,
             supports_native_tools: tools,
@@ -2942,7 +2959,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_policy_picks_free_guided_text() {
+    fn stateless_policy_picks_free_guided_text() {
         use StatelessProfile::*;
         assert_eq!(policy("deepseek", "deepseek-v4.1-flash", true), Free);
         assert_eq!(policy("anthropic", "claude-sonnet-4", true), Free);
@@ -2955,13 +2972,13 @@ mod tests {
         assert!(Guided.structured());
         assert!(Text.schemaless());
         assert!(!Free.structured());
-        assert_eq!(Free.label(), "auto: free");
+        assert_eq!(Free.label(), "policy: free");
     }
 
     #[test]
-    fn auto_policy_uses_window_and_cache_not_only_name() {
+    fn stateless_policy_uses_window_and_cache_not_only_name() {
         use StatelessProfile::*;
-        let signals = |is_local, supports_prompt_cache, context_window| AutoPolicySignals {
+        let signals = |is_local, supports_prompt_cache, context_window| StatelessPolicySignals {
             provider: "gateway",
             model: "mystery-large-model",
             supports_native_tools: true,
@@ -2970,18 +2987,27 @@ mod tests {
             context_window,
             model_class: None,
         };
-        assert_eq!(auto_stateless_policy(signals(false, true, 200_000)), Free);
+        assert_eq!(
+            stateless_profile_policy(signals(false, true, 200_000)),
+            Free
+        );
         // A narrow window needs guided packing even for a strong model.
-        assert_eq!(auto_stateless_policy(signals(false, true, 16_000)), Guided);
+        assert_eq!(
+            stateless_profile_policy(signals(false, true, 16_000)),
+            Guided
+        );
         // No prompt cache means every step re-sends everything.
         assert_eq!(
-            auto_stateless_policy(signals(false, false, 100_000)),
+            stateless_profile_policy(signals(false, false, 100_000)),
             Guided
         );
         // A local runtime is guided even when the model name is big.
-        assert_eq!(auto_stateless_policy(signals(true, true, 128_000)), Guided);
+        assert_eq!(
+            stateless_profile_policy(signals(true, true, 128_000)),
+            Guided
+        );
 
-        let classed = |class, context_window| AutoPolicySignals {
+        let classed = |class, context_window| StatelessPolicySignals {
             provider: "gateway",
             model: "mystery-large-model",
             supports_native_tools: true,
@@ -2992,20 +3018,20 @@ mod tests {
         };
         use crate::core::model_profiles::ModelClass;
         assert_eq!(
-            auto_stateless_policy(classed(ModelClass::Weak, 128_000)),
+            stateless_profile_policy(classed(ModelClass::Weak, 128_000)),
             Guided
         );
         assert_eq!(
-            auto_stateless_policy(classed(ModelClass::Strong, 128_000)),
+            stateless_profile_policy(classed(ModelClass::Strong, 128_000)),
             Free
         );
         assert_eq!(
-            auto_stateless_policy(classed(ModelClass::Frontier, 1_000_000)),
+            stateless_profile_policy(classed(ModelClass::Frontier, 1_000_000)),
             Free
         );
         // A strong model on a tiny window still needs guided packing.
         assert_eq!(
-            auto_stateless_policy(classed(ModelClass::Strong, 16_000)),
+            stateless_profile_policy(classed(ModelClass::Strong, 16_000)),
             Guided
         );
     }
@@ -3332,5 +3358,62 @@ mod tests {
                 .any(|error| error.contains("text protocol")),
             "the switch must be reported"
         );
+    }
+    #[tokio::test]
+    async fn a_tool_step_without_summary_gets_one_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let sessions = dir.path().join(".trine/sessions");
+        let provider = ScriptedProvider::new(vec![
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "looking at a.txt".to_string(),
+                }],
+                tool_calls: Some(vec![read_call("call_read", "a.txt")]),
+            },
+            Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "done".to_string(),
+                }],
+                tool_calls: None,
+            },
+        ]);
+        let mut transcript = JsonlTranscript::new("summary-hint", &sessions).unwrap();
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 4;
+        run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "read a.txt",
+        )
+        .await
+        .expect("turn completes");
+
+        let requests = provider.requests.lock().unwrap();
+        let packet = |index: usize| -> String {
+            requests[index]
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .filter_map(|block| match block {
+                    crate::core::types::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let needle = "Your last step did not end with a <summary>";
+        assert!(packet(1).contains(needle), "{}", packet(1));
+        let hints = (0..requests.len())
+            .filter(|index| packet(*index).contains(needle))
+            .count();
+        assert_eq!(hints, 1, "the summary hint must be asked at most once");
     }
 }

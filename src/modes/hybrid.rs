@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::core::context::{BUDGET_DEGRADE_PERCENT, estimate_tokens};
+use crate::core::context::{BUDGET_DEGRADE_PERCENT, ContextSlice, estimate_tokens};
 use crate::core::events::{AgentEvent, EventSink};
 use crate::core::ledger::{StateLedger, VerifyStatus};
 use crate::core::transcript::JsonlTranscript;
@@ -18,6 +19,19 @@ use crate::tools::dispatcher::{ToolOutcome, ToolRegistry};
 use crate::tools::exec::{self, ExecOptions};
 
 pub const DEFAULT_EPOCH_PERCENT: u8 = 80;
+
+/// Default epoch threshold for AUTO. A small window fills up after one or two
+/// tool results, so a low threshold compacts on almost every step; a large
+/// window can afford the cache-friendly 50%.
+pub fn default_auto_epoch_percent(window: usize) -> u8 {
+    if window <= 8_000 {
+        80
+    } else if window <= 32_000 {
+        65
+    } else {
+        50
+    }
+}
 pub const DEFAULT_MAX_STEPS: usize = crate::modes::UNLIMITED_STEPS;
 /// AUTO keeps only this many head/tail lines from a tool result.
 const AUTO_TOOL_HEAD_LINES: usize = 12;
@@ -51,6 +65,28 @@ const MAX_VERIFY_REPAIRS: usize = 3;
 /// last compaction. Without it a small window compacts on almost every step
 /// and rewrites the cached prefix each time.
 const MIN_EXCHANGES_BETWEEN_COMPACTIONS: usize = 2;
+/// Even when the provider compacts server-side, the local tape is compacted
+/// once it reaches this share of the window.
+const NATIVE_HARD_CEILING_PERCENT: usize = 90;
+/// Cap for context pulled from memory at the start of a turn.
+const MAX_RETRIEVED_CHARS: usize = 6_000;
+/// Oracle escalations per turn after verify failures.
+const MAX_ORACLE_ESCALATIONS: usize = 2;
+
+fn epoch_hard_ceiling(window: usize) -> usize {
+    window.saturating_mul(NATIVE_HARD_CEILING_PERCENT) / 100
+}
+
+/// Whether this step may attempt a local compaction. With native compaction
+/// enabled we normally let the provider do it, but not past the hard ceiling.
+fn should_try_compaction(
+    use_native_compaction: bool,
+    at_hard_ceiling: bool,
+    exchanges_since_compaction: usize,
+) -> bool {
+    exchanges_since_compaction >= MIN_EXCHANGES_BETWEEN_COMPACTIONS
+        && (!use_native_compaction || at_hard_ceiling)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridConfig {
@@ -79,6 +115,50 @@ pub struct HybridConfig {
     /// Speak the text protocol instead of native tool calls (weak models and
     /// endpoints without tool schemas).
     pub schemaless: bool,
+    /// Oracle used to advise a repair epoch after verify failures.
+    pub oracle: Option<OracleHandle>,
+    /// Fresh reads carried from the other mode (stateless working set).
+    pub carried_reads: Vec<ContextSlice>,
+}
+
+/// Minimal async view of the Oracle so the modes can be tested with a fake.
+#[async_trait::async_trait]
+pub trait OracleAdvisor: Send + Sync {
+    async fn advise(&self, brief: &crate::oracle::OracleBrief) -> Option<String>;
+}
+
+#[async_trait::async_trait]
+impl OracleAdvisor for crate::oracle::OracleClient {
+    async fn advise(&self, brief: &crate::oracle::OracleBrief) -> Option<String> {
+        self.ask_blocking(brief).await.ok()
+    }
+}
+
+/// Config-friendly wrapper: `HybridConfig` derives `Debug`/`PartialEq`, which
+/// a bare trait object cannot provide.
+#[derive(Clone)]
+pub struct OracleHandle(Arc<dyn OracleAdvisor>);
+
+impl OracleHandle {
+    pub fn new(advisor: Arc<dyn OracleAdvisor>) -> Self {
+        Self(advisor)
+    }
+
+    pub async fn advise(&self, brief: &crate::oracle::OracleBrief) -> Option<String> {
+        self.0.advise(brief).await
+    }
+}
+
+impl std::fmt::Debug for OracleHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OracleHandle")
+    }
+}
+
+impl PartialEq for OracleHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl HybridConfig {
@@ -104,6 +184,8 @@ impl HybridConfig {
             // harness keeps its own threshold compaction by default.
             native_compaction: false,
             schemaless: false,
+            oracle: None,
+            carried_reads: Vec::new(),
         }
     }
 
@@ -307,6 +389,22 @@ pub async fn run_hybrid_loop(
     if carry_ledger {
         prompt_text = format!("{}\n\n{}", ledger.render_compact(), prompt);
     }
+    // Context carried from the other mode (stateless working set) and from
+    // episodic memory. Without this a mode switch lost everything but the
+    // ledger, and AUTO only ever wrote summaries to memory.
+    push_context_message(
+        &mut epoch,
+        "CARRIED CONTEXT (from the previous mode; still fresh, do not re-read):",
+        rendered_slices(config.carried_reads.iter(), MAX_RETRIEVED_CHARS),
+    );
+    if let Ok(store) = MemoryStore::open(&config.workspace_root) {
+        let retrieved = store.prefetch(prompt, 4);
+        push_context_message(
+            &mut epoch,
+            "RETRIEVED CONTEXT (from workspace memory; still verify before editing):",
+            rendered_slices(retrieved.iter(), MAX_RETRIEVED_CHARS),
+        );
+    }
     epoch.messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: prompt_text }],
@@ -323,6 +421,7 @@ pub async fn run_hybrid_loop(
     let mut stream_failures = 0usize;
     let mut verify_repairs = 0usize;
     let mut exchanges_since_compaction = MIN_EXCHANGES_BETWEEN_COMPACTIONS;
+    let mut oracle_escalations = 0usize;
     // Prompt-cache discipline: the system prompt and tool schemas are pinned
     // for the lifetime of a run, so every request in an epoch shares the same
     // cacheable prefix.
@@ -366,9 +465,16 @@ pub async fn run_hybrid_loop(
             own_history = false;
             fresh_epoch = true;
         }
+        let at_hard_ceiling = epoch_tokens(&epoch.messages)
+            + estimate_tokens(&header)
+            + estimate_tools_tokens(&tools)
+            >= epoch_hard_ceiling(window);
         if !fresh_epoch
-            && !use_native_compaction
-            && exchanges_since_compaction >= MIN_EXCHANGES_BETWEEN_COMPACTIONS
+            && should_try_compaction(
+                use_native_compaction,
+                at_hard_ceiling,
+                exchanges_since_compaction,
+            )
             && needs_compaction_calibrated(
                 &epoch,
                 &header,
@@ -402,7 +508,11 @@ pub async fn run_hybrid_loop(
                     sink,
                     config,
                     window,
-                    "Epoch threshold reached: starting a new epoch from the ledger",
+                    if use_native_compaction {
+                        "Native compaction did not shrink the local tape: starting a new epoch"
+                    } else {
+                        "Epoch threshold reached: starting a new epoch from the ledger"
+                    },
                 );
                 own_history = false;
                 fresh_epoch = true;
@@ -783,6 +893,27 @@ pub async fn run_hybrid_loop(
                     format!("verify gate: `{command}` failed"),
                     tail.clone(),
                 );
+                let mut oracle_note = None;
+                if let Some(advisor) = config.oracle.as_ref()
+                    && oracle_escalations < MAX_ORACLE_ESCALATIONS
+                {
+                    oracle_escalations += 1;
+                    let tried: Vec<String> = ledger
+                        .failed_attempts
+                        .iter()
+                        .map(|attempt| format!("{}: {}", attempt.summary, attempt.error_tail))
+                        .collect();
+                    let brief = crate::oracle::OracleBrief::new(
+                        crate::oracle::OracleTaskKind::Debug,
+                        &ledger.goal,
+                    )
+                    .with_error(tail.clone())
+                    .with_tried(tried);
+                    sink.emit(AgentEvent::StepError {
+                        message: "escalating to the Oracle with a compact brief".to_string(),
+                    });
+                    oracle_note = advisor.advise(&brief).await;
+                }
                 if verify_repairs < MAX_VERIFY_REPAIRS {
                     verify_repairs += 1;
                     verify_repaired = true;
@@ -802,6 +933,18 @@ pub async fn run_hybrid_loop(
                             "Repair after verify failure. The harness ran `{command}` (exit {exit_code}). Error tail:\n{tail}"
                         ),
                     );
+                    if let Some(note) = oracle_note {
+                        epoch.messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: format!(
+                                    "ORACLE ADVICE (independent model, no tools):\n{}",
+                                    note.trim()
+                                ),
+                            }],
+                            tool_calls: None,
+                        });
+                    }
                     own_history = false;
                     fresh_epoch = true;
                     exchanges_since_compaction = 0;
@@ -976,6 +1119,33 @@ pub async fn run_hybrid_loop(
             Ok(RunOutcome::Aborted { reason })
         }
     }
+}
+
+/// Render slices as compact context, stopping at `cap` bytes.
+fn rendered_slices<'a>(slices: impl Iterator<Item = &'a ContextSlice>, cap: usize) -> String {
+    let mut text = String::new();
+    for slice in slices {
+        let rendered = slice.render();
+        if text.len() + rendered.len() > cap {
+            break;
+        }
+        text.push_str(&rendered);
+        text.push_str("\n\n");
+    }
+    text
+}
+
+fn push_context_message(epoch: &mut Epoch, title: &str, body: String) {
+    if body.trim().is_empty() {
+        return;
+    }
+    epoch.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: format!("{title}\n{body}"),
+        }],
+        tool_calls: None,
+    });
 }
 
 pub fn epoch_tokens(epoch_messages: &[Message]) -> usize {
@@ -2450,12 +2620,14 @@ mod tests {
     }
     struct TextProvider {
         caps: crate::providers::ProviderCapabilities,
+        requests: std::sync::Mutex<Vec<ProviderRequest>>,
     }
 
     impl TextProvider {
         fn new() -> Self {
             Self {
                 caps: crate::providers::ProviderCapabilities::default(),
+                requests: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -2472,8 +2644,9 @@ mod tests {
 
         async fn stream(
             &self,
-            _req: ProviderRequest,
+            req: ProviderRequest,
         ) -> Result<crate::providers::ProviderStream, ProviderError> {
+            self.requests.lock().unwrap().push(req);
             let message = Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
@@ -2634,5 +2807,157 @@ mod tests {
         .await
         .expect("turn completes");
         assert_eq!(sink.sessions.lock().unwrap().as_slice(), ["auto"]);
+    }
+    #[test]
+    fn auto_epoch_default_scales_with_the_window() {
+        assert_eq!(default_auto_epoch_percent(4_000), 80);
+        assert_eq!(default_auto_epoch_percent(8_000), 80);
+        assert_eq!(default_auto_epoch_percent(8_192), 65);
+        assert_eq!(default_auto_epoch_percent(32_000), 65);
+        assert_eq!(default_auto_epoch_percent(32_768), 50);
+        assert_eq!(default_auto_epoch_percent(200_000), 50);
+    }
+    #[test]
+    fn local_compaction_yields_to_native_until_the_hard_ceiling() {
+        assert!(should_try_compaction(
+            false,
+            false,
+            MIN_EXCHANGES_BETWEEN_COMPACTIONS
+        ));
+        assert!(!should_try_compaction(
+            true,
+            false,
+            MIN_EXCHANGES_BETWEEN_COMPACTIONS
+        ));
+        assert!(should_try_compaction(
+            true,
+            true,
+            MIN_EXCHANGES_BETWEEN_COMPACTIONS
+        ));
+        assert!(!should_try_compaction(
+            false,
+            true,
+            MIN_EXCHANGES_BETWEEN_COMPACTIONS - 1
+        ));
+        assert_eq!(epoch_hard_ceiling(10_000), 9_000);
+    }
+    fn packet_text(request: &ProviderRequest) -> String {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn relevant_memory_is_retrieved_at_the_start_of_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("net.rs"),
+            "pub fn parse_response() -> u8 { 0 }\n",
+        )
+        .unwrap();
+        let mut store = MemoryStore::open(dir.path()).unwrap();
+        store.sync_workspace().unwrap();
+
+        let provider = TextProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("memory-read", dir.path()).unwrap();
+        let config = HybridConfig::new("m", dir.path()).with_max_steps(1);
+        let mut ledger = None;
+        run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "fix parse_response",
+            &mut ledger,
+        )
+        .await
+        .expect("turn completes");
+
+        let requests = provider.requests.lock().unwrap();
+        let first = packet_text(&requests[0]);
+        assert!(first.contains("RETRIEVED CONTEXT"), "{first}");
+        assert!(first.contains("net.rs"), "{first}");
+    }
+
+    struct FakeAdvisor;
+
+    #[async_trait::async_trait]
+    impl OracleAdvisor for FakeAdvisor {
+        async fn advise(&self, _brief: &crate::oracle::OracleBrief) -> Option<String> {
+            Some("ORACLE SAYS: look at the parser".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn oracle_advice_is_injected_into_the_repair_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = TextProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("oracle-repair", dir.path()).unwrap();
+        let mut config = HybridConfig::new("m", dir.path()).with_max_steps(6);
+        config.verify_cmd = Some("false".to_string());
+        config.oracle = Some(OracleHandle::new(Arc::new(FakeAdvisor)));
+        let mut ledger = None;
+        let outcome = run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+            &mut ledger,
+        )
+        .await
+        .expect("turn ends with a verify outcome");
+        assert!(matches!(outcome, RunOutcome::VerifyFailed { .. }));
+
+        let requests = provider.requests.lock().unwrap();
+        assert!(requests.len() >= 2, "{}", requests.len());
+        let second = packet_text(&requests[1]);
+        assert!(second.contains("ORACLE ADVICE"), "{second}");
+        assert!(second.contains("ORACLE SAYS"), "{second}");
+    }
+    #[tokio::test]
+    async fn carried_reads_from_the_other_mode_reach_the_first_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = TextProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("carried", dir.path()).unwrap();
+        let mut config = HybridConfig::new("m", dir.path()).with_max_steps(1);
+        config.carried_reads = vec![ContextSlice::RagNote {
+            source: "src/a.rs".to_string(),
+            relevance: 0.9,
+            text: "carried file body".to_string(),
+        }];
+        let mut ledger = None;
+        run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "continue",
+            &mut ledger,
+        )
+        .await
+        .expect("turn completes");
+
+        let requests = provider.requests.lock().unwrap();
+        let first = packet_text(&requests[0]);
+        assert!(first.contains("CARRIED CONTEXT"), "{first}");
+        assert!(first.contains("carried file body"), "{first}");
     }
 }

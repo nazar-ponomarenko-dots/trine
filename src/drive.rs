@@ -16,7 +16,8 @@ use crate::core::preferences::{PreferenceMode, Preferences};
 use crate::core::transcript::{JsonlTranscript, truncate_before_last_user};
 use crate::core::types::ProviderKind;
 use crate::modes::stateless::{
-    AutoPolicySignals, StatelessMemory, auto_stateless_policy, run_stateless_loop_with_memory,
+    StatelessMemory, StatelessPolicySignals, run_stateless_loop_with_memory,
+    stateless_profile_policy,
 };
 use crate::providers::{FallbackPool, LlmProvider, build_provider_with_key};
 use crate::tools::dispatcher::ToolRegistry;
@@ -318,7 +319,7 @@ fn stateless_choice(
     knobs: &TurnKnobs,
     model_class: Option<ModelClass>,
 ) -> (bool, bool, String) {
-    let policy = auto_stateless_policy(AutoPolicySignals {
+    let policy = stateless_profile_policy(StatelessPolicySignals {
         provider: provider_name,
         model,
         supports_native_tools: capabilities.supports_native_tools,
@@ -330,7 +331,7 @@ fn stateless_choice(
     let structured = knobs.structured.unwrap_or(policy.structured());
     let schemaless = knobs.schemaless.unwrap_or(policy.schemaless());
     let label = if knobs.structured.is_none() && knobs.schemaless.is_none() {
-        format!("stateless (auto: {})", policy.as_str())
+        format!("stateless (policy: {})", policy.as_str())
     } else {
         let profile = if schemaless {
             "text"
@@ -376,7 +377,6 @@ fn spawn_turn(
     provider_name: &str,
     sink: &Arc<DriveSink>,
     session_id: &str,
-    shared_ledger: Arc<tokio::sync::Mutex<Option<StateLedger>>>,
     stateless_memory: Arc<Mutex<StatelessMemory>>,
     last_failed: Arc<Mutex<Option<String>>>,
     text: &str,
@@ -408,7 +408,6 @@ fn spawn_turn(
             &turn_provider_name,
             turn_sink.as_ref(),
             &turn_session,
-            &shared_ledger,
             &stateless_memory,
             &turn_text,
             Some(subagent),
@@ -574,8 +573,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
     sink.notice("info", &format!("session {session_id}"));
     sink.send(json!({"type": "turbo", "on": turbo}));
     sink.send(json!({"type": "session", "mode": mode.as_str(), "model": model}));
-    let shared_ledger: Arc<tokio::sync::Mutex<Option<StateLedger>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
     let stateless_memory: Arc<Mutex<StatelessMemory>> =
         Arc::new(Mutex::new(StatelessMemory::default()));
     let last_failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -647,7 +644,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 &provider_name,
                 &sink,
                 &session_id,
-                shared_ledger.clone(),
                 stateless_memory.clone(),
                 last_failed.clone(),
                 &next,
@@ -802,7 +798,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 } else if git_ready {
                     match checkpoints.rollback_all(&options.workspace) {
                         Some(hash) => {
-                            shared_ledger.lock().await.take();
                             if let Ok(mut memory) = stateless_memory.lock() {
                                 memory.clear();
                             }
@@ -886,7 +881,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                     continue;
                 }
                 session_id = name;
-                shared_ledger.lock().await.take();
                 if let Ok(mut memory) = stateless_memory.lock() {
                     memory.clear();
                 }
@@ -1496,14 +1490,16 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                             } else {
                                 match mode {
                                     DriveMode::Hybrid | DriveMode::Auto => {
-                                        let has_state =
-                                            shared_ledger.lock().await.as_ref().is_some_and(
-                                                |ledger| {
+                                        let has_state = stateless_memory
+                                            .lock()
+                                            .map(|guard| {
+                                                guard.ledger.as_ref().is_some_and(|ledger| {
                                                     !ledger.confirmed_facts.is_empty()
                                                         || !ledger.touched_files.is_empty()
                                                         || !ledger.failed_attempts.is_empty()
-                                                },
-                                            );
+                                                })
+                                            })
+                                            .unwrap_or(false);
                                         if has_state {
                                             handoff_pending = true;
                                             sink.reset_epoch_steps();
@@ -1568,9 +1564,10 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                         }
                         ("context", _) => {
                             let ledger = match mode {
-                                DriveMode::Hybrid | DriveMode::Auto => {
-                                    shared_ledger.lock().await.clone()
-                                }
+                                DriveMode::Hybrid | DriveMode::Auto => stateless_memory
+                                    .lock()
+                                    .ok()
+                                    .and_then(|guard| guard.ledger.clone()),
                                 DriveMode::Stateless => stateless_memory
                                     .lock()
                                     .ok()
@@ -1788,7 +1785,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                     &provider_name,
                                     &sink,
                                     &session_id,
-                                    shared_ledger.clone(),
                                     stateless_memory.clone(),
                                     last_failed.clone(),
                                     &text,
@@ -1797,7 +1793,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                         }
                         ("clear", _) => {
                             queue.clear();
-                            shared_ledger.lock().await.take();
                             if let Ok(mut memory) = stateless_memory.lock() {
                                 memory.clear();
                             }
@@ -1845,7 +1840,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                         &provider_name,
                                         &sink,
                                         &session_id,
-                                        shared_ledger.clone(),
                                         stateless_memory.clone(),
                                         last_failed.clone(),
                                         &text,
@@ -1917,7 +1911,6 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                     &provider_name,
                     &sink,
                     &session_id,
-                    shared_ledger.clone(),
                     stateless_memory.clone(),
                     last_failed.clone(),
                     text,
@@ -1942,7 +1935,6 @@ async fn run_one_turn(
     provider_name: &str,
     sink: &DriveSink,
     session_id: &str,
-    shared_ledger: &Arc<tokio::sync::Mutex<Option<StateLedger>>>,
     stateless_memory: &Arc<Mutex<StatelessMemory>>,
     prompt: &str,
     subagent: Option<Arc<dyn crate::tools::dispatcher::SubagentRunner>>,
@@ -2067,29 +2059,50 @@ async fn run_one_turn(
             config.prune_tool_results = loaded.modes.hybrid.prune_tool_results;
             config.checkpoint_compaction = loaded.modes.hybrid.checkpoint_compaction;
             config.native_compaction = loaded.modes.hybrid.native_compaction;
+            config.oracle = options.oracle.clone().map(|client| {
+                crate::modes::hybrid::OracleHandle::new(
+                    client as Arc<dyn crate::modes::hybrid::OracleAdvisor>,
+                )
+            });
             config.schemaless = knobs
                 .schemaless
                 .unwrap_or(!provider.capabilities().supports_native_tools);
             let percent = knobs.epoch_percent.unwrap_or(if auto {
-                50
+                crate::modes::hybrid::default_auto_epoch_percent(
+                    provider.capabilities().max_context_tokens,
+                )
             } else {
                 crate::modes::hybrid::DEFAULT_EPOCH_PERCENT
             });
             config = config.with_epoch_percent(percent);
             config.system_prompt = Some(format!("{sys}{}", crate::modes::hybrid::HYBRID_SUFFIX));
             config.start_new_epoch = knobs.handoff;
-            let mut guard = shared_ledger.lock().await;
-            crate::modes::hybrid::run_hybrid_loop(
+            let (mut ledger, carried_reads) = {
+                let mut guard = stateless_memory.lock().unwrap_or_else(|e| e.into_inner());
+                let reads: Vec<crate::core::context::ContextSlice> = guard
+                    .working_set
+                    .iter()
+                    .chain(guard.recent_reads.iter())
+                    .take(6)
+                    .cloned()
+                    .collect();
+                (guard.ledger.take(), reads)
+            };
+            config.carried_reads = carried_reads;
+            let outcome = crate::modes::hybrid::run_hybrid_loop(
                 provider.as_ref(),
                 &registry,
                 sink,
                 &mut transcript,
                 &config,
                 prompt,
-                &mut guard,
+                &mut ledger,
             )
-            .await
-            .map_err(|e| e.to_string())
+            .await;
+            if let Ok(mut guard) = stateless_memory.lock() {
+                guard.ledger = ledger;
+            }
+            outcome.map_err(|e| e.to_string())
         }
     }
 }
@@ -3057,6 +3070,91 @@ mod tests {
         );
         writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
         loop_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drive_carries_state_from_stateless_to_auto() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "let timeout = 5;\n").unwrap();
+        let (client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(65536);
+        let (sink, rx) = DriveSink::channel();
+        sink.attach(rx, server_out);
+
+        let read_turn = Message {
+            role: Role::Assistant,
+            content: vec![],
+            tool_calls: Some(vec![crate::core::types::ToolCall {
+                id: "call_read".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+                raw_arguments: None,
+                thought_signature: None,
+            }]),
+        };
+        let provider = Arc::new(ScriptedMockProvider::new(vec![
+            read_turn,
+            assistant_text("the timeout lives in a.txt"),
+            assistant_text("continued in auto"),
+        ]));
+        let provider_dyn: Arc<dyn LlmProvider> = provider.clone();
+        let _env = crate::core::config::test_env_lock().lock().await;
+        let mut opts = test_options(dir.path().to_path_buf());
+        opts.mode = DriveMode::Stateless;
+        opts.turbo = true;
+        let loop_task = tokio::spawn(drive_loop(
+            BufReader::new(server_in),
+            sink,
+            opts,
+            provider_dyn,
+            Vec::new(),
+        ));
+
+        let mut writer = client_in;
+        let mut lines = BufReader::new(client_out).lines();
+        writer
+            .write_all("{\"type\":\"prompt\",\"text\":\"look at a.txt\"}\n".as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("stateless turn finishes");
+        writer
+            .write_all("{\"type\":\"prompt\",\"text\":\"/mode auto\"}\n".as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "mode_changed")
+            .await
+            .expect("mode switches to auto");
+        writer
+            .write_all("{\"type\":\"prompt\",\"text\":\"continue\"}\n".as_bytes())
+            .await
+            .unwrap();
+        read_until(&mut lines, |v| v["type"] == "turn_done")
+            .await
+            .expect("auto turn finishes");
+        writer.write_all(b"{\"type\":\"quit\"}\n").await.unwrap();
+        loop_task.await.unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        let last = requests.last().expect("auto turn request");
+        let packet = last
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            packet.contains("CARRIED CONTEXT"),
+            "auto must inherit the stateless working set: {packet}"
+        );
+        assert!(
+            packet.contains("a.txt"),
+            "auto must inherit the stateless ledger/reads: {packet}"
+        );
     }
 
     #[tokio::test]
