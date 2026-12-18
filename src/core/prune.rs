@@ -76,16 +76,6 @@ impl PrunePolicy {
         self.minimum_reclaim = minimum_reclaim;
         self
     }
-
-    pub fn with_keep_recent(mut self, keep_recent: usize) -> Self {
-        self.keep_recent = keep_recent;
-        self
-    }
-
-    pub fn with_start_percent(mut self, start_percent: usize) -> Self {
-        self.start_percent = start_percent.clamp(1, 100);
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -54,16 +54,6 @@ impl McpServerConfig {
         }
     }
 
-    pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.args = args.into_iter().map(Into::into).collect();
-        self
-    }
-
-    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.insert(key.into(), value.into());
-        self
-    }
-
     pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(key.into(), value.into());
         self
@@ -90,10 +80,6 @@ impl McpStatus {
             McpStatus::Ready => "ready",
             McpStatus::Failed(_) => "failed",
         }
-    }
-
-    pub fn is_ready(&self) -> bool {
-        matches!(self, McpStatus::Ready)
     }
 }
 

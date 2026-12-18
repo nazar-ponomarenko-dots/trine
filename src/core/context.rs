@@ -622,11 +622,6 @@ impl ContextAssembler {
         Self { budget }
     }
 
-    pub fn with_budget(mut self, budget: BudgetProfile) -> Self {
-        self.budget = budget;
-        self
-    }
-
     pub fn token_budget(&self) -> usize {
         self.budget.token_budget()
     }

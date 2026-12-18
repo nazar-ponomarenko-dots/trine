@@ -24,9 +24,7 @@ use futures_util::stream::BoxStream;
 
 use crate::core::config::ProviderConfig;
 use crate::core::context::BudgetProfile;
-use crate::core::types::{
-    Message, ProviderError, ProviderErrorKind, StopReason, ToolDefinition, Usage,
-};
+use crate::core::types::{Message, ProviderError, StopReason, ToolDefinition, Usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningDialect {
@@ -276,16 +274,6 @@ pub(crate) async fn next_chunk(
         Ok(None) => ChunkOutcome::Eof,
         Ok(Some(Ok(chunk))) => ChunkOutcome::Data(chunk),
         Ok(Some(Err(e))) => ChunkOutcome::Error(e.to_string()),
-    }
-}
-
-pub fn classify_status(status: u16) -> ProviderErrorKind {
-    match status {
-        401 | 403 => ProviderErrorKind::AuthFailed,
-        400 | 404 | 405 | 409 | 415 | 422 => ProviderErrorKind::InvalidRequest,
-        429 => ProviderErrorKind::RateLimited,
-        500..=599 => ProviderErrorKind::Overloaded,
-        _ => ProviderErrorKind::TransportBroken,
     }
 }
 

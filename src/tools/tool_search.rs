@@ -19,7 +19,6 @@ const PRIMARY_WEIGHT: f64 = 3.0;
 /// Secondary evidence only counts for query words this long (bytes).
 const MIN_SECONDARY_TOKEN_BYTES: usize = 4;
 const EXACT_IDENTITY_BOOST: f64 = 10.0;
-pub const DEFAULT_LIMIT: usize = 5;
 pub const MAX_LIMIT: usize = 20;
 
 #[derive(Debug, Clone)]

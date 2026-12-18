@@ -10,7 +10,6 @@
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -414,25 +413,6 @@ fn push_context(report: &mut HookReport, text: &str) {
     }
     let text: String = text.chars().take(MAX_CONTEXT_CHARS).collect();
     report.context.push(text);
-}
-
-/// Convenience for callers that only need the hook notices rendered.
-pub fn render_notices(notes: &[String]) -> Option<String> {
-    if notes.is_empty() {
-        None
-    } else {
-        Some(notes.join("\n"))
-    }
-}
-
-/// Expand `~` and environment variables in a configured hook path.
-pub fn expand_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
 }
 
 #[cfg(test)]

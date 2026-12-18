@@ -106,16 +106,6 @@ impl FallbackPool {
         *self.inner.sink.lock().expect("pool sink poisoned") = Some(sink);
     }
 
-    pub fn provider_ids(&self) -> Vec<String> {
-        self.inner
-            .entries
-            .lock()
-            .expect("pool entries poisoned")
-            .iter()
-            .map(|entry| entry.provider.id().to_string())
-            .collect()
-    }
-
     pub fn active_id(&self) -> String {
         let entries = self.inner.entries.lock().expect("pool entries poisoned");
         let index = self.inner.active.load(Ordering::Relaxed) % entries.len();

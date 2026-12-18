@@ -52,11 +52,6 @@ impl MetricsEventSink {
         }
     }
 
-    pub fn with_forward(mut self, inner: Arc<dyn EventSink>) -> Self {
-        self.inner = Some(inner);
-        self
-    }
-
     pub fn snapshot(&self) -> RunMetrics {
         self.state
             .lock()
