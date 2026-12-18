@@ -1,6 +1,6 @@
-//! MCP registry backed by `lts-core` (pure Rust).
+//! MCP registry backed by `core` (pure Rust).
 //!
-//! `lts-core` owns configuration, transports (stdio child processes and
+//! `core` owns configuration, transports (stdio child processes and
 //! Streamable HTTP), initialization and tool calls. This module keeps trine's
 //! public surface - prefixed `mcp__<server>__<tool>` names, deferred catalog
 //! support, per-server statuses, allow/deny lists - and converts between JSON
@@ -10,19 +10,19 @@ use serde_json::Value;
 
 use crate::core::types::ToolDefinition;
 
-pub use lts_core::mcp::{
+pub use trine_core::mcp::{
     MAX_CONNECT_ATTEMPTS, McpServerConfig, McpServerStatus, McpStatus, OAuthRefresh, prefixed_name,
 };
 
 /// trine's MCP facade over the frozen pure-Rust implementation.
 pub struct McpManager {
-    inner: lts_core::mcp::McpManager,
+    inner: trine_core::mcp::McpManager,
     definitions: Vec<ToolDefinition>,
 }
 
 impl McpManager {
     pub async fn connect_all(configs: Vec<McpServerConfig>) -> Self {
-        let inner = lts_core::mcp::McpManager::connect_all(configs).await;
+        let inner = trine_core::mcp::McpManager::connect_all(configs).await;
         let mut manager = Self {
             inner,
             definitions: Vec::new(),

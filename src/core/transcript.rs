@@ -1,7 +1,7 @@
-//! JSONL session transcript and replay, backed by `lts-core`.
+//! JSONL session transcript and replay, backed by `core`.
 //!
 //! The on-disk format, parsing, truncation and replay budget live in
-//! `lts-core/src/transcript.rs`; this module keeps trine's public API and
+//! `core/src/transcript.rs`; this module keeps trine's public API and
 //! converts entries into `Message`/`Usage`.
 
 use std::path::Path;
@@ -21,8 +21,8 @@ pub struct TranscriptEntry {
     pub usage: Option<Usage>,
 }
 
-fn to_lts_usage(usage: &Usage) -> lts_core::types::Usage {
-    lts_core::types::Usage {
+fn to_lts_usage(usage: &Usage) -> trine_core::types::Usage {
+    trine_core::types::Usage {
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,
         cache_write_tokens: usage.cache_write_tokens,
@@ -31,7 +31,7 @@ fn to_lts_usage(usage: &Usage) -> lts_core::types::Usage {
     }
 }
 
-fn from_lts_usage(usage: lts_core::types::Usage) -> Usage {
+fn from_lts_usage(usage: trine_core::types::Usage) -> Usage {
     Usage {
         input_tokens: usage.input_tokens,
         cached_input_tokens: usage.cached_input_tokens,
@@ -42,14 +42,14 @@ fn from_lts_usage(usage: lts_core::types::Usage) -> Usage {
 }
 
 pub struct TranscriptLogger {
-    inner: lts_core::transcript::TranscriptLogger,
+    inner: trine_core::transcript::TranscriptLogger,
 }
 
 pub type JsonlTranscript = TranscriptLogger;
 
 impl TranscriptLogger {
     pub fn new(session_id: &str, dir: &Path) -> Result<Self, std::io::Error> {
-        let inner = lts_core::transcript::TranscriptLogger::new(session_id, dir)?;
+        let inner = trine_core::transcript::TranscriptLogger::new(session_id, dir)?;
         Ok(Self { inner })
     }
 
@@ -82,11 +82,11 @@ impl TranscriptLogger {
 }
 
 pub fn truncate_before_last_user(path: &Path) -> std::io::Result<usize> {
-    lts_core::transcript::truncate_before_last_user(path)
+    trine_core::transcript::truncate_before_last_user(path)
 }
 
 pub fn replay_history(path: &Path, max_chars: usize) -> Vec<Message> {
-    lts_core::transcript::replay_history(path, max_chars)
+    trine_core::transcript::replay_history(path, max_chars)
         .into_iter()
         .map(|message| Message {
             role: if message.role == "user" {

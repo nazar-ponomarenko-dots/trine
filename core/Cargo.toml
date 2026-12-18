@@ -1,8 +1,8 @@
 [package]
-name = "lts-core"
+name = "trine-core"
 version = "0.1.0"
 edition = "2024"
-description = "Frozen pure-Rust backend for trine (LTS line)"
+description = "Pure-Rust core engine for trine"
 license = "MIT"
 
 [dependencies]

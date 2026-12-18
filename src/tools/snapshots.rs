@@ -1,3 +1,3 @@
-//! Per-step file snapshots for atomic rollback, backed by `lts-core`.
+//! Per-step file snapshots for atomic rollback, backed by `core`.
 
-pub use lts_core::snapshot::{SnapshotError, SnapshotStore};
+pub use trine_core::snapshot::{SnapshotError, SnapshotStore};

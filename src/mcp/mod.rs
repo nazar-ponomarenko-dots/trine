@@ -1,4 +1,4 @@
-//! MCP registry backed by the frozen pure-Rust backend (`lts-core`): server
+//! MCP registry backed by the frozen pure-Rust backend (`core`): server
 //! config, transports (stdio and Streamable HTTP), initialization and tool
 //! calls live there; this module keeps trine's prefixed tool surface.
 

@@ -8,14 +8,27 @@ Compact Rust AI coding harness with a CLI, an optional Bun/OpenTUI frontend, and
 > keys, tool schemas, event protocol and on-disk formats change without notice;
 > pin a commit if you need reproducible behaviour.
 >
-> **Direction.** Stability first. The runtime is pure Rust on the frozen
-> **LTS** backend in `lts-core/`; the experimental C core from Colosseum was
-> removed. New work is maintenance and correctness, not a moving target.
+> **Direction.** Stability first. The runtime is pure Rust: a small core
+> engine in `core/` and the shell in `src/`. The experimental C core from
+> Colosseum was removed. New work is maintenance and correctness, not a
+> moving target.
 >
 > **Provenance.** `trine` is written entirely by a neural network (an AI coding
 > agent). It is inspired by **Colosseum**, **fx**, **crush**, **oh-my-pi**
 > (`omp`), **pi**, **openclaude** and **openclaw**, with the TUI/UX lineage from
 > **opencode**.
+
+---
+
+## Architecture: core vs shell
+
+| Layer | Location | Owns | Must not contain |
+|---|---|---|---|
+| **Core** | `core/` (crate `trine-core`) | exact file IO, path resolution, process execution, MCP client, transcript/replay, snapshots, hashline hashing | CLI, TUI, prompts, agent modes, provider policy |
+| **Shell** | `src/` (binary/library `trine`) | CLI, drive, modes (`basic/stateless/hybrid/auto`), tools/dispatcher, hooks, skills, provider adapters, memory | its own duplicate of a core primitive |
+
+The shell calls the core through `trine_core::…`. If a primitive is needed by
+both, it belongs in `core/`, not copied into the shell.
 
 ---
 
@@ -90,7 +103,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 ### UI (`tui/`, `src/drive.rs`)
 
 - **Classic CLI** (`trine cli`): a plain line-oriented terminal UI with no full-screen alternate buffer and no mouse handling. It prints the version banner, streams assistant text, shows one line per tool call, asks approvals on stdin, and hides all thinking; `<summary>` blocks are hidden unless `--summary` (or `/summary on`) is set. It runs the same drive engine as the TUI, so modes, sessions and tools behave identically.
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text, thinking and tool activity folded into collapsible process blocks (the block title is the model's `<summary>`, or `working…`; click or press enter to expand), live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/providers`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/redo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). `/providers` (and picking a provider in `/models`) opens a provider menu: switch, edit base url / key / default model / model list. The add-provider form offers templates for the common providers and accepts pasted keys and urls (`ctrl+shift+v`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. It is the only interactive UI; `trine tui` requires Bun and `tui/node_modules`.
+- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text, thinking and tool activity folded into collapsible process blocks (the block title is the model's `<summary>`, or `working…`; click or press enter to expand), live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/providers`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/redo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). `/providers` (and picking a provider in `/models`) opens a provider menu: switch, edit base url / key / default model / model list. The add-provider form offers templates for the common providers and accepts pasted keys and urls (`ctrl+shift+v`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. The TUI is the full-screen UI (`trine tui`, requires Bun and `tui/node_modules`); `trine cli` is the line-oriented alternative.
 - **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
 
 ---
@@ -99,10 +112,12 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 ```text
 trine/
-├── src/
+├── core/              # core engine (crate `trine-core`): fs, exec, MCP,
+│                      # transcript, snapshot, hashline; no CLI, no UI, no modes
+├── src/               # shell: CLI, TUI bridge, drive, modes, tools, hooks, skills
 │   ├── main.rs        # CLI entry point
 │   ├── lib.rs         # library API + module declarations
-│   ├── core/          # types, StateLedger, StepPacket, config, events, transcripts, git
+│   ├── core/          # shell-side shared primitives (types, ledger, config, events)
 │   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, ModelPool, text protocol
 │   ├── tools/         # read, hashline edit, write, glob, grep, bash, todo, snapshots
 │   ├── memory/        # tree-sitter AST index + SQLite FTS5 memory (feature: memory)
@@ -110,7 +125,6 @@ trine/
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
 │   └── drive.rs       # headless JSON bridge (core ⇄ UI)
-├── lts-core/          # frozen pure-Rust backend (fs, exec, MCP, transcript, …)
 ├── tui/               # Bun + @opentui/core frontend
 ├── tests/             # integration tests (offline mock SSE server)
 └── scripts/           # install script

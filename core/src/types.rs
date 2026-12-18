@@ -1,4 +1,4 @@
-//! Shared value types for the LTS backend.
+//! Shared value types for the core engine.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolDefinition {

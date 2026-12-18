@@ -65,15 +65,15 @@ impl ExecOutput {
     }
 }
 
-/// Run a shell command through the LTS backend (`lts-core::exec`):
+/// Run a shell command through the core engine (`trine_core::exec`):
 /// isolated process group, idle/hard timeouts, tree kill, output capture.
 pub async fn run(command: &str, opts: &ExecOptions) -> Result<ExecOutput, ExecError> {
-    let options = lts_core::exec::ExecOptions {
+    let options = trine_core::exec::ExecOptions {
         idle_timeout: opts.idle_timeout,
         hard_timeout: opts.hard_timeout,
         artifact_dir: opts.artifact_dir.clone(),
     };
-    let out = lts_core::exec::run(command, &options)
+    let out = trine_core::exec::run(command, &options)
         .await
         .map_err(|error| ExecError::Spawn {
             source: std::io::Error::other(error.to_string()),
@@ -91,7 +91,7 @@ pub async fn run(command: &str, opts: &ExecOptions) -> Result<ExecOutput, ExecEr
 
 /// Remove ANSI CSI escapes.
 pub fn strip_ansi(text: &str) -> String {
-    lts_core::exec::strip_ansi(text)
+    trine_core::exec::strip_ansi(text)
 }
 
 /// Spill any bulky tool result to the artifact directory and return a

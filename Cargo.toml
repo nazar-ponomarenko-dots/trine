@@ -44,9 +44,9 @@ globset = "0.4"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Наш замороженный чистый Rust-бэкенд (LTS).
-[dependencies.lts-core]
-path = "lts-core"
+# Наше чистое Rust-ядро (движок).
+[dependencies.trine-core]
+path = "core"
 
 # Опциональные зависимости для Срезов 3-4
 [dependencies.rusqlite]

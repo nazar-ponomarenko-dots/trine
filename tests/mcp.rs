@@ -1,4 +1,4 @@
-//! End-to-end MCP tests through the pure-Rust LTS backend (`lts-core`):
+//! End-to-end MCP tests through the pure-Rust core engine (`core`):
 //! stdio discovery, pagination, calls, allow/deny and failure isolation.
 
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ done
 }
 
 #[tokio::test]
-async fn stdio_server_is_discovered_and_called_through_lts_core() {
+async fn stdio_server_is_discovered_and_called_through_core() {
     let dir = tempfile::tempdir().unwrap();
     let command = fake_server_script(dir.path());
     let manager = McpManager::connect_all(vec![McpServerConfig::stdio("fake", command)]).await;

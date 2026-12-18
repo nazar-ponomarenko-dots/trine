@@ -1,17 +1,23 @@
-# lts-core
+# core
 
-Frozen pure-Rust backend for trine. No C, no FFI.
+Pure-Rust core engine for trine (crate `trine-core`). No C, no FFI.
 
-It is the only runtime backend:
+The shell (`src/`, crate `trine`) depends on it:
+
+```toml
+[dependencies.trine-core]
+path = "core"
+```
+
+Build and test it on its own:
 
 ```sh
-cargo build                 # default (memory feature)
-cargo build --no-default-features
+cargo test --manifest-path core/Cargo.toml
 ```
 
 ## Contract
 
-lts-core mirrors the subset of the C core that trine calls:
+The core owns the primitives the shell calls:
 
 | Module | Used for |
 |---|---|
@@ -24,9 +30,9 @@ lts-core mirrors the subset of the C core that trine calls:
 
 ## Maintenance policy
 
-This line is **frozen**: it receives security and correctness fixes only, no
-new features and no structural changes. If a fix is needed, keep it minimal
-and add a regression test.
+Keep the core small and primitive: no product policy, no prompts, no UI. A
+new primitive needs a test here; shell behaviour stays in the shell. The core
+is expected to change rarely and carefully, not to grow a second harness.
 
 ## Known differences
 

@@ -108,8 +108,8 @@ pub enum HashlineError {
 }
 
 pub fn compute_line_hash(content: &str, line_number: usize) -> String {
-    // The hash lives in the LTS backend (`lts-core/src/hashline.rs`).
-    lts_core::hashline::compute_line_hash(content, line_number)
+    // The hash lives in the core engine (`core/src/hashline.rs`).
+    trine_core::hashline::compute_line_hash(content, line_number)
 }
 
 pub fn format_line(line_number: usize, content: &str) -> String {

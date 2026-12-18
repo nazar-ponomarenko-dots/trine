@@ -45,12 +45,12 @@ fn io_err(path: &str, source: std::io::Error) -> FsError {
 }
 
 pub fn resolve_workspace_path(root: &Path, user_path: &str) -> Result<PathBuf, FsError> {
-    match lts_core::fs::resolve_workspace_path(root, user_path) {
+    match trine_core::fs::resolve_workspace_path(root, user_path) {
         Ok(path) => Ok(path),
-        Err(lts_core::fs::FsError::PathEscape(_)) => {
+        Err(trine_core::fs::FsError::PathEscape(_)) => {
             Err(FsError::PathEscape(user_path.to_string()))
         }
-        Err(lts_core::fs::FsError::Io { source, .. }) => {
+        Err(trine_core::fs::FsError::Io { source, .. }) => {
             Err(io_err(&root.display().to_string(), source))
         }
     }
@@ -202,7 +202,7 @@ impl FsTools {
     ) -> Result<ReadOutput, FsError> {
         let path = self.resolve(user_path)?;
         let rel = self.rel(&path);
-        let text = lts_core::fs::read_text(&path)
+        let text = trine_core::fs::read_text(&path)
             .map_err(|_| FsError::BinaryOrNonUtf8File(rel.clone()))?;
         if crate::tools::hashline::is_binary(text.as_bytes()) {
             return Err(FsError::BinaryOrNonUtf8File(rel));
@@ -264,7 +264,7 @@ impl FsTools {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| io_err(&rel, source))?;
         }
-        lts_core::fs::write_text(&path, content).map_err(|source| io_err(&rel, source))?;
+        trine_core::fs::write_text(&path, content).map_err(|source| io_err(&rel, source))?;
         self.seen.invalidate(&rel);
         Ok(format!("Wrote {} ({} bytes).", rel, content.len()))
     }
