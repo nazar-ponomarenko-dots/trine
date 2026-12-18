@@ -1351,6 +1351,8 @@ function closeBlock(): void {
   openBlock = null
   if (!block || !block.block) return
   block.block.done = true
+  // No <summary> arrived: do not leave a finished block titled "working…".
+  if (block.block.title === "working…") block.block.title = "done"
   refreshBlockLine(block)
 }
 
@@ -1486,6 +1488,9 @@ function compactVisibleHistory(): void {
 
 /** Called at the end of a turn: remember its summary and roll the window. */
 export function finishTurn(): void {
+  if (!currentTurnAnswer.trim() && !pendingSummary) {
+    renderNotice("warn", "the model ended without visible answer text")
+  }
   if (currentTurn > 0) {
     const fallback = currentTurnAnswer.replace(/\s+/g, " ").trim().slice(0, 160)
     const summary = pendingSummary || fallback

@@ -42,6 +42,25 @@ describe("summary filter", () => {
     expect(titles).toEqual([])
   })
 
+  test("a stray close tag is dropped", () => {
+    const filter = createSummaryFilter(() => {})
+    expect(filter.feed("answer </summary>")).toBe("answer ")
+  })
+
+  test("a mismatched close tag still ends the summary", () => {
+    const titles: string[] = []
+    const filter = createSummaryFilter((text) => titles.push(text))
+    expect(filter.feed("<summary>did it</trine_summary>ok")).toBe("ok")
+    expect(titles).toEqual(["did it"])
+  })
+
+  test("flush returns an unclosed summary body instead of losing it", () => {
+    const filter = createSummaryFilter(() => {})
+    expect(filter.feed("<summary>half")).toBe("")
+    expect(filter.flush()).toBe("half")
+    expect(filter.collecting).toBe(false)
+  })
+
   test("a bare partial open tag is held, not shown", () => {
     const filter = createSummaryFilter(() => {})
     expect(filter.feed("<summ")).toBe("")

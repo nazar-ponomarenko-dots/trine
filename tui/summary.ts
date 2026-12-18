@@ -2,16 +2,15 @@
 // removed from the visible answer and their content titles the process block.
 
 const OPEN_TAGS = ["<summary>", "<trine_summary>"]
-const CLOSE_TAGS: Record<string, string> = {
-  "<summary>": "</summary>",
-  "<trine_summary>": "</trine_summary>",
-}
+const CLOSE_TAGS = ["</summary>", "</trine_summary>"]
 
 export interface SummaryFilter {
   /** Feed a text delta; returns the text that should be shown in the chat. */
   feed(input: string): string
   /** True while a summary is being collected across deltas. */
   readonly collecting: boolean
+  /** End of turn: return an unclosed summary body as visible text. */
+  flush(): string
   reset(): void
 }
 
@@ -38,7 +37,6 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
   let buffer = ""
   let content = ""
   let inSummary = false
-  let closeTag = "</summary>"
 
   const findOpen = (value: string): { index: number; tag: string } | null => {
     let best: { index: number; tag: string } | null = null
@@ -63,10 +61,25 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
   }
 
   const partialCloseSuffix = (value: string): string => {
-    for (let len = Math.min(closeTag.length - 1, value.length); len > 0; len--) {
-      if (value.endsWith(closeTag.slice(0, len))) return value.slice(value.length - len)
+    let longest = 0
+    for (const tag of CLOSE_TAGS) {
+      for (let len = Math.min(tag.length - 1, value.length); len > 0; len--) {
+        if (value.endsWith(tag.slice(0, len))) {
+          longest = Math.max(longest, len)
+          break
+        }
+      }
     }
-    return ""
+    return value.slice(value.length - longest)
+  }
+
+  const findClose = (value: string): { index: number; length: number } | null => {
+    let best: { index: number; length: number } | null = null
+    for (const tag of CLOSE_TAGS) {
+      const index = value.indexOf(tag)
+      if (index >= 0 && (!best || index < best.index)) best = { index, length: tag.length }
+    }
+    return best
   }
 
   const feed = (input: string): string => {
@@ -77,7 +90,11 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
         const found = findOpen(buffer)
         if (!found) {
           const keep = partialOpenSuffix(buffer)
-          out += buffer.slice(0, buffer.length - keep.length)
+          // A close tag with no open tag (the model split its summary across
+          // thinking and answer streams) must never leak into the chat.
+          out += buffer
+            .slice(0, buffer.length - keep.length)
+            .replace(/<\/(?:summary|trine_summary)>/gi, "")
           buffer = keep
           break
         }
@@ -85,17 +102,16 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
         // Drop the opening tag itself: only its content becomes the title.
         buffer = buffer.slice(found.index + found.tag.length)
         inSummary = true
-        closeTag = CLOSE_TAGS[found.tag]
       } else {
-        const closeIdx = buffer.indexOf(closeTag)
-        if (closeIdx < 0) {
+        const close = findClose(buffer)
+        if (!close) {
           const keep = partialCloseSuffix(buffer)
           content += buffer.slice(0, buffer.length - keep.length)
           buffer = keep
           break
         }
-        content += buffer.slice(0, closeIdx)
-        buffer = buffer.slice(closeIdx + closeTag.length)
+        content += buffer.slice(0, close.index)
+        buffer = buffer.slice(close.index + close.length)
         inSummary = false
         const finished = content
         content = ""
@@ -110,11 +126,21 @@ export function createSummaryFilter(onSummary: (text: string) => void): SummaryF
     get collecting() {
       return inSummary
     },
+    flush() {
+      if (!inSummary) {
+        buffer = ""
+        return ""
+      }
+      const rest = content + buffer
+      content = ""
+      buffer = ""
+      inSummary = false
+      return rest
+    },
     reset() {
       buffer = ""
       content = ""
       inSummary = false
-      closeTag = "</summary>"
     },
   }
 }

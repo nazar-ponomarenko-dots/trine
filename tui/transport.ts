@@ -34,8 +34,11 @@ export function send(value: Record<string, unknown>): void {
   socket?.write(JSON.stringify(value) + "\n")
 }
 
-// The summary is not chat text: it titles the current process block.
+// The summary is not chat text: it titles the current process block. The
+// thinking stream gets its own filter so a summary split across thinking and
+// answer cannot leak a stray tag or swallow the rest of the reply.
 const summaryFilter = createSummaryFilter((text) => applyBlockSummary(text))
+const thinkingSummaryFilter = createSummaryFilter((text) => applyBlockSummary(text))
 
 type Handler = (event: Record<string, any>) => void
 
@@ -81,7 +84,8 @@ const handlers: Record<string, Handler> = {
   },
   thinking(event) {
     if (!thinkingVisible.value) return
-    appendDelta(chat.thinking, String(event.text ?? ""), C.muted, "thinking")
+    const filtered = thinkingSummaryFilter.feed(String(event.text ?? ""))
+    if (filtered) appendDelta(chat.thinking, filtered, C.muted, "thinking")
   },
   tool_started(event) {
     addToolStart({ name: String(event.name ?? ""), summary: String(event.summary ?? "") })
@@ -111,6 +115,7 @@ const handlers: Record<string, Handler> = {
   },
   rolled_back(event) {
     summaryFilter.reset()
+    thinkingSummaryFilter.reset()
     rolledBack(String(event.hash ?? "") || undefined)
   },
   reverted_all(event) {
@@ -156,7 +161,11 @@ const handlers: Record<string, Handler> = {
     setBusy(true)
   },
   turn_done() {
+    // An unclosed <summary> would otherwise lose the text that followed it.
+    const rest = summaryFilter.flush()
+    if (rest) appendDelta(chat.answer, rest, C.text, "answer")
     summaryFilter.reset()
+    thinkingSummaryFilter.reset()
     restyleAnswerFences()
     renderTurnFooter()
     finalizeDeltas()
