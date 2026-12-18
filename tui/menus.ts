@@ -792,15 +792,11 @@ function currentEpochPercent(): number {
 function settingsEngineItems(): MenuItem[] {
   const dot = (on: boolean) => (on ? "●" : "○")
   const items: MenuItem[] = []
-  for (const value of ["basic", "stateless", "hybrid", "auto"] as const) {
+  for (const value of ["stateless", "auto"] as const) {
     const desc =
-      value === "basic"
-        ? "baseline loop (reference mode)"
-        : value === "stateless"
-          ? "one-shot steps, structured pipeline"
-          : value === "hybrid"
-            ? "warm transcript + epochs + compaction"
-            : "self-summarizing hybrid · delegates to subagents"
+      value === "stateless"
+        ? "one-shot steps, structured pipeline"
+        : "self-summarizing epochs · delegates to subagents"
     items.push({
       name: `${dot(status.mode === value)} mode: ${value}`,
       description: desc,
@@ -811,11 +807,13 @@ function settingsEngineItems(): MenuItem[] {
       },
     })
   }
-  items.push({
-    name: "◆ structured gate",
-    description: "stateless plan/verify gate · auto by model, enter toggles",
-    run: () => send({ type: "prompt", text: "/structured" }),
-  })
+  if (status.mode === "stateless") {
+    items.push({
+      name: "◆ structured gate",
+      description: "stateless plan/verify gate · auto by model, enter toggles",
+      run: () => send({ type: "prompt", text: "/structured" }),
+    })
+  }
   items.push({
     name: `${dot(status.plan)} plan mode`,
     description: "read-only turns: present a plan, edit/write blocked",
@@ -831,25 +829,27 @@ function settingsEngineItems(): MenuItem[] {
 function settingsContextItems(): MenuItem[] {
   const epoch = currentEpochPercent()
   const nextEpoch = EPOCH_PRESETS[(EPOCH_PRESETS.indexOf(epoch) + 1) % EPOCH_PRESETS.length]
-  return [
-    {
+  const items: MenuItem[] = []
+  if (status.mode === "auto" || status.mode === "hybrid") {
+    items.push({
       name: `◆ epoch threshold: ${epoch}%`,
       description: `reset the warm epoch earlier · enter → ${nextEpoch}%`,
       run: () => {
-        const label = status.profile || "hybrid"
+        const label = status.profile || "auto"
         status.profile = /\(\d+%\)/.test(label)
           ? label.replace(/\(\d+%\)/, `(${nextEpoch}%)`)
-          : `hybrid (${nextEpoch}%)`
+          : `auto (${nextEpoch}%)`
         send({ type: "prompt", text: `/epoch ${nextEpoch}` })
         refreshSettings()
       },
-    },
-    {
-      name: "◆ compact context now",
-      description: "handoff: keep the state ledger, drop ephemeral noise",
-      run: () => send({ type: "prompt", text: "/handoff" }),
-    },
-  ]
+    })
+  }
+  items.push({
+    name: "◆ compact context now",
+    description: "handoff: keep the state ledger, drop ephemeral noise",
+    run: () => send({ type: "prompt", text: "/handoff" }),
+  })
+  return items
 }
 
 function settingsApprovalsItems(): MenuItem[] {

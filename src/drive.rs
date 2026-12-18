@@ -1420,7 +1420,10 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                 }
                                 sink.send(json!({"type": "mode_changed", "mode": mode.as_str()}));
                             } else {
-                                sink.notice("error", "unknown mode (basic|stateless|hybrid)");
+                                sink.notice(
+                                    "error",
+                                    "unknown mode (stateless|auto; basic/hybrid are internal)",
+                                );
                             }
                         }
                         ("structured", _) => {

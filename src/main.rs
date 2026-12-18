@@ -25,7 +25,11 @@ use trine::tools::dispatcher::ToolRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ModeArg {
+    /// Internal engine (bench/subagent), not offered in the UI.
+    #[value(hide = true)]
     Basic,
+    /// Internal engine behind `auto`, not offered in the UI.
+    #[value(hide = true)]
     Hybrid,
     Stateless,
     Auto,

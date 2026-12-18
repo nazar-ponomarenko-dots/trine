@@ -36,9 +36,9 @@ both, it belongs in `core/`, not copied into the shell.
 
 ### Execution modes (`src/modes/`)
 
-All modes share the same core, tools, and provider pool:
+Two modes are offered in the CLI and TUI: **`stateless`** and **`auto`**. Both
+share the same core, tools, and provider pool.
 
-- **`basic`** (`Baseline`) — append-only loop with a growing transcript. Used as a control baseline in benchmarks and for tool debugging.
 - **`stateless`** — every step is a clean single-user-message chat, backed by a compact `StateLedger` and a deterministic `ContextAssembler`. Includes step rollback and mid-stream provider failover.
   - **Adaptive budget** — the peak packet budget comes from the model profile (window − max output − tool schemas); after a context-overflow error it degrades stepwise (100 → 75 → 50 → 25%) until the model accepts the packet. Local runtimes (Ollama) get small windows automatically; every model can be tuned per name via `[models.profiles]`.
   - **Tiered packing + dedup** — slices are packed into capped tiers (pinned / diagnostics / recent / retrieval / notes) with range-merge dedup, a working set of touched files, and automatic re-reads after edits. Dynamic limits (reads, observations, diff and error tails) scale with the budget.
@@ -46,11 +46,15 @@ All modes share the same core, tools, and provider pool:
   - **ContextStats** — each step emits a token breakdown by tier; `/context` shows the resolved model profile, last-packet budget/usage, and cost; the bench runner records ctx avg/peak and degraded steps.
   - `--structured` — adds a deterministic `Prefetch → Plan → Guided steps → VerifyGate` pipeline. Rust runs `--verify-cmd` itself and drives a bounded repair loop.
   - `--schemaless` — drops native tool schemas and accepts `<trine_action tool="...">` text blocks for proxies and weak models (also engaged automatically for models without tool support).
-- **`auto`** — self-summarizing hybrid: same epoch machinery, but every reply must end with a `<summary>` block (what was done, what worked or failed, what is next), a checkpoint compacts the epoch every few steps, the epoch threshold defaults to 50%, and the prompt pushes the model to delegate bulky work to `subagent`. The newest ten user turns stay exact; older turns are replaced by the summary they already wrote, both in the model context and in the visible chat. The result is a small, provider-agnostic context that survives model switches.
-- **`hybrid`** — 3-layer warm-epoch mode: an immutable cached prefix, an append-only epoch tape, and batch `Epoch Compaction` at `--epoch-percent` (or on provider failover). Old `thinking`/signature blocks and heavy tool output are dropped; a summary is persisted to memory.
+- **`auto`** — self-summarizing warm-epoch mode: every reply should end with a `<summary>` block (what was done, what worked or failed, what is next), the epoch threshold defaults to 50%, and the prompt pushes the model to delegate bulky work to `subagent`. The newest ten user turns stay exact; older turns are replaced by the summary they already wrote, both in the model context and in the visible chat. The result is a small, provider-agnostic context that survives model switches.
   - **Profile-aware epochs** — the epoch threshold, `max_tokens`, and `num_ctx` follow the resolved model profile; a context overflow compacts immediately and steps the epoch threshold down a ladder (100 → 75 → 50 → …), recovering after a few successful steps.
+  - **Structured checkpoint** — compaction writes the nine-section checkpoint when the dialogue is pair-valid, and falls back to a free-form summary otherwise.
+  - **Safe cut-point** — history is split only on user/assistant boundaries that keep tool-call/result pairs together.
   - **Tape trimming** — stale tool results on the epoch tape are line-trimmed (head/tail kept, middle dropped) once the tape crosses ~70% of the epoch budget; recent results and error outputs always survive.
-  - **Window-scaled replay** — the replayed history budget from previous sessions scales with the active model window (~1/16, clamped to 2k–32k chars), so local small models don't start with an oversized handoff. The state ledger is always rendered as the stable prefix of the compaction message for provider prompt caching.
+  - **Window-scaled replay** — the replayed history budget from previous sessions scales with the active model window (~1/16, clamped to 2k–32k chars). The state ledger is always rendered as the stable prefix of the compaction message for provider prompt caching.
+  - **Prompt-cache discipline** — the system prompt and tool schemas are pinned per epoch, the cache key is stable, the warmer only runs when it pays off, and the estimator is calibrated against the provider's real usage.
+
+Internal engines, not offered in the UI: **`basic`** is the append-only reference loop used by the benchmark baseline and tool debugging; **`hybrid`** is the engine behind `auto` (`auto` = `hybrid` + summary discipline). `--mode basic|hybrid` still works for advanced use and tests.
 
 ### Providers (`src/providers/`)
 
@@ -131,7 +135,7 @@ trine/
 │   ├── providers/     # LlmProvider trait, SSE parsers, FallbackPool, ModelPool, text protocol
 │   ├── tools/         # read, hashline edit, write, glob, grep, bash, todo, snapshots
 │   ├── memory/        # tree-sitter AST index + SQLite FTS5 memory (feature: memory)
-│   ├── modes/         # basic, stateless (+ structured/schemaless), hybrid, auto
+│   ├── modes/         # stateless, auto (basic and hybrid stay internal)
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
 │   └── drive.rs       # headless JSON bridge (core ⇄ UI)
@@ -184,8 +188,8 @@ Or build and install locally, so `trine` just works as a command (installs to
 # One task with the structured Stateless pipeline and verification
 cargo run -- run --mode stateless --structured --verify-cmd "cargo test" "Fix the failing test"
 
-# Hybrid warm-epoch mode, reset epochs at 50% of the window
-cargo run -- run --mode hybrid --epoch-percent 50 "Refactor the parser"
+# Auto warm-epoch mode, reset epochs at 50% of the window
+cargo run -- run --mode auto --epoch-percent 50 "Refactor the parser"
 
 # Stateless with explicit failover and a text-protocol fallback
 cargo run -- run --mode stateless --schemaless --fallback google,zai "Add retries"
