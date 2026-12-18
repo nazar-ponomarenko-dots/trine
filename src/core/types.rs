@@ -220,6 +220,24 @@ pub fn is_context_overflow_text(message: &str) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// Substrings providers use for "this model does not accept tool schemas".
+/// The harness answers by switching to the text protocol instead of retrying
+/// the same rejected request.
+pub fn is_tools_unsupported_text(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "does not support tools",
+        "does not support tool",
+        "tools are not supported",
+        "tool use is not supported",
+        "tool calling is not supported",
+        "function calling is not supported",
+        "unsupported tools",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
 impl ProviderKind {
     pub fn default_base_url(self) -> &'static str {
         match self {

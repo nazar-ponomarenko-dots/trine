@@ -640,6 +640,28 @@ pub async fn run_stateless_loop_with_memory(
                         });
                         let _ = transcript.log("error", &error.to_string(), None);
                         let _ = registry.rollback_step(step_id);
+                        if !budget.schemaless
+                            && crate::core::types::is_tools_unsupported_text(&error.message)
+                        {
+                            // The endpoint rejected tool schemas: speak the
+                            // text protocol instead of retrying the same 400.
+                            budget.schemaless = true;
+                            budget
+                                .header
+                                .push_str(&crate::providers::text_protocol::prompt_rules("12#AB"));
+                            sink.emit(AgentEvent::StepError {
+                                message: "this model does not support tools; switching to the \
+                                          text protocol"
+                                    .to_string(),
+                            });
+                            hint = Some(
+                                "This endpoint does not support tool schemas. Reply with \
+                                 <trine_action tool=\"...\">...</trine_action> blocks, or finish \
+                                 with <trine_done>...</trine_done>."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
                         if is_context_overflow(&error)
                             && budget_level + 1 < BUDGET_DEGRADE_PERCENT.len()
                         {
@@ -2678,7 +2700,7 @@ mod tests {
             Message {
                 role: crate::core::types::Role::Assistant,
                 content: vec![crate::core::types::ContentBlock::Text {
-                    text: "done".to_string(),
+                    text: "<trine_done>done</trine_done>".to_string(),
                 }],
                 tool_calls: None,
             },
@@ -2741,7 +2763,7 @@ mod tests {
             Message {
                 role: crate::core::types::Role::Assistant,
                 content: vec![crate::core::types::ContentBlock::Text {
-                    text: "done".to_string(),
+                    text: "<trine_done>done</trine_done>".to_string(),
                 }],
                 tool_calls: None,
             },
@@ -3195,7 +3217,7 @@ mod tests {
             vec![Message {
                 role: crate::core::types::Role::Assistant,
                 content: vec![crate::core::types::ContentBlock::Text {
-                    text: "done".to_string(),
+                    text: "<trine_done>done</trine_done>".to_string(),
                 }],
                 tool_calls: None,
             }],
@@ -3255,6 +3277,58 @@ mod tests {
             provider.requests.lock().unwrap().len(),
             3,
             "one initial attempt plus two retries"
+        );
+    }
+    #[tokio::test]
+    async fn a_model_without_tool_support_falls_back_to_the_text_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = RecordingSink::default();
+        let sessions = dir.path().join(".trine/sessions");
+        let mut transcript = JsonlTranscript::new("no-tools", &sessions).unwrap();
+        let provider = ScriptedProvider::with_errors(
+            vec![Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "<trine_done>done</trine_done>".to_string(),
+                }],
+                tool_calls: None,
+            }],
+            vec![ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "registry.ollama.ai/library/gemma3:270m-it-bf16 does not support tools",
+            )],
+        );
+        let mut config = StatelessConfig::new("gemma3:270m", dir.path());
+        config.max_steps = 3;
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "say hello",
+        )
+        .await
+        .expect("the turn recovers after switching protocols");
+        assert_eq!(outcome, RunOutcome::Completed);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one rejected attempt, one text attempt");
+        assert!(
+            requests[1].tools.is_empty(),
+            "the fallback must not send tool schemas"
+        );
+        assert!(
+            requests[1].system_prompt.contains("<trine_action"),
+            "the text protocol rules must be injected"
+        );
+        assert!(
+            sink.errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|error| error.contains("text protocol")),
+            "the switch must be reported"
         );
     }
 }

@@ -248,7 +248,7 @@ pub async fn run_hybrid_loop(
         config.model_class,
     );
     let window = config.effective_window(&profile);
-    let schemaless = config.schemaless || !profile.supports_tools;
+    let mut schemaless = config.schemaless || !profile.supports_tools;
     let history =
         crate::core::transcript::replay_history(transcript.path(), replay_budget_chars(window));
     let _ = transcript.log("user", prompt, None);
@@ -257,20 +257,15 @@ pub async fn run_hybrid_loop(
         .system_prompt
         .clone()
         .unwrap_or_else(|| default_hybrid_header(&config.workspace_root));
-    let header = if config.auto {
+    let mut header = if config.auto {
         format!("{header}{AUTO_SUFFIX}")
     } else {
         header
     };
-    let header = if schemaless {
-        format!(
-            "{header}{}",
-            crate::providers::text_protocol::prompt_rules("12#AB")
-        )
-    } else {
-        header
-    };
-    let tools = if schemaless {
+    if schemaless {
+        header.push_str(&crate::providers::text_protocol::prompt_rules("12#AB"));
+    }
+    let mut tools = if schemaless {
         Vec::new()
     } else {
         registry.definitions()
@@ -496,6 +491,33 @@ pub async fn run_hybrid_loop(
                     message: error.to_string(),
                 });
                 let _ = transcript.log("error", &error.to_string(), None);
+                if !schemaless && crate::core::types::is_tools_unsupported_text(&error.message) {
+                    // The endpoint rejected tool schemas. Switch to the text
+                    // protocol and start a clean epoch: old native tool
+                    // messages would be just as unsupported.
+                    schemaless = true;
+                    tools.clear();
+                    header.push_str(&crate::providers::text_protocol::prompt_rules("12#AB"));
+                    pinned =
+                        crate::core::prompt_cache::PinnedPrompt::new(header.clone(), tools.clone());
+                    sink.emit(AgentEvent::StepError {
+                        message:
+                            "this model does not support tools; switching to the text protocol"
+                                .to_string(),
+                    });
+                    compact_epoch(
+                        &mut epoch,
+                        ledger,
+                        sink,
+                        config,
+                        window,
+                        "Model rejected tool schemas: starting a clean text-protocol epoch",
+                    );
+                    own_history = false;
+                    fresh_epoch = true;
+                    exchanges_since_compaction = 0;
+                    continue;
+                }
                 if crate::core::triggers::overflow_trigger(&error).is_some() {
                     // Shrink the epoch budget and compact now; retrying the
                     // same oversized tape would only burn steps. The circuit
@@ -2490,6 +2512,96 @@ mod tests {
                 exit_code: 1,
                 attempts: 3,
             }
+        );
+    }
+    struct RejectingProvider {
+        caps: crate::providers::ProviderCapabilities,
+        calls: std::sync::atomic::AtomicUsize,
+        requests: std::sync::Mutex<Vec<ProviderRequest>>,
+    }
+
+    impl RejectingProvider {
+        fn new() -> Self {
+            Self {
+                caps: crate::providers::ProviderCapabilities::default(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RejectingProvider {
+        fn id(&self) -> &str {
+            "rejecting"
+        }
+
+        fn capabilities(&self) -> &crate::providers::ProviderCapabilities {
+            &self.caps
+        }
+
+        async fn stream(
+            &self,
+            request: ProviderRequest,
+        ) -> Result<crate::providers::ProviderStream, ProviderError> {
+            self.requests.lock().unwrap().push(request);
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                return Err(ProviderError::new(
+                    crate::core::types::ProviderErrorKind::InvalidRequest,
+                    "registry.ollama.ai/library/gemma3:270m-it-bf16 does not support tools",
+                ));
+            }
+            let message = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "<trine_done>done</trine_done>".to_string(),
+                }],
+                tool_calls: None,
+            };
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                crate::providers::StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    message,
+                },
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_without_tool_support_falls_back_to_the_text_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = RejectingProvider::new();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = MemorySink::default();
+        let mut transcript = JsonlTranscript::new("no-tools", dir.path()).unwrap();
+        let config = HybridConfig::new("gemma3:270m", dir.path()).with_max_steps(4);
+        let mut ledger = None;
+        let outcome = run_hybrid_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "say hello",
+            &mut ledger,
+        )
+        .await
+        .expect("the turn recovers after switching protocols");
+        assert_eq!(outcome, RunOutcome::Completed);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one rejected attempt, one text attempt");
+        assert!(
+            !requests[0].tools.is_empty(),
+            "the first attempt still uses native tools"
+        );
+        assert!(
+            requests[1].tools.is_empty(),
+            "the fallback must not send tool schemas"
+        );
+        assert!(
+            requests[1].system_prompt.contains("<trine_action"),
+            "the text protocol rules must be injected"
         );
     }
 }
