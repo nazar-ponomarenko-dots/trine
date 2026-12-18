@@ -920,7 +920,13 @@ fn drop_stale_thinking(epoch: &mut Epoch) {
 
 fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
     let trim_start = threshold_tokens.saturating_mul(TRIM_START_PERCENT) / 100;
-    if trim_start == 0 || epoch_tokens(&epoch.messages) < trim_start {
+    if trim_start == 0 {
+        return;
+    }
+    // Track the running size instead of re-summing the whole tape for every
+    // message: the old check made this O(n²) on every step.
+    let mut current = epoch_tokens(&epoch.messages);
+    if current < trim_start {
         return;
     }
     let total_tool_messages = epoch
@@ -930,7 +936,7 @@ fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
         .count();
     let mut seen_tool_messages = 0usize;
     for index in 0..epoch.messages.len() {
-        if epoch_tokens(&epoch.messages) < trim_start {
+        if current < trim_start {
             return;
         }
         let message = &mut epoch.messages[index];
@@ -954,6 +960,7 @@ fn trim_epoch_tape(epoch: &mut Epoch, threshold_tokens: usize) {
             }
             let trimmed = trim_tool_content(content);
             if trimmed.len() < content.len() {
+                current = current.saturating_sub((content.len() - trimmed.len()) / 4);
                 *content = trimmed;
             }
         }

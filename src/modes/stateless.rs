@@ -2282,10 +2282,24 @@ mod tests {
         fn emit(&self, _event: AgentEvent) {}
     }
 
+    #[derive(Default)]
+    struct RecordingSink {
+        errors: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl EventSink for RecordingSink {
+        fn emit(&self, event: AgentEvent) {
+            if let AgentEvent::StepError { message } = event {
+                self.errors.lock().unwrap().push(message);
+            }
+        }
+    }
+
     struct ScriptedProvider {
         requests: std::sync::Mutex<Vec<ProviderRequest>>,
         replies: std::sync::Mutex<Vec<Message>>,
         stops: std::sync::Mutex<Vec<StopReason>>,
+        errors: std::sync::Mutex<Vec<ProviderError>>,
         caps: crate::providers::ProviderCapabilities,
     }
 
@@ -2295,6 +2309,7 @@ mod tests {
                 requests: std::sync::Mutex::new(Vec::new()),
                 replies: std::sync::Mutex::new(replies),
                 stops: std::sync::Mutex::new(Vec::new()),
+                errors: std::sync::Mutex::new(Vec::new()),
                 caps: crate::providers::ProviderCapabilities::default(),
             }
         }
@@ -2302,6 +2317,12 @@ mod tests {
         fn with_stops(replies: Vec<Message>, stops: Vec<StopReason>) -> Self {
             let provider = Self::new(replies);
             *provider.stops.lock().unwrap() = stops;
+            provider
+        }
+
+        fn with_errors(replies: Vec<Message>, errors: Vec<ProviderError>) -> Self {
+            let provider = Self::new(replies);
+            *provider.errors.lock().unwrap() = errors;
             provider
         }
     }
@@ -2321,6 +2342,12 @@ mod tests {
             request: ProviderRequest,
         ) -> Result<crate::providers::ProviderStream, ProviderError> {
             self.requests.lock().unwrap().push(request);
+            {
+                let mut errors = self.errors.lock().unwrap();
+                if !errors.is_empty() {
+                    return Err(errors.remove(0));
+                }
+            }
             let message = {
                 let mut replies = self.replies.lock().unwrap();
                 if replies.is_empty() {
@@ -3162,5 +3189,78 @@ mod tests {
             "invalid tool schema: missing parameters",
         );
         assert!(!is_context_overflow(&other));
+    }
+    #[tokio::test]
+    async fn context_overflow_degrades_the_budget_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = RecordingSink::default();
+        let sessions = dir.path().join(".trine/sessions");
+        let mut transcript = JsonlTranscript::new("overflow", &sessions).unwrap();
+        let provider = ScriptedProvider::with_errors(
+            vec![Message {
+                role: crate::core::types::Role::Assistant,
+                content: vec![crate::core::types::ContentBlock::Text {
+                    text: "done".to_string(),
+                }],
+                tool_calls: None,
+            }],
+            vec![ProviderError::new(
+                ProviderErrorKind::ContextOverflow,
+                "prompt is too long",
+            )],
+        );
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 3;
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+        )
+        .await
+        .expect("the turn recovers after degrading the budget");
+        assert_eq!(outcome, RunOutcome::Completed);
+        assert!(
+            sink.errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|error| error.contains("reducing the next request budget")),
+            "the overflow must degrade the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_provider_failure_is_bounded_by_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ToolRegistry::new(dir.path());
+        let sink = NoopSink;
+        let sessions = dir.path().join(".trine/sessions");
+        let mut transcript = JsonlTranscript::new("bounded", &sessions).unwrap();
+        let errors = (0..10)
+            .map(|_| ProviderError::new(ProviderErrorKind::TransportBroken, "boom"))
+            .collect();
+        let provider = ScriptedProvider::with_errors(Vec::new(), errors);
+        let mut config = StatelessConfig::new("m", dir.path());
+        config.max_steps = 10;
+        config.max_step_retries = 2;
+        let outcome = run_stateless_loop(
+            &provider,
+            &registry,
+            &sink,
+            &mut transcript,
+            &config,
+            "do it",
+        )
+        .await;
+        assert!(outcome.is_err(), "a persistent failure must abort");
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            3,
+            "one initial attempt plus two retries"
+        );
     }
 }
