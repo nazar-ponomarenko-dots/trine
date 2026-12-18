@@ -3,7 +3,8 @@
 //!
 //! Deliberately minimal and classic: no alternate screen, no mouse handling,
 //! no full-screen redraw. The model's thinking is never rendered; `<summary>`
-//! blocks are hidden unless enabled. Tools and approvals are one line each.
+//! blocks are shown by default (`--no-summary` or `/summary off` hides them).
+//! Tools and approvals are one line each.
 
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ enum SummaryState {
     Inside(String),
 }
 
-/// Streams assistant text while hiding `<summary>` blocks unless enabled.
+/// Streams assistant text, keeping or dropping `<summary>` blocks.
 struct SummaryFilter {
     show: bool,
     buffer: String,
@@ -242,7 +243,7 @@ impl ClassicUi {
 }
 
 /// Interactive classic CLI over the drive engine. Thinking is never
-/// rendered; summaries only when `show_summary` is set.
+/// rendered; summaries are shown unless `show_summary` is off.
 pub async fn run_classic_cli(
     options: DriveOptions,
     primary: Arc<dyn LlmProvider>,

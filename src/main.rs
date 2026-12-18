@@ -153,9 +153,9 @@ struct TuiArgs {
     #[arg(long = "max-steps")]
     max_steps: Option<usize>,
 
-    /// Show `<summary>` blocks in the classic CLI (hidden by default).
-    #[arg(long)]
-    summary: bool,
+    /// Hide `<summary>` blocks in the classic CLI (shown by default).
+    #[arg(long = "no-summary")]
+    no_summary: bool,
 }
 
 #[derive(Debug, Args)]
@@ -549,7 +549,7 @@ fn opentui_available() -> bool {
 }
 
 async fn run_cli_command(args: TuiArgs) -> Result<(), String> {
-    let show_summary = args.summary;
+    let show_summary = !args.no_summary;
     let (options, primary, fallbacks) = build_tui_engine(args)?;
     trine::cli::run_classic_cli(options, primary, fallbacks, show_summary).await
 }
