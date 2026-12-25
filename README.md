@@ -147,22 +147,14 @@ trine/
 
 ## Requirements
 
-- Rust **1.95+** (edition 2024)
+- Rust **1.95+** (edition 2024) when building from source
 - Optional: a C toolchain (bundled SQLite via `rusqlite` in the default `memory` feature)
 
 ---
 
-## Build
+## Install
 
-```bash
-# Default build (includes `memory`: SQLite FTS5 + tree-sitter)
-cargo build --release
-
-# Lean build without C dependencies (no-op memory stub)
-cargo build --no-default-features
-```
-
-Install with the one-line installer (Linux/macOS, x86_64/aarch64):
+One-line installer (Linux/macOS, x86_64/aarch64):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash
@@ -175,8 +167,8 @@ shell rc (`TRINE_NO_RC=1` skips rc edits; `TRINE_PREFIX=/usr/local` or
 `--prefix DIR` changes the location). Useful options:
 
 ```bash
-# Pin a release tag, or force a source build from a branch/tag
-curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash -s -- --version v0.1.0
+# Pin a release tag, or force a source build from a branch/commit
+curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash -s -- --version <tag>
 TRINE_REF=main TRINE_FROM_SOURCE=1 curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash
 # Lean build without C/SQLite (`memory`)
 ... | bash -s -- --no-default-features
@@ -189,6 +181,30 @@ for convenience:
 ./install.sh               # local build + install to ~/.local/bin
 ./trine.sh                 # same as above (PREFIX=/usr ./trine.sh for another location)
 ./scripts/install.sh       # run tests + release build + install to /usr/local
+```
+
+### Version and updates
+
+There are no semantic version numbers: `trine --version` prints the short git
+commit the binary was built from (for example `trine 1a2b3c4`). Interactive
+`trine cli` checks `main` once in the background after startup; when upstream
+is newer it prints `update available: <commit> (current <commit>) — run: trine
+update`. Set `TRINE_UPDATE_CHECK=0` to disable the check.
+
+```bash
+trine update               # download installer and reinstall latest main in place
+```
+
+---
+
+## Build
+
+```bash
+# Default build (includes `memory`: SQLite FTS5 + tree-sitter)
+cargo build --release
+
+# Lean build without C dependencies (no-op memory stub)
+cargo build --no-default-features
 ```
 
 ---

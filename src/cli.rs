@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::drive::{DriveOptions, DriveSink, drive_loop};
 use crate::providers::LlmProvider;
@@ -31,7 +32,7 @@ fn banner() -> String {
     let mut text = LOGO.to_string();
     text.push_str(&format!(
         "\n\nclassic CLI {} · /help for commands · ctrl+d to exit",
-        env!("CARGO_PKG_VERSION")
+        crate::VERSION
     ));
     text
 }
@@ -880,6 +881,14 @@ pub async fn run_classic_cli(
     let mut queue_items: Vec<String> = Vec::new();
     let mut mcp_servers: Vec<serde_json::Value> = Vec::new();
     let mut pending_approval: Option<String> = None;
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<Option<String>>();
+    let mut update_pending = raw && crate::update::enabled();
+    if update_pending {
+        tokio::spawn(async move {
+            let notice = crate::update::check_for_update().await;
+            let _ = update_tx.send(notice);
+        });
+    }
 
     loop {
         tokio::select! {
@@ -1452,6 +1461,13 @@ pub async fn run_classic_cli(
                     ui.redraw();
                 }
             }
+            update_notice = update_rx.recv(), if update_pending => {
+                update_pending = false;
+                if let Some(Some(message)) = update_notice {
+                    ui.line(&yellow(&message));
+                    ui.prompt();
+                }
+            }
             _ = tokio::time::sleep(Duration::from_millis(120)), if ui.raw && ui.busy => {
                 ui.tick_spinner();
             }
@@ -1598,6 +1614,8 @@ mod tests {
         assert!(banner.contains("trine"), "{banner}");
         assert!(banner.contains("agentic coding harness"), "{banner}");
         assert!(banner.contains("classic CLI"), "{banner}");
+        assert!(banner.contains(crate::VERSION), "{banner}");
+        assert!(!banner.contains("0.1.0"), "{banner}");
         // The mark is a triangle (tri), not a second letter.
         assert!(banner.contains("/\\"), "{banner}");
         assert!(!banner.contains("ttrine"), "{banner}");

@@ -201,6 +201,22 @@ if [ -z "$BIN" ]; then
       die "cannot extract source archive"
   fi
 
+  # Source archives have no .git: resolve the commit from the GitHub API so
+  # `trine --version` and the startup update check still know this build.
+  if [ -z "$local_source" ] && [ -z "${TRINE_GIT_COMMIT:-}" ]; then
+    commit_file="$work_dir/commit.json"
+    if fetch_optional "https://api.github.com/repos/$REPO/commits/$REF" "$commit_file"; then
+      sha="$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[0-9a-f]\{40\}"' "$commit_file" 2>/dev/null | head -1 | sed 's/.*"\([0-9a-f]\{40\}\)"/\1/')"
+      date="$(grep -o '"date"[[:space:]]*:[[:space:]]*"[^"]*"' "$commit_file" 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)"/\1/')"
+      if [ -n "$sha" ]; then
+        TRINE_GIT_COMMIT="${sha:0:7}"
+        TRINE_GIT_COMMIT_FULL="$sha"
+        [ -n "$date" ] && TRINE_GIT_COMMIT_DATE="$date"
+        export TRINE_GIT_COMMIT TRINE_GIT_COMMIT_FULL TRINE_GIT_COMMIT_DATE
+      fi
+    fi
+  fi
+
   build_args=(build --release --locked)
   test_args=(test --locked)
   if [ "$NO_DEFAULT_FEATURES" = 1 ]; then
@@ -221,12 +237,17 @@ fi
 BIN_DIR="$PREFIX/bin"
 log "installing trine to $BIN_DIR/trine"
 install_bin() {
-  if mkdir -p "$BIN_DIR" 2>/dev/null && install -m 0755 "$BIN" "$BIN_DIR/trine" 2>/dev/null; then
+  local tmp="$BIN_DIR/.trine.install.$$"
+  if mkdir -p "$BIN_DIR" 2>/dev/null \
+    && install -m 0755 "$BIN" "$tmp" 2>/dev/null \
+    && mv -f "$tmp" "$BIN_DIR/trine" 2>/dev/null; then
     return 0
   fi
+  rm -f "$tmp" 2>/dev/null || true
   if have sudo; then
     sudo install -d "$BIN_DIR"
-    sudo install -m 0755 "$BIN" "$BIN_DIR/trine"
+    sudo install -m 0755 "$BIN" "$BIN_DIR/.trine.install.$$"
+    sudo mv -f "$BIN_DIR/.trine.install.$$" "$BIN_DIR/trine"
     return 0
   fi
   die "cannot write to $BIN_DIR (set TRINE_PREFIX to a writable directory)"

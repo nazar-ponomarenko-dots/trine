@@ -63,7 +63,7 @@ impl From<BudgetArg> for BudgetProfile {
 #[derive(Debug, Parser)]
 #[command(
     name = "trine",
-    version,
+    version = trine::VERSION,
     about = "Compact Rust AI coding harness (stateless and auto modes + structured pipeline)",
     propagate_version = true
 )]
@@ -80,6 +80,8 @@ enum Commands {
     Drive(Box<CliArgs>),
     Oracle(Box<OracleArgs>),
     Bench(Box<BenchArgs>),
+    /// Check for a newer commit and reinstall trine in place.
+    Update,
 }
 
 #[derive(Debug, Args)]
@@ -346,6 +348,13 @@ async fn main() {
             }
         },
         Commands::Bench(args) => match run_bench_command(*args).await {
+            Ok(()) => 0,
+            Err(message) => {
+                eprintln!("error: {message}");
+                1
+            }
+        },
+        Commands::Update => match trine::update::run_update().await {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("error: {message}");
