@@ -64,7 +64,7 @@ impl From<BudgetArg> for BudgetProfile {
 #[command(
     name = "trine",
     version,
-    about = "Compact Rust AI coding harness (Hybrid, Stateless + structured pipeline)",
+    about = "Compact Rust AI coding harness (stateless and auto modes + structured pipeline)",
     propagate_version = true
 )]
 struct Cli {
@@ -75,45 +75,15 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     Run(Box<RunArgs>),
-    /// Classic line-oriented terminal UI: no full-screen drawing, no mouse.
-    Cli(Box<TuiArgs>),
-    Tui(Box<TuiArgs>),
-    Drive(Box<TuiArgs>),
-    Web(Box<WebArgs>),
+    /// Interactive line-oriented terminal UI: no full-screen drawing, no mouse.
+    Cli(Box<CliArgs>),
+    Drive(Box<CliArgs>),
     Oracle(Box<OracleArgs>),
     Bench(Box<BenchArgs>),
 }
 
 #[derive(Debug, Args)]
-struct WebArgs {
-    /// Serve the TUI for this workspace.
-    #[arg(long)]
-    workspace: Option<PathBuf>,
-
-    /// Interface to bind: 127.0.0.1, 0.0.0.0, a LAN IP, or aliases `lan`,
-    /// `public`, `all` (all mean 0.0.0.0; `trine web` prints shareable URLs).
-    #[arg(long, default_value = "127.0.0.1")]
-    bind: String,
-
-    /// HTTP/WebSocket port.
-    #[arg(long, default_value_t = 8088)]
-    port: u16,
-
-    /// Shared-secret token required in the URL. Generated when omitted.
-    #[arg(long)]
-    token: Option<String>,
-
-    /// Fixed terminal height handed to the browser session.
-    #[arg(long, default_value_t = 34)]
-    rows: u32,
-
-    /// Fixed terminal width handed to the browser session.
-    #[arg(long, default_value_t = 120)]
-    cols: u32,
-}
-
-#[derive(Debug, Args)]
-struct TuiArgs {
+struct CliArgs {
     #[arg(long)]
     provider: Option<String>,
 
@@ -362,21 +332,7 @@ async fn main() {
                 1
             }
         },
-        Commands::Tui(args) => match run_tui_command(*args).await {
-            Ok(()) => 0,
-            Err(message) => {
-                eprintln!("error: {message}");
-                1
-            }
-        },
         Commands::Drive(args) => match run_drive_command(*args).await {
-            Ok(()) => 0,
-            Err(message) => {
-                eprintln!("error: {message}");
-                1
-            }
-        },
-        Commands::Web(args) => match run_web_command(*args).await {
             Ok(()) => 0,
             Err(message) => {
                 eprintln!("error: {message}");
@@ -429,7 +385,7 @@ fn effective_mode(
         .unwrap_or(fallback)
 }
 
-fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
+fn build_engine(mut args: CliArgs) -> Result<EngineParts, String> {
     let workspace = args
         .workspace
         .clone()
@@ -538,91 +494,15 @@ fn build_tui_engine(mut args: TuiArgs) -> Result<EngineParts, String> {
     Ok((options, primary, fallbacks))
 }
 
-fn opentui_available() -> bool {
-    let entry = std::env::var("TRINE_TUI_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tui"))
-        .join("index.ts");
-    entry.is_file()
-        && std::process::Command::new("bun")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-}
-
-async fn run_cli_command(args: TuiArgs) -> Result<(), String> {
+async fn run_cli_command(args: CliArgs) -> Result<(), String> {
     let show_summary = !args.no_summary;
-    let (options, primary, fallbacks) = build_tui_engine(args)?;
+    let (options, primary, fallbacks) = build_engine(args)?;
     trine::cli::run_classic_cli(options, primary, fallbacks, show_summary).await
 }
 
-async fn run_tui_command(args: TuiArgs) -> Result<(), String> {
-    let (options, primary, fallbacks) = build_tui_engine(args)?;
-    if !opentui_available() {
-        return Err(
-            "no frontend available: install bun (https://bun.sh) and run `bun install` in tui/"
-                .to_string(),
-        );
-    }
-    trine::drive::run_tui_opentui(options, primary, fallbacks).await
-}
-
-async fn run_drive_command(args: TuiArgs) -> Result<(), String> {
-    let (options, primary, fallbacks) = build_tui_engine(args)?;
+async fn run_drive_command(args: CliArgs) -> Result<(), String> {
+    let (options, primary, fallbacks) = build_engine(args)?;
     trine::drive::run_stdio(options, primary, fallbacks).await
-}
-
-/// `trine web` — serve the TUI 1:1 in a browser for remote machines.
-/// The bun server runs the actual terminal frontend in a PTY per client and
-/// streams it over WebSocket (xterm.js), so the web copy is literally the TUI.
-async fn run_web_command(args: WebArgs) -> Result<(), String> {
-    if !opentui_available() {
-        return Err(
-            "web UI needs bun: install bun (https://bun.sh) and run `bun install` in tui/"
-                .to_string(),
-        );
-    }
-    let app_dir = std::env::var("TRINE_TUI_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tui"));
-    let entry = app_dir.join("web-server.ts");
-    if !entry.is_file() {
-        return Err(format!("web server script not found: {}", entry.display()));
-    }
-    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve trine binary: {e}"))?;
-    let workspace = args
-        .workspace
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    if !workspace.is_dir() {
-        return Err(format!(
-            "workspace is not a directory: {}",
-            workspace.display()
-        ));
-    }
-    let _ = ensure_trine_ignored(&workspace);
-    let mut command = tokio::process::Command::new("bun");
-    command
-        .arg(&entry)
-        .env("TRINE_WEB_PORT", args.port.to_string())
-        .env("TRINE_WEB_BIND", &args.bind)
-        .env("TRINE_WEB_BIN", &exe)
-        .env("TRINE_WEB_WORKSPACE", &workspace)
-        .env("TRINE_WEB_ROWS", args.rows.to_string())
-        .env("TRINE_WEB_COLS", args.cols.to_string());
-    if let Some(token) = &args.token {
-        command.env("TRINE_WEB_TOKEN", token);
-    }
-    let status = command
-        .status()
-        .await
-        .map_err(|e| format!("cannot start bun web server ({e}); install bun (https://bun.sh)"))?;
-    if !status.success() {
-        return Err(format!("web server exited with {status}"));
-    }
-    Ok(())
 }
 
 fn oracle_reply(args: OracleArgs) -> Result<PathBuf, String> {

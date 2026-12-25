@@ -1,6 +1,6 @@
 # trine
 
-Compact Rust AI coding harness with a CLI, an optional Bun/OpenTUI frontend, and deterministic context engineering that keeps small local models usable and scales to large-context APIs.
+Compact Rust AI coding harness with a line-oriented CLI and deterministic context engineering that keeps small local models usable and scales to large-context APIs.
 
 `trine` moves as much deterministic work as possible out of the LLM context and into native Rust (0 tokens): AST indexing, search, content-addressed editing, process-group execution, verification gates, and compact state tracking. The model only receives the minimum context it needs, which keeps small and mid-size models usable and makes unstable, rate-limited APIs survivable.
 
@@ -24,7 +24,7 @@ Compact Rust AI coding harness with a CLI, an optional Bun/OpenTUI frontend, and
 
 | Layer | Location | Owns | Must not contain |
 |---|---|---|---|
-| **Core** | `core/` (crate `trine-core`) | exact file IO, path resolution, process execution, MCP client, transcript/replay, snapshots, hashline hashing | CLI, TUI, prompts, agent modes, provider policy |
+| **Core** | `core/` (crate `trine-core`) | exact file IO, path resolution, process execution, MCP client, transcript/replay, snapshots, hashline hashing | CLI, prompts, agent modes, provider policy |
 | **Shell** | `src/` (binary/library `trine`) | CLI, drive, modes (`basic/stateless/hybrid/auto`), tools/dispatcher, hooks, skills, provider adapters, memory | its own duplicate of a core primitive |
 
 The shell calls the core through `trine_core::…`. If a primitive is needed by
@@ -36,7 +36,7 @@ both, it belongs in `core/`, not copied into the shell.
 
 ### Execution modes (`src/modes/`)
 
-Two modes are offered in the CLI and TUI: **`stateless`** and **`auto`**. Both
+Two modes are offered in the CLI: **`stateless`** and **`auto`**. Both
 share the same core, tools, and provider pool.
 
 - **`stateless`** — every step is a clean single-user-message chat, backed by a compact `StateLedger` and a deterministic `ContextAssembler`. Includes step rollback and mid-stream provider failover.
@@ -104,7 +104,7 @@ Escalation for dead ends, via the `ask_oracle` tool and automatic escalation aft
 - **`relay`** — writes a Markdown brief to the data dir, best-effort clipboard/notification, and polls for a reply (`trine oracle reply <job_id>`).
 
 The oracle model is configured separately from the main model (`[oracle] model`,
-`--oracle-model`, or `/oracle-model <name>` at runtime in the TUI; the choice is
+`--oracle-model`, or `/oracle-model <name>` at runtime in the CLI; the choice is
 remembered). The `ask_oracle` brief takes a goal, the exact error, constraints,
 what was already tried, and code attached inline (`relevant_code`), by workspace
 path (`files`) or as the current diff (`include_diff`). The system prompt tells
@@ -114,11 +114,10 @@ the agent when to escalate and what to put in the brief.
 
 Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the five core metrics (`pass_rate`, wall clock, split token usage, cost, loop efficiency). Supports chaos injection, deterministic temperature, and Markdown/JSON/CSV reports persisted to `bench_runs`.
 
-### UI (`tui/`, `src/drive.rs`)
+### UI (`src/cli.rs`, `src/drive.rs`)
 
-- **Classic CLI** (`trine cli`): a plain line-oriented terminal UI with no full-screen alternate buffer and no mouse handling. It prints the version banner, streams assistant text, shows one line per tool call, asks approvals on stdin, and hides all thinking; `<summary>` blocks are shown by default (`--no-summary` or `/summary off` hides them). It runs the same drive engine as the TUI, so modes, sessions and tools behave identically.
-- **OpenTUI frontend** (`tui/`, Bun + `@opentui/core`): streaming text, thinking and tool activity folded into collapsible process blocks (the block title is the model's `<summary>`, or `working…`; click or press enter to expand), live `StateLedger` inspector, usage bar, tool approval modals, model/provider menus, slash commands (`/models`, `/providers`, `/class`, `/mode`, `/structured`, `/oracle`, `/oracle-model`, `/settings`, `/sessions`, `/undo`, `/redo`, `/compact`, `/new`, `/clear`, `/export`, `/help`). `/providers` (and picking a provider in `/models`) opens a provider menu: switch, edit base url / key / default model / model list. The add-provider form offers templates for the common providers and accepts pasted keys and urls (`ctrl+shift+v`). When a model is picked (and on every reopen) the TUI offers its class — weak / medium / strong / frontier — which fills window, output, cache and pricing when no explicit `[models.profiles]` entry matches. The TUI is the full-screen UI (`trine tui`, requires Bun and `tui/node_modules`); `trine cli` is the line-oriented alternative.
-- **Headless bridge** (`trine drive`): JSON-lines over stdio or local TCP for external frontends.
+- **Classic CLI** (`trine cli`): a plain line-oriented terminal UI with no full-screen alternate buffer and no mouse handling. It prints the version banner, streams assistant text, shows one line per tool call, asks approvals on stdin, and hides all thinking; `<summary>` blocks are shown by default (`--no-summary` or `/summary off` hides them). It runs the drive engine, so modes, sessions and tools are shared with the headless bridge. Slash commands: `/models`, `/providers`, `/model`, `/provider`, `/provider-add`, `/provider-update`, `/reload`, `/mode`, `/structured`, `/epoch`, `/turbo`, `/plan`, `/class`, `/oracle`, `/oracle-model`, `/context`, `/stats`, `/handoff`, `/compact`, `/undo`, `/redo`, `/checkpoints`, `/init`, `/retry`, `/queue`, `/queue_remove`, `/queue_pop`, `/sessions`, `/resume`, `/summary`, `/copy`, `/export`, `/mcp`, `/new`, `/clear`, `/cancel`, `/help`, `/quit`.
+- **Headless bridge** (`trine drive`): JSON-lines over stdio for external frontends.
 
 ---
 
@@ -128,7 +127,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 trine/
 ├── core/              # core engine (crate `trine-core`): fs, exec, MCP,
 │                      # transcript, snapshot, hashline; no CLI, no UI, no modes
-├── src/               # shell: CLI, TUI bridge, drive, modes, tools, hooks, skills
+├── src/               # shell: CLI, drive, modes, tools, hooks, skills
 │   ├── main.rs        # CLI entry point
 │   ├── lib.rs         # library API + module declarations
 │   ├── core/          # shell-side shared primitives (types, ledger, config, events)
@@ -139,7 +138,6 @@ trine/
 │   ├── oracle/        # bridge / relay escalation
 │   ├── bench/         # benchmark runner, metrics, chaos, reports
 │   └── drive.rs       # headless JSON bridge (core ⇄ UI)
-├── tui/               # Bun + @opentui/core frontend
 ├── tests/             # integration tests (offline mock SSE server)
 └── scripts/           # install script
 ```
@@ -149,7 +147,6 @@ trine/
 ## Requirements
 
 - Rust **1.95+** (edition 2024)
-- Optional: **Bun** for the OpenTUI frontend
 - Optional: a C toolchain (bundled SQLite via `rusqlite` in the default `memory` feature)
 
 ---
@@ -162,9 +159,6 @@ cargo build --release
 
 # Lean build without C dependencies (no-op memory stub)
 cargo build --no-default-features
-
-# Install the OpenTUI frontend dependencies
-cd tui && bun install
 ```
 
 Install system-wide (Arch-oriented helper script):
@@ -197,12 +191,8 @@ cargo run -- run --mode stateless --schemaless --fallback google,zai "Add retrie
 # Oracle escalation
 cargo run -- run --mode stateless --oracle bridge --oracle-url http://127.0.0.1:8001/v1/messages "Debug the race"
 
-# Interactive TUI
-cargo run -- tui
-
-# Web TUI: serve the same terminal UI over HTTP for remote machines
-cargo run -- web --bind lan --port 8088   # whole LAN: prints shareable URLs
-cargo run -- web --bind 0.0.0.0           # same, explicit
+# Interactive CLI
+cargo run -- cli
 
 # Headless JSON bridge
 cargo run -- drive
@@ -213,27 +203,6 @@ cargo run -- bench report
 ```
 
 `trine run` exit codes: `0` — task solved; `2` — `VerifyGate` exhausted its repair budget; `1` — other errors.
-
-### Web UI (`trine web`)
-
-`trine web` runs the same TUI in a browser — the server spawns a real `trine tui` in a PTY per client and streams it to xterm.js, so the web view is pixel-identical to the terminal and cannot drift from it.
-
-```bash
-trine web                            # 127.0.0.1:8088, random token in the printed URL
-trine web --bind lan                 # accept the whole network; prints http://<ip>:port/?token=... for every interface
-trine web --bind public              # same as lan, with an extra warning banner
-trine web --bind 0.0.0.0 --port 9000 # explicit interface
-trine web --token mysecret           # fixed token instead of a random one
-trine web --workspace /path/to/ws --rows 40 --cols 160
-```
-
-- The URL must carry the token (`/?token=...`); requests without it get `401`. `/health` is open for probes.
-- Sessions survive disconnects: locking a phone or losing Wi-Fi keeps the PTY running for up to 15 minutes; reconnecting replays recent output, and the browser auto-reconnects. A newly attached client takes over from the previous one (last client wins).
-- The terminal fits the client screen (phones included): the browser reports its size, the PTY is resized live, and the layout re-fits when the on-screen keyboard opens. On phones a key bar adds Esc, Tab, arrows, Home/End, PgUp/PgDn, `^C` and a sticky Ctrl modifier.
-- After every reconnect or resize the TUI is forced into a full repaint (SIGWINCH wiggle), so the screen cannot drift out of sync with the agent's view.
-- Monospace font stack (ui-monospace → JetBrains Mono → Fira Code → system monospace) with WebGL rendering when available.
-- xterm.js and its addons are loaded from a CDN, so the client browser needs internet access.
-- Security: anyone with the token can run agent commands on the host. `127.0.0.1` (default) is local-only; `--bind lan`/`public`/`0.0.0.0` expose the port to the network — keep the token secret and put a TLS reverse proxy in front for anything beyond the LAN.
 
 ---
 

@@ -232,7 +232,7 @@ pub async fn run_basic_loop(
         };
         let _ = transcript.log("assistant", &text, usage);
         sink.emit(AgentEvent::StepCompleted);
-        // Per-step deltas: the TUI and bench add these up themselves.
+        // Per-step deltas: the CLI and bench add these up themselves.
         // Emitting the cumulative total here made their counters grow
         // quadratically across steps.
         sink.emit(AgentEvent::UsageUpdated {
@@ -513,7 +513,7 @@ pub(crate) fn summarize(name: &str, args: &Value) -> String {
 
 const DETAIL_CHARS: usize = 16_000;
 
-/// Full output attached to `ToolFinished` for the TUI's expandable blocks.
+/// Full output attached to `ToolFinished` for consumers that show details.
 /// For bash only stdout/stderr are shown, not the JSON envelope.
 pub(crate) fn tool_detail(name: &str, content: &str) -> String {
     let text = if name == "bash" {

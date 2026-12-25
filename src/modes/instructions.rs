@@ -144,9 +144,9 @@ pub fn build_turn_prompt_with(
 
 /// The single summary contract shared by every mode: the model always wraps
 /// its per-reply summary in `<summary>…</summary>`, so the harness (ledger,
-/// AUTO compression) and the TUI can extract it reliably.
+/// AUTO compression) and the CLI can extract it reliably.
 ///
-/// The summary is not decoration: the TUI uses it as the process-block title
+/// The summary is not decoration: the CLI uses it as the turn summary
 /// and, once a chat is longer than ten user turns, it replaces the old message
 /// in both the visible log and the model context. It therefore has to stand
 /// alone and mention what was done, what worked or failed, and what comes next.

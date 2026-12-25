@@ -766,7 +766,7 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     false
 }
 
-/// Read the system clipboard, for pasting into TUI forms (ctrl+shift+v).
+/// Read the system clipboard for CLI prompts.
 pub fn read_clipboard() -> Option<String> {
     let candidates: [(&str, &[&str]); 4] = [
         ("wl-paste", &["--no-newline"]),

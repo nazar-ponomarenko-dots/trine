@@ -1125,7 +1125,7 @@ pub async fn run_hybrid_loop(
             // the epoch stays portable. A real compaction still happens at
             // the profile-scaled threshold or on a context overflow.
         } else {
-            // Every mode keeps the same ten-turn window the TUI shows: older
+            // Every mode keeps the same ten-turn window the CLI shows: older
             // assistant prose is replaced by the summary it already wrote.
             auto_compress_history(&mut epoch);
         }

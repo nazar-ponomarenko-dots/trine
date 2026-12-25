@@ -25,7 +25,7 @@ pub enum AgentEvent {
         is_error: bool,
         /// One-line status shown in the collapsed tool block.
         preview: String,
-        /// Full tool output, shown when the block is expanded in the TUI.
+        /// Full tool output, available to frontends that show expandable details.
         detail: String,
     },
     FileChanged {

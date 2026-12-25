@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::config::{Config, ProviderConfig};
@@ -2210,7 +2209,7 @@ fn context_report(
 
 fn new_session_id() -> String {
     format!(
-        "tui-{}",
+        "cli-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -2228,73 +2227,6 @@ pub async fn run_stdio(
     sink.attach(rx, stdout);
     let reader = BufReader::new(tokio::io::stdin());
     drive_loop(reader, sink, options, primary, fallbacks).await;
-    Ok(())
-}
-
-const TERMINAL_RESET: &[u8] =
-    b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?25h\x1b[?1049l";
-
-fn reset_terminal_now() {
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout();
-    let _ = stdout.write_all(TERMINAL_RESET);
-    let _ = stdout.flush();
-}
-
-struct TerminalResetGuard;
-
-impl Drop for TerminalResetGuard {
-    fn drop(&mut self) {
-        reset_terminal_now();
-    }
-}
-
-pub async fn run_tui_opentui(
-    options: DriveOptions,
-    primary: Arc<dyn LlmProvider>,
-    fallbacks: Vec<Arc<dyn LlmProvider>>,
-) -> Result<(), String> {
-    let app_dir = std::env::var("TRINE_TUI_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tui"));
-    let entry = app_dir.join("index.ts");
-    if !entry.is_file() {
-        return Err(format!("opentui frontend not found: {}", entry.display()));
-    }
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("cannot bind drive socket: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("cannot read drive socket addr: {e}"))?
-        .port();
-
-    let _terminal_reset = TerminalResetGuard;
-    let mut child = tokio::process::Command::new("bun")
-        .arg(&entry)
-        .env("TRINE_DRIVE_PORT", port.to_string())
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            format!(
-                "cannot start bun frontend ({e}); install bun (https://bun.sh) and run `bun install` in {app_dir:?}"
-            )
-        })?;
-
-    let (socket, _) = listener
-        .accept()
-        .await
-        .map_err(|e| format!("drive socket accept failed: {e}"))?;
-    let (read_half, write_half) = socket.into_split();
-    let (sink, rx) = DriveSink::channel();
-    sink.attach(rx, write_half);
-    let reader = BufReader::new(read_half);
-    drive_loop(reader, sink, options, primary, fallbacks).await;
-    let _ = child.kill().await;
-    reset_terminal_now();
     Ok(())
 }
 

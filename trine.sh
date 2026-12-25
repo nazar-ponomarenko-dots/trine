@@ -27,24 +27,10 @@ echo "==> installing binary to $LIB_DIR"
 mkdir -p "$BIN_DIR" "$LIB_DIR"
 install -m 0755 "$ROOT/target/release/trine" "$LIB_DIR/trine"
 
-# OpenTUI frontend (optional, needs Bun at runtime).
-if [ -f "$ROOT/tui/index.ts" ]; then
-  echo "==> installing TUI frontend to $LIB_DIR/tui"
-  rm -rf "$LIB_DIR/tui"
-  mkdir -p "$LIB_DIR/tui"
-  cp -a "$ROOT/tui/." "$LIB_DIR/tui/" 2>/dev/null || true
-  if command -v bun >/dev/null 2>&1; then
-    (cd "$LIB_DIR/tui" && bun install --silent) || echo "[warn] bun install failed — TUI may not start"
-  else
-    echo "[warn] bun not found — 'trine tui' will not work until you run: (cd $LIB_DIR/tui && bun install)"
-  fi
-fi
-
 echo "==> creating launcher $BIN_DIR/trine"
 mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/trine" <<WRAPPER
 #!/usr/bin/env bash
-export TRINE_TUI_DIR="\${TRINE_TUI_DIR:-$LIB_DIR/tui}"
 exec "$LIB_DIR/trine" "\$@"
 WRAPPER
 chmod 0755 "$BIN_DIR/trine"
