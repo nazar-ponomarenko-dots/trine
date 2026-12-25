@@ -279,6 +279,104 @@ impl EventSink for DriveSink {
     }
 }
 
+/// Owns the per-workspace checkpoint store off the async loop. Initialization
+/// and git operations run on blocking threads with an internal timeout, so a
+/// huge workspace can never freeze startup, input handling or turn events.
+struct CheckpointHandle {
+    inner: Arc<Mutex<crate::core::git::GitCheckpoints>>,
+    ready: Arc<AtomicBool>,
+    workspace: PathBuf,
+}
+
+impl CheckpointHandle {
+    fn new(workspace: PathBuf) -> Self {
+        let inner = Arc::new(Mutex::new(crate::core::git::GitCheckpoints::new()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let init_inner = inner.clone();
+        let init_ready = ready.clone();
+        let init_workspace = workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            let ok = init_inner
+                .lock()
+                .ok()
+                .and_then(|mut ck| ck.ensure_repo(&init_workspace))
+                .is_some();
+            init_ready.store(ok, Ordering::Release);
+        });
+        Self {
+            inner,
+            ready,
+            workspace,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    async fn run<T, F>(&self, f: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut crate::core::git::GitCheckpoints) -> T + Send + 'static,
+    {
+        if !self.is_ready() {
+            return None;
+        }
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.lock().ok()?;
+            Some(f(&mut guard))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn snapshot(&self, label: &str) -> Option<String> {
+        let workspace = self.workspace.clone();
+        let label = label.to_string();
+        self.run(move |ck| ck.snapshot_before_turn(&workspace, &label))
+            .await
+            .flatten()
+    }
+
+    async fn commit(&self, label: &str) {
+        let workspace = self.workspace.clone();
+        let label = label.to_string();
+        let _ = self
+            .run(move |ck| ck.commit_after_turn(&workspace, &label))
+            .await;
+    }
+
+    async fn rollback_last(&self) -> Option<String> {
+        let workspace = self.workspace.clone();
+        self.run(move |ck| ck.rollback_last(&workspace))
+            .await
+            .flatten()
+    }
+
+    async fn redo_last(&self) -> Option<String> {
+        let workspace = self.workspace.clone();
+        self.run(move |ck| ck.redo_last(&workspace))
+            .await
+            .flatten()
+    }
+
+    async fn rollback_all(&self) -> Option<String> {
+        let workspace = self.workspace.clone();
+        self.run(move |ck| ck.rollback_all(&workspace))
+            .await
+            .flatten()
+    }
+
+    async fn list(&self, limit: usize) -> Vec<(String, String)> {
+        let workspace = self.workspace.clone();
+        self.run(move |ck| ck.list(&workspace, limit))
+            .await
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TurnKnobs {
     mode: DriveMode,
@@ -567,8 +665,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
     let mut model = options.model.clone();
     let mut turn: Option<JoinHandle<()>> = None;
     let mut queue: VecDeque<String> = VecDeque::new();
-    let mut checkpoints = crate::core::git::GitCheckpoints::new();
-    let git_ready = checkpoints.ensure_repo(&options.workspace).is_some();
+    let checkpoints = CheckpointHandle::new(options.workspace.clone());
     let mut session_id = new_session_id();
     sink.notice("info", &format!("session {session_id}"));
     sink.send(json!({"type": "turbo", "on": turbo}));
@@ -606,9 +703,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
             && let Some(next) = queue.pop_front()
         {
             let mut ckpt_note = String::new();
-            if git_ready
-                && let Some(hash) = checkpoints.snapshot_before_turn(&options.workspace, &next)
-            {
+            if let Some(hash) = checkpoints.snapshot(&next).await {
                 ckpt_note = format!(" · ckpt {hash}");
             }
             sink.send(json!({
@@ -657,9 +752,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 },
                 _ = handle => {
                     turn = None;
-                    if git_ready {
-                        checkpoints.commit_after_turn(&options.workspace, "turn");
-                    }
+                    checkpoints.commit("turn").await;
                     continue;
                 }
             }
@@ -686,8 +779,8 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 if let Some(handle) = was_active.as_ref() {
                     handle.abort();
                 }
-                if was_active.is_some() && git_ready {
-                    match checkpoints.rollback_last(&options.workspace) {
+                if was_active.is_some() && checkpoints.is_ready() {
+                    match checkpoints.rollback_last().await {
                         Some(hash) => {
                             sink.send(json!({"type": "rolled_back", "hash": hash}));
                             sink.notice("info", &format!("interrupted — rolled back to {hash}"));
@@ -765,8 +858,8 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 if turn.is_some() {
                     sink.notice("error", "a turn is running — esc to cancel it first");
                 } else {
-                    let hash = if git_ready {
-                        checkpoints.rollback_last(&options.workspace)
+                    let hash = if checkpoints.is_ready() {
+                        checkpoints.rollback_last().await
                     } else {
                         None
                     };
@@ -796,8 +889,8 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
             "revert_all" => {
                 if turn.is_some() {
                     sink.notice("error", "a turn is running — esc to cancel it first");
-                } else if git_ready {
-                    match checkpoints.rollback_all(&options.workspace) {
+                } else if checkpoints.is_ready() {
+                    match checkpoints.rollback_all().await {
                         Some(hash) => {
                             if let Ok(mut memory) = stateless_memory.lock() {
                                 memory.clear();
@@ -1705,8 +1798,8 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                         ("undo", _) => {
                             if turn.is_some() {
                                 sink.notice("error", "a turn is running — esc to cancel it first");
-                            } else if git_ready {
-                                match checkpoints.rollback_last(&options.workspace) {
+                            } else if checkpoints.is_ready() {
+                                match checkpoints.rollback_last().await {
                                     Some(hash) => {
                                         sink.send(json!({"type": "rolled_back", "hash": hash}));
                                         sink.notice("info", &format!("rolled back to {hash}"));
@@ -1720,8 +1813,8 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                         ("redo", _) => {
                             if turn.is_some() {
                                 sink.notice("error", "a turn is running — esc to cancel it first");
-                            } else if git_ready {
-                                match checkpoints.redo_last(&options.workspace) {
+                            } else if checkpoints.is_ready() {
+                                match checkpoints.redo_last().await {
                                     Some(hash) => {
                                         sink.send(json!({"type": "rolled_back", "hash": hash}));
                                         sink.notice("info", &format!("redone to {hash}"));
@@ -1733,7 +1826,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                             }
                         }
                         ("checkpoints", _) => {
-                            let items = checkpoints.list(&options.workspace, 10);
+                            let items = checkpoints.list(10).await;
                             if items.is_empty() {
                                 sink.notice(
                                     "error",
@@ -1770,10 +1863,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                     options.workspace.display()
                                 );
                                 let mut ckpt_note = String::new();
-                                if git_ready
-                                    && let Some(hash) = checkpoints
-                                        .snapshot_before_turn(&options.workspace, "init AGENTS.md")
-                                {
+                                if let Some(hash) = checkpoints.snapshot("init AGENTS.md").await {
                                     ckpt_note = format!(" · ckpt {hash}");
                                 }
                                 sink.notice("info", &format!("running /init…{ckpt_note}"));
@@ -1829,10 +1919,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                             match retry_text {
                                 Some(text) if turn.is_none() => {
                                     sink.notice("info", "retrying failed turn");
-                                    if git_ready
-                                        && let Some(hash) = checkpoints
-                                            .snapshot_before_turn(&options.workspace, &text)
-                                    {
+                                    if let Some(hash) = checkpoints.snapshot(&text).await {
                                         sink.notice(
                                             "info",
                                             &format!(
@@ -1913,9 +2000,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                     continue;
                 }
                 let mut ckpt_note = String::new();
-                if git_ready
-                    && let Some(hash) = checkpoints.snapshot_before_turn(&options.workspace, text)
-                {
+                if let Some(hash) = checkpoints.snapshot(text).await {
                     ckpt_note = format!(" · ckpt {hash}");
                 }
                 sink.notice(

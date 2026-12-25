@@ -1,30 +1,173 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::core::config::data_dir;
 
 /// Max checkpoints kept in the undo stack (older ones are dropped).
 const STACK_LIMIT: usize = 20;
 
-fn git_init(store: &Path) -> Option<()> {
-    let out = Command::new("git")
-        .args(["init", "-q", "--bare"])
-        .arg(store)
-        .output()
-        .ok()?;
-    out.status.success().then_some(())
+/// Checkpoint git commands must never freeze the agent/CLI on a huge or
+/// pathological workspace. Kill the child if it exceeds this budget.
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a git command with a hard timeout while draining stdout/stderr
+/// concurrently so a chatty command cannot block on a full pipe.
+fn run_git(mut command: Command) -> Option<(bool, String)> {
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stdout {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let _ = stderr_reader.join();
+    let status = status?;
+    Some((status.success(), String::from_utf8_lossy(&stdout).into_owned()))
 }
+
+fn git_init(store: &Path) -> Option<()> {
+    let mut command = Command::new("git");
+    command
+        .args(["init", "-q", "--bare"])
+        .arg(store);
+    run_git(command)?.0.then_some(())
+}
+
 fn git(git_dir: &Path, work_tree: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg(format!("--git-dir={}", git_dir.display()))
         .arg(format!("--work-tree={}", work_tree.display()))
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .args(args);
+    let result = run_git(command);
+    if result.is_none() {
+        // A killed/failed index operation may leave our private store's lock.
+        let _ = std::fs::remove_file(git_dir.join("index.lock"));
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let (success, stdout) = result?;
+    if !success {
+        return None;
+    }
+    Some(stdout.trim().to_string())
+}
+
+/// Root directories, the user's home, and ancestors of home are far too broad
+/// to snapshot with `git add -A` (a home directory can contain gigabytes and
+/// hundreds of thousands of files). Checkpoints are meant for project
+/// workspaces, so silently disable them for these roots.
+fn is_broad_workspace(workspace: &Path) -> bool {
+    let canonical = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    if canonical.parent().is_none() {
+        return true;
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return false;
+    };
+    let home = home.canonicalize().unwrap_or(home);
+    home.starts_with(&canonical)
+}
+
+/// Upper bounds for a checkpoint store. The size estimate is conservative
+/// (logical bytes of tracked files); git blobs are usually a bit smaller.
+const MAX_CHECKPOINT_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_CHECKPOINT_FILES: usize = 100_000;
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct WorkspaceEstimate {
+    files: usize,
+    bytes: u64,
+    allowed: bool,
+}
+
+/// Walk the files git would stage, honoring `.gitignore` and skipping trine's
+/// own state, and stop as soon as either budget is exceeded. That keeps the
+/// preflight check fast even for enormous trees.
+fn estimate_workspace(workspace: &Path, max_files: usize, max_bytes: u64) -> WorkspaceEstimate {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut builder = ignore::WalkBuilder::new(workspace);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(false)
+        .parents(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            name != ".git" && name != ".trine"
+        });
+    for entry in builder.build().flatten() {
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        files = files.saturating_add(1);
+        if let Ok(meta) = entry.metadata() {
+            bytes = bytes.saturating_add(meta.len());
+        }
+        if files > max_files || bytes > max_bytes {
+            return WorkspaceEstimate {
+                files,
+                bytes,
+                allowed: false,
+            };
+        }
+    }
+    WorkspaceEstimate {
+        files,
+        bytes,
+        allowed: true,
+    }
+}
+
+fn checkpoint_budget_ok(workspace: &Path) -> bool {
+    estimate_workspace(workspace, MAX_CHECKPOINT_FILES, MAX_CHECKPOINT_BYTES).allowed
 }
 
 fn git_commit(git_dir: &Path, work_tree: &Path, message: &str) -> Option<String> {
@@ -109,6 +252,10 @@ impl GitCheckpoints {
     }
 
     pub fn ensure_repo(&mut self, workspace: &Path) -> Option<String> {
+        if is_broad_workspace(workspace) || !checkpoint_budget_ok(workspace) {
+            self.enabled = false;
+            return None;
+        }
         #[cfg(test)]
         let root = self.store_root.clone().unwrap_or_else(data_dir);
         #[cfg(not(test))]
@@ -368,6 +515,35 @@ mod tests {
         assert!(!ignores_trine("!.trine/"));
         assert!(!ignores_trine("# .trine/"));
         assert!(!ignores_trine(".trine-old/"));
+    }
+
+    #[test]
+    fn broad_workspace_skips_checkpointing() {
+        let mut ck = GitCheckpoints::new();
+        assert!(ck.ensure_repo(Path::new("/")).is_none());
+        assert!(!ck.enabled, "root workspace should disable checkpoints");
+    }
+
+    #[test]
+    fn workspace_estimate_enforces_file_and_size_budgets() {
+        let temp = TempWorkspace::new("estimate");
+        let ws = temp.dir.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join(".trine")).unwrap();
+        std::fs::write(ws.join("a.txt"), "12345").unwrap();
+        std::fs::write(ws.join("b.txt"), "12345").unwrap();
+        std::fs::write(ws.join(".git/ignored-by-skip"), "x").unwrap();
+        std::fs::write(ws.join(".trine/state"), "x").unwrap();
+        std::fs::write(ws.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(ws.join("ignored.txt"), "x".repeat(1000)).unwrap();
+
+        let ok = estimate_workspace(&ws, 10, 1024);
+        assert!(ok.allowed);
+        assert_eq!(ok.files, 3, "only git-relevant files are counted");
+        assert_eq!(ok.bytes, 22, ".gitignore + two files; ignored/big state excluded");
+
+        assert!(!estimate_workspace(&ws, 2, 1024).allowed);
+        assert!(!estimate_workspace(&ws, 10, 14).allowed);
     }
 
     #[test]
