@@ -1,19 +1,27 @@
-//! Classic CLI frontend: a plain line-oriented terminal REPL over the drive
-//! engine.
+//! Classic CLI frontend: an inline, scrollback-preserving terminal REPL over
+//! the drive engine (the same shape as fx and pi: no alternate screen, no
+//! mouse handling, no full-screen redraw).
 //!
-//! Deliberately minimal and classic: no alternate screen, no mouse handling,
-//! no full-screen redraw. The model's thinking is never rendered; `<summary>`
-//! blocks are shown by default (`--no-summary` or `/summary off` hides them).
-//! Tools and approvals are one line each.
+//! On a TTY it enables raw input with a multiline composer: arrow-key editing,
+//! persistent prompt history (`.trine/history.jsonl`), Tab completion for
+//! slash commands and paths, bracketed paste, a busy spinner and single-key
+//! approvals. Piped stdin keeps the plain line-oriented fallback. The model's
+//! thinking is never rendered; `<summary>` blocks are hidden by default
+//! (`/summary on` shows them).
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::drive::{DriveOptions, DriveSink, drive_loop};
 use crate::providers::LlmProvider;
+
+mod input;
+mod term;
+use input::{EditorAction, InputEvent, Key, LineEditor};
 
 const LOGO: &str = r#"      /\
      /  \    trine
@@ -143,14 +151,46 @@ fn println_line(text: &str) {
     let _ = std::io::stdout().flush();
 }
 
-/// Dim gray for commands and meta lines; plain text when stdout is not a TTY.
-fn gray(text: &str) -> String {
+fn use_color() -> bool {
     use std::io::IsTerminal;
-    if std::io::stdout().is_terminal() {
-        format!("[90m{text}[0m")
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn style(text: &str, code: &str) -> String {
+    if use_color() {
+        format!("\x1b[{code}m{text}\x1b[0m")
     } else {
         text.to_string()
     }
+}
+
+/// Dim gray for commands and meta lines; plain text when stdout is not a TTY.
+fn gray(text: &str) -> String {
+    style(text, "90")
+}
+
+fn dim(text: &str) -> String {
+    style(text, "90")
+}
+
+fn bold(text: &str) -> String {
+    style(text, "1")
+}
+
+fn cyan(text: &str) -> String {
+    style(text, "36")
+}
+
+fn green(text: &str) -> String {
+    style(text, "32")
+}
+
+fn yellow(text: &str) -> String {
+    style(text, "33")
+}
+
+fn red(text: &str) -> String {
+    style(text, "31")
 }
 
 fn render_providers_text(event: &serde_json::Value) -> String {
@@ -203,6 +243,52 @@ const FORWARDED_COMMANDS: &[&str] = &[
     "retry",
     "queue_remove",
     "queue_pop",
+];
+
+const SLASH_COMMANDS: &[&str] = &[
+    "/help",
+    "/h",
+    "/?",
+    "/quit",
+    "/exit",
+    "/q",
+    "/cancel",
+    "/esc",
+    "/models",
+    "/providers",
+    "/model",
+    "/provider",
+    "/provider-add",
+    "/provider-update",
+    "/reload",
+    "/mode",
+    "/structured",
+    "/epoch",
+    "/turbo",
+    "/plan",
+    "/class",
+    "/oracle",
+    "/oracle-model",
+    "/context",
+    "/stats",
+    "/handoff",
+    "/compact",
+    "/undo",
+    "/redo",
+    "/checkpoints",
+    "/init",
+    "/retry",
+    "/queue",
+    "/queue_remove",
+    "/queue_pop",
+    "/sessions",
+    "/resume",
+    "/summary",
+    "/copy",
+    "/export",
+    "/mcp",
+    "/new",
+    "/clear",
 ];
 
 fn print_flush(text: &str) {
@@ -444,59 +530,326 @@ fn render_provider_models(event: &serde_json::Value) -> String {
     }
 }
 
-/// Tracks whether the prompt line is currently on screen so log lines never
-/// get glued to it.
-#[derive(Default)]
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const PROMPT_PLAIN: &str = "trine › ";
+const APPROVAL_PLAIN: &str = "approve [y]es [n]o [a]lways [esc] › ";
+const BUSY_PLAIN: &str = "working · esc cancel › ";
+
+fn expand_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Lays out the multiline prompt inside `cols` columns. Returns the rendered
+/// rows, the caret row index and the caret column (0-based display column).
+fn prompt_layout(
+    buffer: &str,
+    cursor: usize,
+    prefix_plain: &str,
+    prefix_ansi: &str,
+    cols: usize,
+) -> (Vec<String>, usize, usize) {
+    let pw = prefix_plain.chars().count();
+    let avail = cols.saturating_sub(pw).saturating_sub(1).max(1);
+    let cursor = cursor.min(buffer.len());
+    let mut rows = Vec::new();
+    let lines: Vec<&str> = buffer.split('\n').collect();
+    let mut rows_before = 0usize;
+    let mut caret_row = 0usize;
+    let mut caret_in_line = 0usize;
+    let cursor_line = buffer[..cursor].matches('\n').count();
+    let cursor_prefix_line = buffer[..cursor].rsplit('\n').next().unwrap_or("");
+    let cursor_col = expand_line(cursor_prefix_line).chars().count();
+    for (line_index, line) in lines.iter().enumerate() {
+        let expanded = expand_line(line);
+        let chars: Vec<char> = expanded.chars().collect();
+        let chunks: Vec<String> = if chars.is_empty() {
+            vec![String::new()]
+        } else {
+            chars
+                .chunks(avail)
+                .map(|chunk| chunk.iter().collect())
+                .collect()
+        };
+        if line_index < cursor_line {
+            rows_before += chunks.len();
+        } else if line_index == cursor_line {
+            caret_row = rows_before
+                + if cursor_col == 0 {
+                    0
+                } else {
+                    (cursor_col - 1) / avail
+                };
+            caret_in_line = if cursor_col == 0 {
+                0
+            } else {
+                ((cursor_col - 1) % avail) + 1
+            };
+            if caret_row >= rows_before + chunks.len() {
+                caret_row = rows_before + chunks.len() - 1;
+            }
+        }
+        for (chunk_index, chunk) in chunks.into_iter().enumerate() {
+            let row = if line_index == 0 && chunk_index == 0 {
+                format!("{prefix_ansi}{chunk}")
+            } else {
+                format!("{}{chunk}", " ".repeat(pw))
+            };
+            rows.push(row);
+        }
+    }
+    let mut caret_col = pw + caret_in_line;
+    if caret_col >= cols {
+        caret_col = cols.saturating_sub(1);
+    }
+    (rows, caret_row, caret_col)
+}
+
+fn clear_prompt_width() -> usize {
+    term::terminal_cols().max(20)
+}
+
+/// Inline terminal UI: keeps the composer at the bottom of scrollback while
+/// model output, tools and notices print above it. In non-TTY mode it falls
+/// back to the original plain line-oriented output.
 struct ClassicUi {
+    raw: bool,
     busy: bool,
     prompt_shown: bool,
+    at_line_start: bool,
+    drawn_rows: usize,
+    caret_row: usize,
+    cols: usize,
+    spinner: usize,
+    approval_active: bool,
+    editor: LineEditor,
+    last_interrupt: Option<Instant>,
+    status_printed: bool,
+    mode: String,
 }
 
 impl ClassicUi {
-    fn prompt(&mut self) {
-        if !self.busy && !self.prompt_shown {
-            print("\ntrine> ");
-            self.prompt_shown = true;
+    fn new(raw: bool, editor: LineEditor, mode: String) -> Self {
+        Self {
+            raw,
+            busy: false,
+            prompt_shown: false,
+            at_line_start: true,
+            drawn_rows: 0,
+            caret_row: 0,
+            cols: clear_prompt_width(),
+            spinner: 0,
+            approval_active: false,
+            editor,
+            last_interrupt: None,
+            status_printed: false,
+            mode,
+        }
+    }
+
+    fn write(&self, text: &str) {
+        print_flush(text);
+    }
+
+    fn erase_prompt(&mut self) {
+        if !self.raw || self.drawn_rows == 0 {
+            return;
+        }
+        let down = self.drawn_rows.saturating_sub(1 + self.caret_row);
+        let mut seq = String::new();
+        if down > 0 {
+            seq.push_str(&format!("\x1b[{down}B"));
+        }
+        seq.push('\r');
+        if self.drawn_rows > 1 {
+            seq.push_str(&format!("\x1b[{}A", self.drawn_rows - 1));
+        }
+        seq.push_str("\x1b[J");
+        self.write(&seq);
+        self.drawn_rows = 0;
+        self.caret_row = 0;
+    }
+
+    fn ensure_line_start(&mut self) {
+        if !self.at_line_start {
+            self.write("\n");
+            self.at_line_start = true;
         }
     }
 
     fn line(&mut self, text: &str) {
-        if self.prompt_shown {
-            self.prompt_shown = false;
-            println_line("");
+        if !self.raw {
+            if self.prompt_shown {
+                self.prompt_shown = false;
+                println_line("");
+            }
+            println_line(text);
+            return;
         }
-        println_line(text);
+        self.erase_prompt();
+        self.ensure_line_start();
+        self.write(text);
+        if !text.ends_with('\n') {
+            self.write("\n");
+        }
+        self.at_line_start = true;
+        self.redraw();
     }
 
     fn text(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        if self.prompt_shown {
-            self.prompt_shown = false;
-            print("\n");
+        if !self.raw {
+            if self.prompt_shown {
+                self.prompt_shown = false;
+                self.write("\n");
+            }
+            print(text);
+            return;
         }
-        print(text);
+        self.erase_prompt();
+        self.write(text);
+        self.at_line_start = text.ends_with('\n');
+        if self.at_line_start {
+            self.redraw();
+        }
+    }
+
+    fn prompt(&mut self) {
+        if self.raw {
+            self.redraw();
+            return;
+        }
+        if !self.busy && !self.prompt_shown {
+            print("\ntrine> ");
+            self.prompt_shown = true;
+        }
     }
 
     fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
-        self.prompt_shown = false;
+        if self.raw {
+            if busy {
+                self.spinner = 0;
+            }
+            self.redraw();
+        } else {
+            self.prompt_shown = false;
+        }
+    }
+
+    fn redraw(&mut self) {
+        if !self.raw || !self.at_line_start {
+            return;
+        }
+        self.erase_prompt();
+        self.cols = term::terminal_cols().max(20);
+        let (prefix_plain, prefix_ansi) = if self.approval_active {
+            (APPROVAL_PLAIN.to_string(), yellow(APPROVAL_PLAIN))
+        } else if self.busy {
+            let frame = SPINNER[self.spinner % SPINNER.len()];
+            let plain = format!("{frame} {BUSY_PLAIN}");
+            let ansi = format!("{} {}", cyan(frame), dim(BUSY_PLAIN));
+            (plain, ansi)
+        } else if self.mode.is_empty() {
+            (
+                PROMPT_PLAIN.to_string(),
+                format!("{} {}", cyan(&bold("trine")), cyan("› ")),
+            )
+        } else {
+            (
+                format!("trine · {} · › ", self.mode),
+                format!(
+                    "{} {} {}",
+                    cyan(&bold("trine")),
+                    dim(&format!("· {} ·", self.mode)),
+                    cyan("› ")
+                ),
+            )
+        };
+        let (buffer, cursor) = if self.approval_active {
+            ("", 0)
+        } else {
+            (self.editor.buffer(), self.editor.cursor())
+        };
+        let (rows, caret_row, caret_col) =
+            prompt_layout(buffer, cursor, &prefix_plain, &prefix_ansi, self.cols);
+        let body = rows.join("\r\n");
+        let mut seq = body;
+        let rows_len = rows.len();
+        let up = rows_len.saturating_sub(1 + caret_row);
+        if up > 0 {
+            seq.push_str(&format!("\x1b[{up}A"));
+        }
+        seq.push('\r');
+        if caret_col > 0 {
+            seq.push_str(&format!("\x1b[{}C", caret_col));
+        }
+        self.write(&seq);
+        self.drawn_rows = rows_len;
+        self.caret_row = caret_row;
+    }
+
+    fn tick_spinner(&mut self) {
+        if !self.raw || !self.busy {
+            return;
+        }
+        self.spinner = (self.spinner + 1) % SPINNER.len();
+        self.redraw();
+    }
+
+    fn clear_screen(&mut self) {
+        if !self.raw {
+            return;
+        }
+        self.drawn_rows = 0;
+        self.caret_row = 0;
+        self.at_line_start = true;
+        self.write("\x1b[2J\x1b[H");
+        self.redraw();
+    }
+
+    fn set_approval(&mut self, active: bool) {
+        self.approval_active = active;
+        if self.raw {
+            self.redraw();
+        }
     }
 }
 
 /// Interactive classic CLI over the drive engine. Thinking is never
-/// rendered; summaries are shown unless `show_summary` is off.
+/// rendered; `<summary>` blocks are hidden by default.
 pub async fn run_classic_cli(
     options: DriveOptions,
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<Arc<dyn LlmProvider>>,
-    show_summary: bool,
 ) -> Result<(), String> {
-    let workspace = options.workspace.display().to_string();
+    let workspace_path = options.workspace.clone();
+    let workspace = workspace_path.display().to_string();
     let initial_provider = options.provider.clone();
     let initial_model = options.model.clone();
     let initial_mode = options.mode.as_str().to_string();
+    let raw_guard = if term::is_interactive() {
+        term::RawMode::enter()
+    } else {
+        None
+    };
+    let raw = raw_guard.is_some();
+    let history_path = input::history_path(&workspace_path);
+    let editor = LineEditor::new(input::load_history(&history_path));
+    let mut input_rx = if raw {
+        term::spawn_key_reader()
+    } else {
+        term::spawn_line_reader()
+    };
     let (sink, mut events) = DriveSink::channel();
     let (mut input, engine_input) = tokio::io::duplex(64 * 1024);
     let engine = tokio::spawn(async move {
@@ -513,20 +866,20 @@ pub async fn run_classic_cli(
     println_line(&banner());
     let mut current_provider = initial_provider;
     let mut current_model = initial_model;
-    let mut current_mode = initial_mode;
+    let mut current_mode = initial_mode.clone();
     // The engine pushes the provider list on startup and after switches; only
     // echo it when the user asked (or a switch needs confirmation).
     let mut render_providers = false;
     let mut render_turbo = false;
-    let mut show_summary = show_summary;
+    let mut show_summary = false;
     let mut filter = SummaryFilter::new(show_summary);
-    let mut ui = ClassicUi::default();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut ui = ClassicUi::new(raw, editor, initial_mode);
     let mut chat = String::new();
     // (uncached in, cached in, cache write, output)
     let mut usage = (0u64, 0u64, 0u64, 0u64);
     let mut queue_items: Vec<String> = Vec::new();
     let mut mcp_servers: Vec<serde_json::Value> = Vec::new();
+    let mut pending_approval: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -555,7 +908,7 @@ pub async fn run_classic_cli(
                         if render_turbo {
                             render_turbo = false;
                             let on = event.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-                            ui.line(&gray(&format!(
+                            ui.line(&dim(&format!(
                                 "turbo {}",
                                 if on { "on" } else { "off" }
                             )));
@@ -574,6 +927,13 @@ pub async fn run_classic_cli(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        if ui.raw && !ui.status_printed && !current_model.is_empty() {
+                            ui.status_printed = true;
+                            ui.line(&dim(&format!(
+                                "{} · {} · {} · {}",
+                                current_provider, current_model, current_mode, workspace
+                            )));
+                        }
                         if render_providers {
                             render_providers = false;
                             ui.line(&render_providers_text(&event));
@@ -607,7 +967,8 @@ pub async fn run_classic_cli(
                     "mode_changed" => {
                         let mode = event.get("mode").and_then(|v| v.as_str()).unwrap_or("");
                         current_mode = mode.to_string();
-                        ui.line(&format!("[mode] {mode}"));
+                        ui.mode = mode.to_string();
+                        ui.line(&format!("{} {}", dim("[mode]"), bold(mode)));
                         ui.prompt();
                     }
                     "plan_changed" => {
@@ -654,39 +1015,37 @@ pub async fn run_classic_cli(
                     "tool_started" => {
                         let name = event.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                         let summary = event.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&gray(&format!("[{name}] {summary}")));
+                        ui.line(&format!("{} {} {}", cyan("●"), bold(name), dim(summary)));
                     }
                     "tool_finished" => {
                         let name = event.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
                         let error = event.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                         let preview = event.get("preview").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&gray(&format!(
-                            "[{name}] {} {preview}",
-                            if error { "error" } else { "ok" }
-                        )));
+                        if error {
+                            ui.line(&format!("{} {} {}", red("✗"), bold(name), red(preview)));
+                        } else {
+                            ui.line(&format!("{} {} {}", green("✓"), bold(name), dim(preview)));
+                        }
                     }
                     "approval" => {
                         let id = event.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let command = event.get("command").and_then(|v| v.as_str()).unwrap_or("");
                         let detail = event.get("detail").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[approval] {command}"));
+                        ui.line(&format!("{} {}", yellow("[approval]"), bold(command)));
                         if !detail.is_empty() {
-                            for line in detail.lines().take(20) {
-                                println_line(&format!("  {line}"));
-                            }
+                            let text: String = detail
+                                .lines()
+                                .take(20)
+                                .map(|line| format!("  {line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.line(&dim(&text));
                         }
-                        print_flush("[y]es / [n]o / [a]lways: ");
-                        let answer = lines.next_line().await.ok().flatten().unwrap_or_default();
-                        let answer = answer.trim().to_ascii_lowercase();
-                        let allow = matches!(answer.as_str(), "y" | "yes" | "a" | "always");
-                        let command_json = json!({
-                            "type": "approval",
-                            "id": id,
-                            "allow": allow,
-                            "always": matches!(answer.as_str(), "a" | "always"),
-                        });
-                        let _ = input.write_all(format!("{command_json}\n").as_bytes()).await;
-                        let _ = input.flush().await;
+                        pending_approval = Some(id);
+                        ui.set_approval(true);
+                        if !ui.raw {
+                            print_flush("[y]es / [n]o / [a]lways: ");
+                        }
                     }
                     "turn_start" => {
                         ui.set_busy(true);
@@ -710,7 +1069,7 @@ pub async fn run_classic_cli(
                     }
                     "step_error" => {
                         let message = event.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[error] {message}"));
+                        ui.line(&red(&format!("[error] {message}")));
                         ui.prompt();
                     }
                     "notice" => {
@@ -722,14 +1081,19 @@ pub async fn run_classic_cli(
                         let startup_noise = level == "info"
                             && (text.starts_with("session cli-") || text.starts_with("ready — "));
                         if !startup_noise {
-                            ui.line(&gray(&format!("[{level}] {text}")));
+                            let styled = match level {
+                                "error" => red(&format!("[error] {text}")),
+                                "warn" => yellow(&format!("[warn] {text}")),
+                                _ => dim(&format!("[info] {text}")),
+                            };
+                            ui.line(&styled);
                             ui.prompt();
                         }
                     }
                     "epoch_compacted" => {
                         let epoch = event.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
                         let reason = event.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[epoch {epoch}] compacted — {reason}"));
+                        ui.line(&yellow(&format!("[epoch {epoch}] compacted — {reason}")));
                         ui.prompt();
                     }
                     "queued" | "dequeued" => {
@@ -755,13 +1119,119 @@ pub async fn run_classic_cli(
                     _ => {}
                 }
             }
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break };
+            input_event = input_rx.recv() => {
+                let Some(input_event) = input_event else { break };
+                if let Some(approval_id) = pending_approval.take() {
+                    let answer = match &input_event {
+                        InputEvent::Line(line) => line.trim().to_ascii_lowercase(),
+                        InputEvent::Key(Key::Char(ch)) => ch.to_ascii_lowercase().to_string(),
+                        InputEvent::Key(Key::Enter)
+                        | InputEvent::Key(Key::Esc)
+                        | InputEvent::Key(Key::CtrlC)
+                        | InputEvent::Key(Key::CtrlD)
+                        | InputEvent::Eof => "n".to_string(),
+                        _ => {
+                            pending_approval = Some(approval_id);
+                            continue;
+                        }
+                    };
+                    if !matches!(answer.as_str(), "y" | "yes" | "n" | "no" | "a" | "always") {
+                        pending_approval = Some(approval_id);
+                        continue;
+                    }
+                    ui.set_approval(false);
+                    let allow = matches!(answer.as_str(), "y" | "yes" | "a" | "always");
+                    let always = matches!(answer.as_str(), "a" | "always");
+                    let command_json = json!({
+                        "type": "approval",
+                        "id": approval_id,
+                        "allow": allow,
+                        "always": always,
+                    });
+                    let _ = input.write_all(format!("{command_json}\n").as_bytes()).await;
+                    let _ = input.flush().await;
+                    if ui.raw {
+                        ui.redraw();
+                    }
+                    continue;
+                }
+                let line = match input_event {
+                    InputEvent::Line(line) => line,
+                    InputEvent::Eof => {
+                        let _ = input.write_all(b"{\"type\":\"quit\"}\n").await;
+                        break;
+                    }
+                    InputEvent::Key(key) => {
+                        let action =
+                            ui.editor
+                                .handle_key(key.clone(), SLASH_COMMANDS, &workspace_path);
+                        match action {
+                            EditorAction::Submit(text) => {
+                                if ui.raw {
+                                    ui.redraw();
+                                }
+                                text
+                            }
+                            EditorAction::None => {
+                                if ui.raw {
+                                    ui.redraw();
+                                }
+                                continue;
+                            }
+                            EditorAction::ClearScreen => {
+                                ui.clear_screen();
+                                continue;
+                            }
+                            EditorAction::Eof => {
+                                let _ = input.write_all(b"{\"type\":\"quit\"}\n").await;
+                                break;
+                            }
+                            EditorAction::Interrupt => {
+                                let ctrl_c = matches!(key, Key::CtrlC);
+                                if ui.busy {
+                                    let _ = input.write_all(b"{\"type\":\"cancel\"}\n").await;
+                                    let _ = input.flush().await;
+                                    if ui.raw {
+                                        ui.redraw();
+                                    }
+                                    continue;
+                                }
+                                if !ui.editor.is_empty() {
+                                    ui.editor.clear();
+                                    ui.last_interrupt = None;
+                                    if ui.raw {
+                                        ui.redraw();
+                                    }
+                                    continue;
+                                }
+                                if ctrl_c {
+                                    if ui
+                                        .last_interrupt
+                                        .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                                    {
+                                        let _ = input.write_all(b"{\"type\":\"quit\"}\n").await;
+                                        break;
+                                    }
+                                    ui.last_interrupt = Some(Instant::now());
+                                    ui.line(&dim("(press Ctrl+C again to exit)"));
+                                    continue;
+                                }
+                                if ui.raw {
+                                    ui.redraw();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
                 ui.prompt_shown = false;
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     ui.prompt();
                     continue;
+                }
+                if !trimmed.starts_with('/') {
+                    input::append_history(&history_path, &line);
                 }
                 let command = if let Some(rest) = trimmed.strip_prefix('/') {
                     let (name, arg) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -947,12 +1417,14 @@ pub async fn run_classic_cli(
                             ui.line("  /retry                        retry the last failed turn");
                             ui.line("  /queue  /queue_remove <i>  /queue_pop  manage queued prompts");
                             ui.line("  /sessions  /resume <name>     list and resume session transcripts");
-                            ui.line("  /summary [on|off]             show or hide <summary> blocks");
+                            ui.line("  /summary [on|off]             show <summary> blocks (hidden by default)");
                             ui.line("  /copy [code]  /export         clipboard / export .trine/chat-export.md");
                             ui.line("  /mcp                          MCP servers and their tools");
                             ui.line("  /new  /clear                  fresh session");
                             ui.line("  /cancel                       interrupts the running turn and rolls back");
                             ui.line("  /quit                         leave trine (ctrl+d also exits)");
+                            ui.line("keys: Enter send · Alt+Enter or Ctrl+J newline · Tab complete · Up/Down history");
+                            ui.line("      Ctrl+C cancel/clear (twice exits) · Ctrl+D exit · Ctrl+L clear screen · Ctrl+U/K/W edit");
                             ui.line("anything else is sent to the agent");
                             ui.prompt();
                             continue;
@@ -976,10 +1448,17 @@ pub async fn run_classic_cli(
                 }
                 let _ = input.write_all(format!("{command}\n").as_bytes()).await;
                 let _ = input.flush().await;
+                if ui.raw {
+                    ui.redraw();
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(120)), if ui.raw && ui.busy => {
+                ui.tick_spinner();
             }
         }
     }
     engine.abort();
+    drop(raw_guard);
     Ok(())
 }
 
@@ -1082,6 +1561,35 @@ mod tests {
         assert!(exported.contains("mode: auto"), "{exported}");
         assert_eq!(last_code_block(chat).as_deref(), Some("let b = 2;"));
         assert_eq!(last_code_block("no fences"), None);
+    }
+
+    #[test]
+    fn prompt_layout_wraps_multiline_and_places_caret() {
+        let (rows, caret_row, caret_col) = prompt_layout("hello", 5, "trine › ", "T>> ", 40);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(caret_row, 0);
+        assert!(caret_col > 5);
+
+        let (rows, caret_row, _) = prompt_layout(
+            "first\nsecond line",
+            "first\nsec".len(),
+            "trine › ",
+            "T>> ",
+            40,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(caret_row, 1);
+
+        let (rows, caret_row, caret_col) = prompt_layout("abcdefghij", 10, "p> ", "p> ", 8);
+        assert!(rows.len() >= 2, "{rows:?}");
+        assert_eq!(caret_row, rows.len() - 1);
+        assert!(caret_col < 8);
+
+        let (rows, caret_row, caret_col) =
+            prompt_layout("a\nb\n", "a\nb\n".len(), "p> ", "p> ", 20);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(caret_row, 2);
+        assert_eq!(caret_col, 3);
     }
 
     #[test]

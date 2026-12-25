@@ -126,10 +126,6 @@ struct CliArgs {
     /// Optional hard cap on agent steps. Unlimited by default.
     #[arg(long = "max-steps")]
     max_steps: Option<usize>,
-
-    /// Hide `<summary>` blocks in the classic CLI (shown by default).
-    #[arg(long = "no-summary")]
-    no_summary: bool,
 }
 
 #[derive(Debug, Args)]
@@ -495,9 +491,8 @@ fn build_engine(mut args: CliArgs) -> Result<EngineParts, String> {
 }
 
 async fn run_cli_command(args: CliArgs) -> Result<(), String> {
-    let show_summary = !args.no_summary;
     let (options, primary, fallbacks) = build_engine(args)?;
-    trine::cli::run_classic_cli(options, primary, fallbacks, show_summary).await
+    trine::cli::run_classic_cli(options, primary, fallbacks).await
 }
 
 async fn run_drive_command(args: CliArgs) -> Result<(), String> {
