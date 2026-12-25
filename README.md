@@ -116,7 +116,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 ### UI (`src/cli.rs`, `src/drive.rs`)
 
-- **Classic CLI** (`trine cli`): a plain line-oriented terminal UI with no full-screen alternate buffer and no mouse handling. It prints the version banner, streams assistant text, shows one line per tool call, asks approvals on stdin, and hides all thinking; `<summary>` blocks are shown by default (`--no-summary` or `/summary off` hides them). It runs the drive engine, so modes, sessions and tools are shared with the headless bridge. Slash commands: `/models`, `/providers`, `/model`, `/provider`, `/provider-add`, `/provider-update`, `/reload`, `/mode`, `/structured`, `/epoch`, `/turbo`, `/plan`, `/class`, `/oracle`, `/oracle-model`, `/context`, `/stats`, `/handoff`, `/compact`, `/undo`, `/redo`, `/checkpoints`, `/init`, `/retry`, `/queue`, `/queue_remove`, `/queue_pop`, `/sessions`, `/resume`, `/summary`, `/copy`, `/export`, `/mcp`, `/new`, `/clear`, `/cancel`, `/help`, `/quit`.
+- **Classic CLI** (`trine cli`): an inline, scrollback-preserving terminal UI with no full-screen alternate buffer and no mouse handling. On a TTY it uses raw-mode input with a multiline composer: arrow-key editing, persistent prompt history (`.trine/history.jsonl`), Tab completion for slash commands and workspace paths, bracketed paste (control bytes sanitized), Enter to send and Alt+Enter/Ctrl+J for a newline, Ctrl+C to cancel a turn or clear the line (twice on an empty line exits), Ctrl+D to exit, Ctrl+L to clear, and a busy spinner with `esc cancel` hint. Tool calls render as compact `● tool` / `✓ tool` lines, approvals are single-key (`y`/`n`/`a`/`esc`), errors and warnings are colored (respecting `NO_COLOR`), all thinking and `<summary>` blocks are hidden by default (`/summary on` shows summaries). Piped stdin keeps the plain line-oriented fallback. Slash commands: `/models`, `/providers`, `/model`, `/provider`, `/provider-add`, `/provider-update`, `/reload`, `/mode`, `/structured`, `/epoch`, `/turbo`, `/plan`, `/class`, `/oracle`, `/oracle-model`, `/context`, `/stats`, `/handoff`, `/compact`, `/undo`, `/redo`, `/checkpoints`, `/init`, `/retry`, `/queue`, `/queue_remove`, `/queue_pop`, `/sessions`, `/resume`, `/summary`, `/copy`, `/export`, `/mcp`, `/new`, `/clear`, `/cancel`, `/help`, `/quit`.
 - **Headless bridge** (`trine drive`): JSON-lines over stdio for external frontends.
 
 ---
@@ -125,6 +125,7 @@ Runs a `tasks × modes × models` matrix in isolated sandboxes and collects the 
 
 ```text
 trine/
+├── install.sh         # curl-able installer (release asset or source build)
 ├── core/              # core engine (crate `trine-core`): fs, exec, MCP,
 │                      # transcript, snapshot, hashline; no CLI, no UI, no modes
 ├── src/               # shell: CLI, drive, modes, tools, hooks, skills
@@ -161,17 +162,33 @@ cargo build --release
 cargo build --no-default-features
 ```
 
-Install system-wide (Arch-oriented helper script):
+Install with the one-line installer (Linux/macOS, x86_64/aarch64):
 
 ```bash
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash
 ```
 
-Or build and install locally, so `trine` just works as a command (installs to
-`~/.local/bin`, updates PATH in your shell rc, re-runnable after pulling):
+The installer uses a prebuilt release asset `trine-<target>.tar.gz` when one is
+published; otherwise it downloads the source archive and builds it with Cargo
+(requires Rust 1.95+). It installs to `~/.local/bin` and updates PATH in your
+shell rc (`TRINE_NO_RC=1` skips rc edits; `TRINE_PREFIX=/usr/local` or
+`--prefix DIR` changes the location). Useful options:
 
 ```bash
-./trine.sh                 # PREFIX=/usr ./trine.sh for another location
+# Pin a release tag, or force a source build from a branch/tag
+curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash -s -- --version v0.1.0
+TRINE_REF=main TRINE_FROM_SOURCE=1 curl -fsSL https://raw.githubusercontent.com/nazar-ponomarenko-dots/trine/main/install.sh | bash
+# Lean build without C/SQLite (`memory`)
+... | bash -s -- --no-default-features
+```
+
+From a checkout, the same installer builds local source; these helpers are kept
+for convenience:
+
+```bash
+./install.sh               # local build + install to ~/.local/bin
+./trine.sh                 # same as above (PREFIX=/usr ./trine.sh for another location)
+./scripts/install.sh       # run tests + release build + install to /usr/local
 ```
 
 ---
