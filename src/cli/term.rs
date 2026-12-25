@@ -84,7 +84,15 @@ mod unix {
                 }
                 let mut raw = original;
                 raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
-                raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INPCK | libc::ISTRIP);
+                raw.c_iflag &= !(libc::IGNBRK
+                    | libc::BRKINT
+                    | libc::PARMRK
+                    | libc::ISTRIP
+                    | libc::INLCR
+                    | libc::IGNCR
+                    | libc::ICRNL
+                    | libc::IXON
+                    | libc::INPCK);
                 raw.c_cc[libc::VMIN] = 1;
                 raw.c_cc[libc::VTIME] = 0;
                 if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
@@ -209,15 +217,25 @@ mod unix {
 
         fn read_paste(&mut self) -> String {
             const END: &[u8] = b"\x1b[201~";
+            const LIMIT: usize = 4 * 1024 * 1024;
             let mut bytes = Vec::new();
+            let mut tail: Vec<u8> = Vec::new();
             while let Some(byte) = self.next_blocking() {
-                bytes.push(byte);
-                if bytes.ends_with(END) {
-                    bytes.truncate(bytes.len() - END.len());
+                tail.push(byte);
+                if tail.len() > END.len() {
+                    let old = tail.remove(0);
+                    if bytes.len() < LIMIT {
+                        bytes.push(old);
+                    }
+                }
+                if tail.as_slice() == END {
+                    tail.clear();
                     break;
                 }
-                if bytes.len() > 4 * 1024 * 1024 {
-                    break;
+            }
+            for byte in tail {
+                if bytes.len() < LIMIT {
+                    bytes.push(byte);
                 }
             }
             String::from_utf8_lossy(&bytes).into_owned()
@@ -267,6 +285,18 @@ mod unix {
                             "200" => Some(Key::Paste(self.read_paste())),
                             _ => None,
                         },
+                        b'u' => {
+                            // Kitty keyboard protocol: Enter with Shift/Alt
+                            // inserts a newline; plain Enter submits.
+                            let mut parts = params.split(';');
+                            match (parts.next(), parts.next()) {
+                                (Some("13"), Some(modifier)) if modifier != "1" => {
+                                    Some(Key::Newline)
+                                }
+                                (Some("13"), _) => Some(Key::Enter),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     }
                 }
@@ -301,8 +331,7 @@ mod unix {
                 0x17 => Some(Key::CtrlW),
                 0x01 => Some(Key::CtrlA),
                 0x05 => Some(Key::CtrlE),
-                b'\r' => Some(Key::Enter),
-                b'\n' => Some(Key::Newline),
+                b'\r' | b'\n' => Some(Key::Enter),
                 0x7f | 0x08 => Some(Key::Backspace),
                 b'\t' => Some(Key::Tab),
                 0x1b => self.read_escape(),

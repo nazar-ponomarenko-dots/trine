@@ -107,6 +107,13 @@ impl LineEditor {
         self.completion = None;
     }
 
+    pub fn set_buffer(&mut self, text: &str) {
+        self.buffer = text.to_string();
+        self.cursor = self.buffer.len();
+        self.history_index = None;
+        self.completion = None;
+    }
+
     fn insert_text(&mut self, text: &str) {
         self.buffer.insert_str(self.cursor, text);
         self.cursor += text.len();
@@ -240,12 +247,8 @@ impl LineEditor {
                     .collect::<Vec<_>>(),
                 true,
             )
-        } else if token.contains('/') || token.starts_with('.') || token.starts_with('~') {
-            (complete_path(&token, workspace, first_word), false)
-        } else if first_word {
-            (complete_path(&token, workspace, true), false)
         } else {
-            (Vec::new(), false)
+            (complete_path(&token, workspace), false)
         };
         if items.is_empty() {
             return false;
@@ -324,7 +327,8 @@ impl LineEditor {
                     self.clear();
                     return EditorAction::None;
                 }
-                if self.history.last().is_none_or(|last| last != &text) {
+                let persist = !text.trim_start().starts_with('/');
+                if persist && self.history.last().is_none_or(|last| last != &text) {
                     self.history.push(text.clone());
                 }
                 self.clear();
@@ -427,14 +431,12 @@ pub fn sanitize_paste(text: &str) -> String {
     out
 }
 
-fn complete_path(token: &str, workspace: &Path, root_only: bool) -> Vec<String> {
+fn complete_path(token: &str, workspace: &Path) -> Vec<String> {
     let (dir_part, file_part) = match token.rfind('/') {
         Some(index) => (&token[..=index], &token[index + 1..]),
         None => ("", token),
     };
-    let dir = if root_only && dir_part.is_empty() {
-        workspace.to_path_buf()
-    } else if let Some(rest) = dir_part.strip_prefix("~/") {
+    let dir = if let Some(rest) = dir_part.strip_prefix("~/") {
         match std::env::var_os("HOME") {
             Some(home) => PathBuf::from(home).join(rest),
             None => PathBuf::from(dir_part),
@@ -520,6 +522,7 @@ pub fn append_history(path: &Path, text: &str) {
             .open(path)
         {
             let _ = writeln!(file, "{line}");
+            let _ = crate::core::secrets::restrict_file(path);
         }
     }
     trim_history_file(path);
@@ -543,6 +546,7 @@ fn trim_history_file(path: &Path) {
         .collect();
     let tmp = path.with_extension("jsonl.tmp");
     if std::fs::write(&tmp, body).is_ok() {
+        let _ = crate::core::secrets::restrict_file(&tmp);
         let _ = std::fs::rename(tmp, path);
     }
 }
@@ -668,6 +672,15 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_paths_after_arguments_too() {
+        let ws = temp_workspace();
+        let mut editor = LineEditor::new(Vec::new());
+        type_text(&mut editor, "read RE", ws.path());
+        editor.handle_key(Key::Tab, COMMANDS, ws.path());
+        assert_eq!(editor.buffer(), "read README.md");
+    }
+
+    #[test]
     fn ctrl_d_is_eof_only_on_empty_line() {
         let ws = temp_workspace();
         let mut editor = LineEditor::new(Vec::new());
@@ -682,6 +695,24 @@ mod tests {
             EditorAction::None
         );
         assert_eq!(editor.buffer(), "bc");
+    }
+
+    #[test]
+    fn slash_commands_stay_out_of_history_and_set_buffer_works() {
+        let ws = temp_workspace();
+        let mut editor = LineEditor::new(Vec::new());
+        type_text(
+            &mut editor,
+            "/provider-add name=x api_key=sk-secret",
+            ws.path(),
+        );
+        let action = editor.handle_key(Key::Enter, COMMANDS, ws.path());
+        assert!(matches!(action, EditorAction::Submit(_)));
+        editor.handle_key(Key::Up, COMMANDS, ws.path());
+        assert_eq!(editor.buffer(), "");
+        editor.set_buffer("queued text");
+        assert_eq!(editor.buffer(), "queued text");
+        assert_eq!(editor.cursor(), "queued text".len());
     }
 
     #[test]

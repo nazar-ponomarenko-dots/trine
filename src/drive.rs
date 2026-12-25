@@ -434,6 +434,7 @@ fn spawn_turn(
                     *slot = Some(turn_text.clone());
                 }
                 turn_sink.notice("error", &error);
+                turn_sink.send(json!({"type": "turn_done"}));
             }
         }
     })
@@ -702,6 +703,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                         &format!("turn cancelled — {} queued, next starts", queue.len()),
                     );
                 }
+                sink.send(json!({"type": "turn_done"}));
             }
             "turbo" => {
                 turbo = command
@@ -865,6 +867,13 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                 }
             }
             "resume" => {
+                if turn.is_some() {
+                    sink.notice(
+                        "error",
+                        "a turn is running — wait for it or cancel it first",
+                    );
+                    continue;
+                }
                 let name = command
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -1690,7 +1699,7 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                     "class": class.as_str(),
                                 }));
                             } else {
-                                sink.notice("error", "usage: /class weak|medium|strong");
+                                sink.notice("error", "usage: /class weak|medium|strong|frontier");
                             }
                         }
                         ("undo", _) => {
@@ -1796,6 +1805,12 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                             }
                         }
                         ("clear", _) => {
+                            let aborted = if let Some(handle) = turn.take() {
+                                handle.abort();
+                                true
+                            } else {
+                                false
+                            };
                             queue.clear();
                             if let Ok(mut memory) = stateless_memory.lock() {
                                 memory.clear();
@@ -1805,6 +1820,9 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                             session_id = new_session_id();
                             sink.send(json!({"type": "dequeued", "count": 0}));
                             sink.notice("info", &format!("session cleared — new {session_id}"));
+                            if aborted {
+                                sink.send(json!({"type": "turn_done"}));
+                            }
                         }
                         ("retry", _) => {
                             let retry_text = last_failed.lock().ok().and_then(|mut s| s.take());

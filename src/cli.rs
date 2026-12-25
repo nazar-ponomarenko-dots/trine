@@ -9,7 +9,7 @@
 //! thinking is never rendered; `<summary>` blocks are hidden by default
 //! (`/summary on` shows them).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -166,6 +166,40 @@ fn style(text: &str, code: &str) -> String {
 }
 
 /// Dim gray for commands and meta lines; plain text when stdout is not a TTY.
+/// Strip control bytes and non-SGR escape sequences from terminal output while
+/// keeping the SGR colors the CLI itself emits.
+fn terminal_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let mut seq = String::from("[");
+                    for next in chars.by_ref() {
+                        seq.push(next);
+                        if ('@'..='~').contains(&next) {
+                            let params = &seq[1..seq.len() - 1];
+                            if next == 'm' && params.chars().all(|c| c.is_ascii_digit() || c == ';')
+                            {
+                                out.push('\x1b');
+                                out.push_str(&seq);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 fn gray(text: &str) -> String {
     style(text, "90")
 }
@@ -536,6 +570,45 @@ const PROMPT_PLAIN: &str = "trine › ";
 const APPROVAL_PLAIN: &str = "approve [y]es [n]o [a]lways [esc] › ";
 const BUSY_PLAIN: &str = "working · esc cancel › ";
 
+fn char_width(ch: char) -> usize {
+    let code = ch as u32;
+    if code == 0 || code < 0x20 || (0x7f..0xa0).contains(&code) {
+        return 0;
+    }
+    if matches!(
+        code,
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff
+            | 0xfe20..=0xfe2f
+    ) {
+        return 0;
+    }
+    if matches!(
+        code,
+        0x1100..=0x115f
+            | 0x2329
+            | 0x232a
+            | 0x2e80..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe10..=0xfe19
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1faff
+            | 0x20000..=0x3fffd
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
 fn expand_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for ch in line.chars() {
@@ -548,6 +621,25 @@ fn expand_line(line: &str) -> String {
     out
 }
 
+fn wrap_chunks(line: &str, avail: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut width = 0usize;
+    for ch in line.chars() {
+        let cell = char_width(ch);
+        if width > 0 && width + cell > avail {
+            chunks.push(std::mem::take(&mut current));
+            width = 0;
+        }
+        current.push(ch);
+        width += cell;
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Lays out the multiline prompt inside `cols` columns. Returns the rendered
 /// rows, the caret row index and the caret column (0-based display column).
 fn prompt_layout(
@@ -557,7 +649,7 @@ fn prompt_layout(
     prefix_ansi: &str,
     cols: usize,
 ) -> (Vec<String>, usize, usize) {
-    let pw = prefix_plain.chars().count();
+    let pw = display_width(prefix_plain);
     let avail = cols.saturating_sub(pw).saturating_sub(1).max(1);
     let cursor = cursor.min(buffer.len());
     let mut rows = Vec::new();
@@ -567,18 +659,10 @@ fn prompt_layout(
     let mut caret_in_line = 0usize;
     let cursor_line = buffer[..cursor].matches('\n').count();
     let cursor_prefix_line = buffer[..cursor].rsplit('\n').next().unwrap_or("");
-    let cursor_col = expand_line(cursor_prefix_line).chars().count();
+    let cursor_col = display_width(&expand_line(cursor_prefix_line));
     for (line_index, line) in lines.iter().enumerate() {
         let expanded = expand_line(line);
-        let chars: Vec<char> = expanded.chars().collect();
-        let chunks: Vec<String> = if chars.is_empty() {
-            vec![String::new()]
-        } else {
-            chars
-                .chunks(avail)
-                .map(|chunk| chunk.iter().collect())
-                .collect()
-        };
+        let chunks = wrap_chunks(&expanded, avail);
         if line_index < cursor_line {
             rows_before += chunks.len();
         } else if line_index == cursor_line {
@@ -691,12 +775,13 @@ impl ClassicUi {
                 self.prompt_shown = false;
                 println_line("");
             }
-            println_line(text);
+            println_line(&terminal_safe(text));
             return;
         }
+        let text = terminal_safe(text);
         self.erase_prompt();
         self.ensure_line_start();
-        self.write(text);
+        self.write(&text);
         if !text.ends_with('\n') {
             self.write("\n");
         }
@@ -708,16 +793,20 @@ impl ClassicUi {
         if text.is_empty() {
             return;
         }
+        let text = terminal_safe(text);
+        if text.is_empty() {
+            return;
+        }
         if !self.raw {
             if self.prompt_shown {
                 self.prompt_shown = false;
                 self.write("\n");
             }
-            print(text);
+            print(&text);
             return;
         }
         self.erase_prompt();
-        self.write(text);
+        self.write(&text);
         self.at_line_start = text.ends_with('\n');
         if self.at_line_start {
             self.redraw();
@@ -739,6 +828,7 @@ impl ClassicUi {
         if !self.raw || text.trim().is_empty() {
             return;
         }
+        let text = terminal_safe(text);
         self.erase_prompt();
         self.ensure_line_start();
         for (index, line) in text.split('\n').enumerate() {
@@ -775,11 +865,11 @@ impl ClassicUi {
             return;
         }
         self.erase_prompt();
-        self.cols = term::terminal_cols().max(20);
-        let (prefix_plain, prefix_ansi) = if self.approval_active {
+        self.cols = term::terminal_cols().max(12);
+        let frame = SPINNER[self.spinner % SPINNER.len()];
+        let full = if self.approval_active {
             (APPROVAL_PLAIN.to_string(), yellow(APPROVAL_PLAIN))
         } else if self.busy {
-            let frame = SPINNER[self.spinner % SPINNER.len()];
             let plain = format!("{frame} {BUSY_PLAIN}");
             let ansi = format!("{} {}", cyan(frame), dim(BUSY_PLAIN));
             (plain, ansi)
@@ -798,6 +888,18 @@ impl ClassicUi {
                     cyan("› ")
                 ),
             )
+        };
+        let short = if self.approval_active {
+            ("approve? ".to_string(), yellow("approve? "))
+        } else if self.busy {
+            (format!("{frame} "), cyan(frame))
+        } else {
+            ("> ".to_string(), cyan("› "))
+        };
+        let (prefix_plain, prefix_ansi) = if display_width(&full.0).saturating_add(2) <= self.cols {
+            full
+        } else {
+            short
         };
         let (buffer, cursor) = if self.approval_active {
             ("", 0)
@@ -823,7 +925,7 @@ impl ClassicUi {
     }
 
     fn tick_spinner(&mut self) {
-        if !self.raw || !self.busy {
+        if !self.raw || !self.busy || self.approval_active {
             return;
         }
         self.spinner = (self.spinner + 1) % SPINNER.len();
@@ -895,6 +997,7 @@ pub async fn run_classic_cli(
     // echo it when the user asked (or a switch needs confirmation).
     let mut render_providers = false;
     let mut render_turbo = false;
+    let mut known_providers: Vec<String> = Vec::new();
     let mut show_summary = false;
     let mut filter = SummaryFilter::new(show_summary);
     let mut ui = ClassicUi::new(raw, editor, initial_mode);
@@ -903,7 +1006,8 @@ pub async fn run_classic_cli(
     let mut usage = (0u64, 0u64, 0u64, 0u64);
     let mut queue_items: Vec<String> = Vec::new();
     let mut mcp_servers: Vec<serde_json::Value> = Vec::new();
-    let mut pending_approval: Option<String> = None;
+    let mut pending_approvals: VecDeque<String> = VecDeque::new();
+    let mut deferred_notice: Option<String> = None;
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<Option<String>>();
     let mut update_pending = raw && crate::update::enabled();
     if update_pending {
@@ -911,6 +1015,27 @@ pub async fn run_classic_cli(
             let notice = crate::update::check_for_update().await;
             let _ = update_tx.send(notice);
         });
+    }
+    let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<()>();
+    let mut resize_watching = raw;
+    #[cfg(unix)]
+    if raw {
+        tokio::spawn(async move {
+            if let Ok(mut signal) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+            {
+                while signal.recv().await.is_some() {
+                    if resize_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = resize_tx;
+        resize_watching = false;
     }
 
     loop {
@@ -959,6 +1084,15 @@ pub async fn run_classic_cli(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        known_providers = event
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|item| {
+                                item.get("name").and_then(|v| v.as_str()).map(str::to_string)
+                            })
+                            .collect();
                         if ui.raw && !ui.status_printed && !current_model.is_empty() {
                             ui.status_printed = true;
                             ui.line(&dim(&format!(
@@ -1029,6 +1163,23 @@ pub async fn run_classic_cli(
                         ui.prompt();
                     }
                     "history" => {
+                        let items = event
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        chat.clear();
+                        usage = (0, 0, 0, 0);
+                        for item in items {
+                            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                            let content = item
+                                .get("content")
+                                .and_then(|v| v.as_str())
+                                .filter(|text| !text.trim().is_empty())
+                                .or_else(|| item.get("summary").and_then(|v| v.as_str()))
+                                .unwrap_or("");
+                            chat.push_str(&format!("\n### {role}\n\n{content}\n\n"));
+                        }
                         ui.line(&render_history(&event));
                         ui.prompt();
                     }
@@ -1041,8 +1192,13 @@ pub async fn run_classic_cli(
                     }
                     "queue_popped" => {
                         let text = event.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        ui.line(&format!("[queue] popped: {text}"));
-                        ui.prompt();
+                        if ui.raw && !text.is_empty() {
+                            ui.editor.set_buffer(text);
+                            ui.redraw();
+                        } else {
+                            ui.line(&format!("[queue] popped: {text}"));
+                            ui.prompt();
+                        }
                     }
                     "tool_started" => {
                         let name = event.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
@@ -1073,19 +1229,16 @@ pub async fn run_classic_cli(
                                 .join("\n");
                             ui.line(&dim(&text));
                         }
-                        pending_approval = Some(id);
-                        ui.set_approval(true);
-                        if !ui.raw {
-                            print_flush("[y]es / [n]o / [a]lways: ");
+                        let first = pending_approvals.is_empty();
+                        pending_approvals.push_back(id);
+                        if first {
+                            ui.set_approval(true);
+                            if !ui.raw {
+                                print_flush("[y]es / [n]o / [a]lways: ");
+                            }
                         }
                     }
                     "turn_start" => {
-                        let queued = event.get("queued").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if queued
-                            && let Some(prompt) = event.get("prompt").and_then(|v| v.as_str())
-                        {
-                            ui.user_message(prompt);
-                        }
                         ui.set_busy(true);
                         filter.reset();
                     }
@@ -1099,6 +1252,10 @@ pub async fn run_classic_cli(
                         ui.ensure_line_break();
                         ui.set_busy(false);
                         ui.prompt();
+                        if let Some(note) = deferred_notice.take() {
+                            ui.line(&yellow(&note));
+                            ui.prompt();
+                        }
                     }
                     "turn_result" => {
                         if let Some(reason) = event.get("reason").and_then(|v| v.as_str()) {
@@ -1160,25 +1317,37 @@ pub async fn run_classic_cli(
             }
             input_event = input_rx.recv() => {
                 let Some(input_event) = input_event else { break };
-                if let Some(approval_id) = pending_approval.take() {
+                if let Some(approval_id) = pending_approvals.front().cloned() {
+                    let mut cancel_after = false;
                     let answer = match &input_event {
-                        InputEvent::Line(line) => line.trim().to_ascii_lowercase(),
-                        InputEvent::Key(Key::Char(ch)) => ch.to_ascii_lowercase().to_string(),
-                        InputEvent::Key(Key::Enter)
-                        | InputEvent::Key(Key::Esc)
-                        | InputEvent::Key(Key::CtrlC)
-                        | InputEvent::Key(Key::CtrlD)
-                        | InputEvent::Eof => "n".to_string(),
-                        _ => {
-                            pending_approval = Some(approval_id);
-                            continue;
+                        InputEvent::Line(line) => {
+                            let value = line.trim().to_ascii_lowercase();
+                            if matches!(value.as_str(), "cancel" | "q" | "quit") {
+                                cancel_after = true;
+                                "n".to_string()
+                            } else {
+                                value
+                            }
                         }
+                        InputEvent::Key(Key::Char(ch)) => ch.to_ascii_lowercase().to_string(),
+                        InputEvent::Key(Key::CtrlC)
+                        | InputEvent::Key(Key::CtrlD)
+                        | InputEvent::Eof => {
+                            cancel_after = true;
+                            "n".to_string()
+                        }
+                        InputEvent::Key(Key::Enter) | InputEvent::Key(Key::Esc) => {
+                            "n".to_string()
+                        }
+                        _ => continue,
                     };
                     if !matches!(answer.as_str(), "y" | "yes" | "n" | "no" | "a" | "always") {
-                        pending_approval = Some(approval_id);
+                        if !ui.raw {
+                            print_flush("[y]es / [n]o / [a]lways: ");
+                        }
                         continue;
                     }
-                    ui.set_approval(false);
+                    pending_approvals.pop_front();
                     let allow = matches!(answer.as_str(), "y" | "yes" | "a" | "always");
                     let always = matches!(answer.as_str(), "a" | "always");
                     let command_json = json!({
@@ -1188,9 +1357,21 @@ pub async fn run_classic_cli(
                         "always": always,
                     });
                     let _ = input.write_all(format!("{command_json}\n").as_bytes()).await;
+                    if cancel_after {
+                        pending_approvals.clear();
+                        let _ = input.write_all(b"{\"type\":\"cancel\"}\n").await;
+                    }
                     let _ = input.flush().await;
-                    if ui.raw {
-                        ui.redraw();
+                    if pending_approvals.is_empty() {
+                        ui.set_approval(false);
+                        if ui.raw {
+                            ui.redraw();
+                        }
+                    } else {
+                        ui.set_approval(true);
+                        if !ui.raw {
+                            print_flush("[y]es / [n]o / [a]lways: ");
+                        }
                     }
                     continue;
                 }
@@ -1201,6 +1382,9 @@ pub async fn run_classic_cli(
                         break;
                     }
                     InputEvent::Key(key) => {
+                        if !matches!(key, Key::CtrlC) {
+                            ui.last_interrupt = None;
+                        }
                         let action =
                             ui.editor
                                 .handle_key(key.clone(), SLASH_COMMANDS, &workspace_path);
@@ -1308,10 +1492,12 @@ pub async fn run_classic_cli(
                             }
                             render_providers = true;
                             match arg.split_once('/') {
-                                Some((provider, model)) => {
+                                Some((provider, model))
+                                    if known_providers.iter().any(|name| name == provider) =>
+                                {
                                     json!({"type": "select_model", "provider": provider, "model": model})
                                 }
-                                None => json!({"type": "select_model", "model": arg}),
+                                _ => json!({"type": "select_model", "model": arg}),
                             }
                         }
                         "provider" => {
@@ -1420,7 +1606,7 @@ pub async fn run_classic_cli(
                             continue;
                         }
                         "summary" => {
-                            show_summary = match arg {
+                            show_summary = match arg.to_ascii_lowercase().as_str() {
                                 "on" => true,
                                 "off" => false,
                                 _ => !show_summary,
@@ -1463,7 +1649,7 @@ pub async fn run_classic_cli(
                             ui.line("  /new  /clear                  fresh session");
                             ui.line("  /cancel                       interrupts the running turn and rolls back");
                             ui.line("  /quit                         leave trine (ctrl+d also exits)");
-                            ui.line("keys: Enter send · Alt+Enter or Ctrl+J newline · Tab complete · Up/Down history");
+                            ui.line("keys: Enter send · Alt+Enter newline · Tab complete · Up/Down history");
                             ui.line("      Ctrl+C cancel/clear (twice exits) · Ctrl+D exit · Ctrl+L clear screen · Ctrl+U/K/W edit");
                             ui.line("anything else is sent to the agent");
                             ui.prompt();
@@ -1495,8 +1681,19 @@ pub async fn run_classic_cli(
             update_notice = update_rx.recv(), if update_pending => {
                 update_pending = false;
                 if let Some(Some(message)) = update_notice {
-                    ui.line(&yellow(&message));
-                    ui.prompt();
+                    if ui.busy || !ui.at_line_start {
+                        deferred_notice = Some(message);
+                    } else {
+                        ui.line(&yellow(&message));
+                        ui.prompt();
+                    }
+                }
+            }
+            resize_notice = resize_rx.recv(), if resize_watching => {
+                if resize_notice.is_none() {
+                    resize_watching = false;
+                } else {
+                    ui.redraw();
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(120)), if ui.raw && ui.busy => {
@@ -1611,6 +1808,19 @@ mod tests {
     }
 
     #[test]
+    fn terminal_safe_strips_control_and_non_sgr_sequences() {
+        assert_eq!(
+            terminal_safe("a\x1b[2Jb\x1b[31mred\x1b[0m\x07c"),
+            "ab\x1b[31mred\x1b[0mc"
+        );
+        assert_eq!(
+            terminal_safe("line\twith\r\ncontrol"),
+            "line    with\ncontrol"
+        );
+        assert_eq!(terminal_safe("\x1b]0;title\x07ok"), "]0;titleok");
+    }
+
+    #[test]
     fn prompt_layout_wraps_multiline_and_places_caret() {
         let (rows, caret_row, caret_col) = prompt_layout("hello", 5, "trine › ", "T>> ", 40);
         assert_eq!(rows.len(), 1);
@@ -1637,6 +1847,22 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(caret_row, 2);
         assert_eq!(caret_col, 3);
+    }
+
+    #[test]
+    fn prompt_layout_handles_wide_and_combining_characters() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('я'), 1);
+        assert_eq!(char_width('界'), 2);
+        assert_eq!(char_width('\u{0301}'), 0);
+        let (rows, caret_row, caret_col) =
+            prompt_layout("привет 界世界", "привет 界世界".len(), "p> ", "p> ", 20);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(caret_row, 0);
+        // 3 prefix cells + 6 Cyrillic + 1 space + 3 wide chars (6 cells).
+        assert_eq!(caret_col, 3 + 6 + 1 + 6);
+        let (rows, _, _) = prompt_layout("界界界界界界", 0, "p> ", "p> ", 9);
+        assert!(rows.len() >= 2, "{rows:?}");
     }
 
     #[test]
