@@ -1768,6 +1768,11 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                     ckpt_note = format!(" · ckpt {hash}");
                                 }
                                 sink.notice("info", &format!("running /init…{ckpt_note}"));
+                                sink.send(json!({
+                                    "type": "turn_start",
+                                    "prompt": "/init",
+                                    "queued": false,
+                                }));
                                 turn = Some(spawn_turn(
                                     &options,
                                     TurnKnobs {
@@ -1823,6 +1828,11 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                                             &format!("running in {} mode…", mode.as_str()),
                                         );
                                     }
+                                    sink.send(json!({
+                                        "type": "turn_start",
+                                        "prompt": text,
+                                        "queued": false,
+                                    }));
                                     turn = Some(spawn_turn(
                                         &options,
                                         TurnKnobs {
@@ -1894,6 +1904,11 @@ pub(crate) async fn drive_loop<R: AsyncRead + Unpin>(
                     "info",
                     &format!("running in {} mode…{ckpt_note}", mode.as_str()),
                 );
+                sink.send(json!({
+                    "type": "turn_start",
+                    "prompt": text,
+                    "queued": false,
+                }));
                 turn = Some(spawn_turn(
                     &options,
                     TurnKnobs {

@@ -735,6 +735,29 @@ impl ClassicUi {
         }
     }
 
+    fn user_message(&mut self, text: &str) {
+        if !self.raw || text.trim().is_empty() {
+            return;
+        }
+        self.erase_prompt();
+        self.ensure_line_start();
+        for (index, line) in text.split('\n').enumerate() {
+            if index == 0 {
+                self.write(&format!("{} {line}\n", cyan("❯")));
+            } else {
+                self.write(&format!("  {line}\n"));
+            }
+        }
+        self.at_line_start = true;
+        self.redraw();
+    }
+
+    fn ensure_line_break(&mut self) {
+        if self.raw {
+            self.ensure_line_start();
+        }
+    }
+
     fn set_busy(&mut self, busy: bool) {
         self.busy = busy;
         if self.raw {
@@ -1057,6 +1080,12 @@ pub async fn run_classic_cli(
                         }
                     }
                     "turn_start" => {
+                        let queued = event.get("queued").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if queued
+                            && let Some(prompt) = event.get("prompt").and_then(|v| v.as_str())
+                        {
+                            ui.user_message(prompt);
+                        }
                         ui.set_busy(true);
                         filter.reset();
                     }
@@ -1067,6 +1096,7 @@ pub async fn run_classic_cli(
                             ui.text(&rest);
                         }
                         chat.push('\n');
+                        ui.ensure_line_break();
                         ui.set_busy(false);
                         ui.prompt();
                     }
@@ -1241,6 +1271,7 @@ pub async fn run_classic_cli(
                 }
                 if !trimmed.starts_with('/') {
                     input::append_history(&history_path, &line);
+                    ui.user_message(&line);
                 }
                 let command = if let Some(rest) = trimmed.strip_prefix('/') {
                     let (name, arg) = rest.split_once(' ').unwrap_or((rest, ""));
